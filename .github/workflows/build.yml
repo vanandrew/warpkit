@@ -42,7 +42,9 @@ jobs:
           {version: '3.12', glob: cp312*},
           {version: '3.13', glob: cp313*},
           {version: '3.14', glob: cp314-*},
-          {version: '3.14t', glob: cp314t*}
+          {version: '3.14t', glob: cp314t*},
+          {version: '3.15', glob: cp315-*},
+          {version: '3.15t', glob: cp315t*}
           ]
     name: Python ${{ matrix.python-versions.version }} wheel on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -52,7 +54,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Build wheel
-        uses: pypa/cibuildwheel@v3.4.1
+        uses: pypa/cibuildwheel@v4.3.5
         env:
           CIBW_BUILD: ${{ matrix.python-versions.glob }}
       - name: Install uv
