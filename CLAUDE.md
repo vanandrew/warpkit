@@ -35,7 +35,7 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   ```
 - `src/warpkit.cpp` — pybind11 bindings. C++ headers (and the vendored ROMEO
   port) live under `include/`. CMake fetches and statically links ITK 5.4 and
-  pybind11 3.0 — first build is slow (~1m+), subsequent rebuilds are quick.
+  pybind11 3.1 — first build is slow (~1m+), subsequent rebuilds are quick.
 - The build backend is **scikit-build-core** (configured in
   `[tool.scikit-build]` in `pyproject.toml`). There is no `setup.py`. The
   CMake build directory is persisted at `build/{wheel_tag}/` so ITK
@@ -135,7 +135,7 @@ lines to PR bodies. This overrides any default tooling behavior.
 
 ## CI specifics
 
-GitHub Actions builds wheels for Python 3.11–3.14 (both standard and free-threaded) on `ubuntu-latest`,
+GitHub Actions builds wheels for Python 3.11–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 Free-threaded support is enabled via `py::mod_gil_not_used()` in
