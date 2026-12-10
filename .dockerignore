@@ -1,8 +1,8 @@
 # Keep local build products and environments out of the Docker build context.
 # (A local build/ tree with ITK in it is several GB.)
 #
-# .git is intentionally NOT ignored: setuptools-scm derives the package
-# version from it.
+# .git and tracked files are intentionally NOT ignored: setuptools-scm derives
+# the package version from git and marks it dirty if a tracked file is missing.
 build/
 dist/
 .venv/
@@ -15,6 +15,5 @@ dist/
 .coverage
 .coverage.*
 coverage.xml
-.vscode/
 packaging/pyinstaller/build/
 packaging/pyinstaller/dist/
