@@ -57,6 +57,15 @@ AXIS_MAP = {
 # the field-map conversions and the CLI ``choices=`` lists.
 PE_DIRECTIONS = tuple(AXIS_MAP)
 
+# warpkit's scalar displacement maps give how far image content moves along the
+# phase-encoding axis (a positive value moves it toward the +axis end). ITK
+# displacement fields give, for each output voxel, the offset to sample the
+# input at, which is the opposite direction. Converting between the two
+# negates the value, on every axis. (Until 1.6.1 this sign was applied only
+# when the PE axis lay along world x or y, which reversed the correction for
+# PE along S/I.)
+_MAP_FIELD_SIGN = -1.0
+
 
 # warp_itk_flips
 WARP_ITK_FLIPS = {
@@ -294,12 +303,11 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
         on the voxel grid, not on the image orientation.
     """
     # This is a pure data-space quantity: the displacement magnitude is
-    # fieldmap * total_readout_time * |voxel| along the PE voxel axis. The
-    # NIfTI-RAS -> ITK-LPS x/y flip is deliberately not applied here, because
-    # it is only valid once the data is in RAS ("axis 0 = x, axis 1 = y"). It
-    # is applied at the ITK boundary instead (invert_displacement_maps /
-    # displacement_map_to_field / displacement_field_to_map), after reorienting
-    # to RAS.
+    # fieldmap * total_readout_time * |voxel| along the PE voxel axis, as a
+    # content shift. The sign change to ITK's sampling-offset convention
+    # (_MAP_FIELD_SIGN) is applied at the ITK boundary instead
+    # (invert_displacement_maps / displacement_map_to_field /
+    # displacement_field_to_map), after reorienting to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
     voxel_size = img.header.get_zooms()[axis_code]  # type: ignore
     if "-" in phase_encoding_direction:
@@ -519,19 +527,20 @@ def displacement_map_to_field(
     axis_code = AXIS_MAP[axis]
     displacement_map = cast(nib.Nifti1Image, displacement_map)
 
-    # An ITK displacement field stores world-space (LPS) vector components, so
-    # the scalar PE displacement must land in the *world* channel for the PE
-    # direction, with the NIfTI-RAS -> ITK-LPS x/y flip applied. Build the field
-    # in RAS so that "axis 0 = x, axis 1 = y" holds, then reorient the field back
-    # to the map's original grid — world-space vector components are invariant
-    # under a pure grid relabel, so as_reoriented carries them across correctly.
+    # A displacement field stores world-space vector components, so the scalar
+    # PE displacement must land in the *world* channel for the PE direction,
+    # negated from the map's content-shift convention to the field's sampling
+    # convention (_MAP_FIELD_SIGN). Build the field in RAS so that "axis 0 = x,
+    # axis 1 = y" holds, then reorient the field back to the map's original
+    # grid — world-space vector components are invariant under a pure grid
+    # relabel, so as_reoriented carries them across correctly.
     to_canonical, from_canonical = get_ras_orient_transform(displacement_map)
     displacement_map_ras = displacement_map.as_reoriented(to_canonical)
 
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
     reorient_sign = float(to_canonical_arr[axis_code, 1])
-    lps_sign = -1.0 if ras_axis_code in (0, 1) else 1.0
+    map_field_sign = _MAP_FIELD_SIGN
 
     # frame-select (spatial reorientation leaves the trailing frame axis intact)
     if len(displacement_map_ras.shape) == 4:
@@ -548,8 +557,8 @@ def displacement_map_to_field(
     new_data = np.zeros((*data.shape, 3), dtype=np.float32)
 
     # insert the scalar into the RAS world channel for the PE axis, carrying the
-    # reorient flip and the RAS->LPS flip
-    new_data[..., ras_axis_code] = data * (reorient_sign * lps_sign)  # type: ignore
+    # reorient flip and the map -> field sign
+    new_data[..., ras_axis_code] = data * (reorient_sign * map_field_sign)  # type: ignore
 
     # set the header to the correct intent code
     # this is needed for ANTs, but has no effect on FSL/AFNI
@@ -611,9 +620,9 @@ def displacement_field_to_map(
     # Round-trip through itk so we can index the channel axis directly.
     field_itk = convert_warp(displacement_field, in_type=format, out_type="itk")
 
-    # Inverse of displacement_map_to_field: the ITK field carries world-space
-    # (LPS) components, so reorient to RAS, take the world channel for the PE
-    # direction, and undo the RAS->LPS and reorient flips to recover the
+    # Inverse of displacement_map_to_field: the field carries world-space
+    # components, so reorient to RAS, take the world channel for the PE
+    # direction, and undo the map/field sign and reorient flips to recover the
     # data-space scalar; then reorient that scalar to the field's original grid.
     to_canonical, from_canonical = get_ras_orient_transform(field_itk)
     field_itk_ras = field_itk.as_reoriented(to_canonical)
@@ -621,7 +630,7 @@ def displacement_field_to_map(
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
     reorient_sign = float(to_canonical_arr[axis_code, 1])
-    lps_sign = -1.0 if ras_axis_code in (0, 1) else 1.0
+    map_field_sign = _MAP_FIELD_SIGN
 
     data = field_itk_ras.get_fdata()
     if data.ndim == 5 and data.shape[3] == 1:
@@ -630,7 +639,7 @@ def displacement_field_to_map(
         raise ValueError(
             f"expected a 4D 3-channel field after itk conversion; got shape {data.shape}"
         )
-    map_data = data[..., ras_axis_code] * (reorient_sign * lps_sign)
+    map_data = data[..., ras_axis_code] * (reorient_sign * map_field_sign)
     # Drop the vector intent so downstream tools don't misread the 1-channel
     # result as a field.
     map_header = cast(nib.Nifti1Header, field_itk_ras.header.copy())
@@ -756,22 +765,21 @@ def invert_displacement_maps(
     displacement_maps_ras = displacement_maps.as_reoriented(to_canonical)
 
     # as_reoriented moves the grid to RAS but carries neither the PE axis index
-    # nor the sign of the (scalar, data-space) displacement values with it, and
-    # the map arriving here has *not* had the RAS->LPS flip applied yet (that
-    # was moved out of the Hz<->mm conversion). Reconstruct both here, in RAS.
+    # nor the sign of the (scalar, data-space) displacement values with it.
+    # Reconstruct both here, in RAS.
     # to_canonical[q] = (n, f) means native axis q maps to RAS axis n with flip f:
     #   * ras_axis_code  - the RAS axis the native PE axis (axis_code) maps to.
     #   * reorient_sign  - if that mapping flipped the axis (f == -1), "+axis"
     #     now points the other way, so the values need negating to stay in the
     #     +RAS-axis convention.
-    #   * lps_sign       - the NIfTI-RAS -> ITK-LPS x/y flip, valid now that we
-    #     are in RAS (axis 0 = x, axis 1 = y). Applying it keeps the C++
-    #     inverter's input identical to the historical RAS behaviour.
+    #   * map_field_sign - the content-shift -> sampling-offset sign
+    #     (_MAP_FIELD_SIGN), the same on every axis: the C++ inverter works on
+    #     sampling-offset fields.
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
     reorient_sign = float(to_canonical_arr[axis_code, 1])
-    lps_sign = -1.0 if ras_axis_code in (0, 1) else 1.0
-    sign = reorient_sign * lps_sign
+    map_field_sign = _MAP_FIELD_SIGN
+    sign = reorient_sign * map_field_sign
 
     # get data
     data = displacement_maps_ras.dataobj
@@ -789,9 +797,9 @@ def invert_displacement_maps(
     logging.info("Inverting displacement maps...")
     for i_vol in range(data.shape[-1]):
         logging.info(f"Processing frame: {i_vol}")
-        # convert the values to the ITK (LPS, +RAS-axis) convention the inverter
-        # expects, pad to avoid edge effects of the inverse, then convert back to
-        # the native data-space convention on the way out.
+        # convert the values to the sampling-offset, +RAS-axis convention the
+        # inverter expects, pad to avoid edge effects of the inverse, then
+        # convert back to the native data-space convention on the way out.
         mod_data = np.pad(data[..., i_vol] * sign, pad_width=1)
 
         new_data[..., i_vol] = (

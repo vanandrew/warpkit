@@ -520,8 +520,9 @@ def test_displacement_map_to_field_frame_selects_correct_frame():
     dmap = nib.Nifti1Image(map_data, affine)
     for frame in range(map_data.shape[-1]):
         field = displacement_map_to_field(dmap, axis="z", format="itk", frame=frame)
-        # itk format with axis=z (no sign flips) → channel 2 == source frame
-        assert_allclose(field.get_fdata()[..., 2], map_data[..., frame], atol=1e-6)
+        # itk format with axis=z: channel 2 holds the source frame, negated
+        # from the map's content-shift to the field's sampling convention
+        assert_allclose(field.get_fdata()[..., 2], -map_data[..., frame], atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
