@@ -8,12 +8,14 @@ executor it uses.
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import (
+    FIRST_COMPLETED,
     Executor,
     Future,
     ProcessPoolExecutor,
     ThreadPoolExecutor,
-    as_completed,
+    wait,
 )
+from itertools import islice
 from threading import Lock
 
 
@@ -98,7 +100,9 @@ def run_executor(
     over a :class:`~concurrent.futures.ThreadPoolExecutor` or
     :class:`~concurrent.futures.ProcessPoolExecutor` with ``ncpus`` workers.
     Results are passed to ``post_fn`` as they complete, which may be out of
-    submission order.
+    submission order. The iterator is consumed lazily: at most
+    ``2 * ncpus`` calls are queued or running at a time, so only that many
+    argument tuples are held in memory at once.
 
     Parameters
     ----------
@@ -146,16 +150,28 @@ def run_executor(
     else:
         raise ValueError("type must be either 'thread' or 'process'")
 
+    # Keep a bounded window of jobs in flight rather than submitting the whole
+    # iterator up front: the iterator typically builds a frame's arrays per
+    # item, so draining it eagerly would hold every frame's inputs in memory.
+    # Two jobs per worker keeps the pool busy while the next item is built.
+    max_in_flight = 2 * max(ncpus, 1)
+    jobs = enumerate(iterator)
     try:
-        # Submit one job per item of the iterator, keyed to its position
-        futures = {executor.submit(fn, *args): idx for idx, args in enumerate(iterator)}
-
-        # Collect results as they complete. future.result() is called even
-        # without a post_fn so that an exception raised by fn propagates.
-        for future in as_completed(futures):
-            result = future.result()
-            if post_fn is not None:
-                post_fn(futures[future], result)
+        # keyed to the position of the arguments in the iterator
+        futures: dict[Future, int] = {}
+        while True:
+            for idx, args in islice(jobs, max_in_flight - len(futures)):
+                futures[executor.submit(fn, *args)] = idx
+            if not futures:
+                break
+            done, _ = wait(futures, return_when=FIRST_COMPLETED)
+            # Collect results as they complete. future.result() is called even
+            # without a post_fn so that an exception raised by fn propagates.
+            for future in done:
+                idx = futures.pop(future)
+                result = future.result()
+                if post_fn is not None:
+                    post_fn(idx, result)
     except BaseException:
         # Don't start queued work after a failure (or Ctrl+C)
         executor.shutdown(cancel_futures=True)

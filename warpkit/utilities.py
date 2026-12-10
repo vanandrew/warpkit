@@ -36,6 +36,7 @@ from . import (
 from . import invert_displacement_field as invert_displacement_field_cpp
 from . import invert_displacement_map as invert_displacement_map_cpp
 from . import resample as resample_cpp
+from .concurrency import run_executor
 
 # map axis names to axis codes
 AXIS_MAP = {
@@ -289,6 +290,27 @@ def create_brain_mask(
     numpy.ndarray of bool
         Brain mask with the same shape as ``mag_shortest``.
     """
+    return _finish_brain_mask(_brain_mask_base(mag_shortest), extra_dilation)
+
+
+def _brain_mask_base(mag_shortest: npt.NDArray) -> npt.NDArray[np.bool_]:
+    """Compute the brain mask before any extra dilation or erosion.
+
+    This is the shared first part of :func:`create_brain_mask`. Callers that
+    need several masks from the same magnitude image (with different
+    ``extra_dilation``) compute it once and finish each mask with
+    :func:`_finish_brain_mask`.
+
+    Parameters
+    ----------
+    mag_shortest : numpy.ndarray
+        3D magnitude image from the shortest echo time.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        Otsu-thresholded, hole-filled, eroded, largest-component, dilated mask.
+    """
     # create structuring element
     strel = generate_binary_structure(3, 2)
 
@@ -307,7 +329,31 @@ def create_brain_mask(
     mask_data = get_largest_connected_component(mask_data)
 
     # dilate the mask
-    mask_data = binary_dilation(mask_data, structure=strel, iterations=2)
+    return cast(
+        npt.NDArray[np.bool_],
+        binary_dilation(mask_data, structure=strel, iterations=2),
+    )
+
+
+def _finish_brain_mask(
+    base: npt.NDArray[np.bool_], extra_dilation: int = 0
+) -> npt.NDArray[np.bool_]:
+    """Apply the extra dilation/erosion and empty-mask fallback to a base mask.
+
+    Parameters
+    ----------
+    base : numpy.ndarray of bool
+        Output of :func:`_brain_mask_base`. Not modified.
+    extra_dilation : int, default 0
+        As in :func:`create_brain_mask`.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        The brain mask :func:`create_brain_mask` returns for the same input.
+    """
+    strel = generate_binary_structure(3, 2)
+    mask_data = base
 
     # extra dilation to get areas on the edge of the brain
     if extra_dilation > 0:
@@ -523,6 +569,7 @@ def reconstruct_displacement_and_field_maps(
     field_maps_native: nib.Nifti1Image,
     total_readout_time: float,
     phase_encoding_direction: str,
+    n_cpus: int = 1,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image]:
     """Compute distortion-correction displacement maps and undistorted field maps.
 
@@ -545,6 +592,9 @@ def reconstruct_displacement_and_field_maps(
     phase_encoding_direction : str
         Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
         (for example ``"j"`` or ``"j-"``).
+    n_cpus : int, default 1
+        Number of frames to invert at once (see
+        :func:`invert_displacement_maps`). The result does not depend on it.
 
     Returns
     -------
@@ -589,7 +639,10 @@ def reconstruct_displacement_and_field_maps(
     # frame (ignore_rotation=True) rather than the affine's physical frame —
     # otherwise oblique acquisitions pick up an obliquity-dependent error.
     displacement_maps = invert_displacement_maps(
-        inv_displacement_maps, phase_encoding_direction, ignore_rotation=True
+        inv_displacement_maps,
+        phase_encoding_direction,
+        ignore_rotation=True,
+        n_cpus=n_cpus,
     )
 
     # convert correction maps back to undistorted-space field map. No flip_sign
@@ -844,6 +897,7 @@ def invert_displacement_maps(
     axis: str = "y",
     verbose: bool = False,
     ignore_rotation: bool = False,
+    n_cpus: int = 1,
 ) -> nib.Nifti1Image:
     """Invert a series of 1-channel displacement maps frame by frame.
 
@@ -866,6 +920,9 @@ def invert_displacement_maps(
         to the inverter instead of the rotation from the affine. Use this for
         maps defined along a voxel axis of an oblique acquisition, so the
         inversion is done in the grid frame the maps are defined in.
+    n_cpus : int, default 1
+        Number of frames to invert at once, each on its own thread. The result
+        does not depend on it.
 
     Returns
     -------
@@ -925,24 +982,41 @@ def invert_displacement_maps(
     # invert maps
     new_data = np.zeros(data.shape, dtype=np.float32)
     logging.info("Inverting displacement maps...")
-    for i_vol in range(data.shape[-1]):
-        logging.info(f"Processing frame: {i_vol}")
-        # convert the values to the sampling-offset, +RAS-axis convention the
-        # inverter expects, pad to avoid edge effects of the inverse, then
-        # convert back to the native data-space convention on the way out.
-        mod_data = np.pad(data[..., i_vol] * sign, pad_width=1)
 
+    def frames():
+        for i_vol in range(data.shape[-1]):
+            # convert the values to the sampling-offset, +RAS-axis convention
+            # the inverter expects, and pad to avoid edge effects of the inverse
+            yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
+
+    def invert_frame(mod_data):
+        # the C++ inverter releases the GIL, so frames run in parallel threads
+        return invert_displacement_map_cpp(
+            mod_data,
+            translations,
+            rotations,
+            zooms,
+            axis=ras_axis_code,
+            verbose=verbose,
+        )
+
+    def store_frame(i_vol, inverted):
+        logging.info(f"Inverted frame: {i_vol}")
+        # crop the padding and convert back to the native data-space convention
         new_data[..., i_vol] = (
-            invert_displacement_map_cpp(
-                mod_data,
-                translations,
-                rotations,
-                zooms,
-                axis=ras_axis_code,
-                verbose=verbose,
-            )[1 : data.shape[0] + 1, 1 : data.shape[1] + 1, 1 : data.shape[2] + 1]
+            inverted[
+                1 : data.shape[0] + 1, 1 : data.shape[1] + 1, 1 : data.shape[2] + 1
+            ]
             * sign
         )
+
+    run_executor(
+        ncpus=n_cpus,
+        type="thread",
+        fn=invert_frame,
+        iterator=frames(),
+        post_fn=store_frame,
+    )
 
     # make new image in original orientation
     inv_displacement_maps = nib.Nifti1Image(

@@ -28,6 +28,8 @@ from skimage.filters import threshold_otsu  # type: ignore
 from .concurrency import run_executor
 from .model import weighted_regression
 from .utilities import (
+    _brain_mask_base,
+    _finish_brain_mask,
     corr2_coeff,
     create_brain_mask,
     get_largest_connected_component,
@@ -392,6 +394,7 @@ def mcpc_3d_s(
     te0: np.float32 | float,
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
+    voxel_mask: npt.NDArray[np.bool_] | None = None,
 ):
     """Estimate the per-voxel phase offset with MCPC-3D-S.
 
@@ -419,6 +422,9 @@ def mcpc_3d_s(
         Echo time of the second echo in milliseconds.
     mask : numpy.ndarray
         Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
+    voxel_mask : numpy.ndarray or None, default None
+        Brain mask used to score the branch candidates, shape ``(x, y, z)``.
+        If None, it is computed as ``create_brain_mask(mag0, -2)``.
 
     Returns
     -------
@@ -438,7 +444,8 @@ def mcpc_3d_s(
         mask=mask,
         correct_global=True,
     )
-    voxel_mask = create_brain_mask(mag0, -2)
+    if voxel_mask is None:
+        voxel_mask = _finish_brain_mask(_brain_mask_base(mag0), -2)
 
     n_wraps, scores = _select_branch(
         unwrapped_diff, phase0, phase1, mag0, mag1, te0, te1, mask, voxel_mask
@@ -519,6 +526,11 @@ def unwrap_phase(
     if idx is not None:
         logging.info(f"Processing frame: {idx}")
 
+    # the brain mask of the shortest echo is used up to three times below;
+    # the morphology behind it is the costly part, so build it once
+    echo_idx = int(np.argmin(tes))
+    brain_mask_base = _brain_mask_base(mag_data[..., echo_idx])
+
     # if automask is True, generate a mask for the frame, instead of using mask_data
     if automask:
         # the magnitude/otsu base mask can occasionally be too aggressive, and
@@ -535,9 +547,7 @@ def unwrap_phase(
         vq_mask = get_largest_connected_component(vq_mask)
 
         # combine masks
-        echo_idx = np.argmin(tes)
-        mag_shortest = mag_data[..., echo_idx]
-        brain_mask = create_brain_mask(mag_shortest)
+        brain_mask = _finish_brain_mask(brain_mask_base)
         combined_mask = brain_mask | vq_mask
         combined_mask = get_largest_connected_component(combined_mask)
 
@@ -573,6 +583,9 @@ def unwrap_phase(
         tes[0],
         tes[1],
         mask_data,
+        # mcpc_3d_s scores branches over the eroded brain mask of echo 0; reuse
+        # the shared base when echo 0 is the shortest echo
+        voxel_mask=_finish_brain_mask(brain_mask_base, -2) if echo_idx == 0 else None,
     )
     if debug:
         global affine
@@ -602,9 +615,7 @@ def unwrap_phase(
     # this computes the global mode offset for the first echo then tries to find the offset
     # that minimizes the residuals for each subsequent echo
     # use auto mask to get brain mask
-    echo_idx = np.argmin(tes)
-    mag_shortest = mag_data[..., echo_idx]
-    brain_mask = create_brain_mask(mag_shortest)
+    brain_mask = _finish_brain_mask(brain_mask_base)
 
     # for each of these matrices tes are on rows, voxels are columns
     # get design matrix
@@ -835,6 +846,32 @@ def compute_offset(
     return best_offset
 
 
+def _replace_in_union(
+    field_maps: npt.NDArray,
+    union_mask: npt.NDArray[np.bool_],
+    recon: npt.NDArray,
+    select: npt.NDArray[np.bool_],
+) -> None:
+    """Overwrite selected field-map voxels in place with an SVD reconstruction.
+
+    Parameters
+    ----------
+    field_maps : numpy.ndarray
+        Field maps, shape ``(x, y, z, frame)``. Modified in place.
+    union_mask : numpy.ndarray of bool
+        Spatial mask, shape ``(x, y, z)``, that ``recon`` was computed over.
+    recon : numpy.ndarray
+        Reconstructed values for the voxels in ``union_mask``, shape
+        ``(n_voxels, frame)``.
+    select : numpy.ndarray of bool
+        Voxels to overwrite, shape ``(x, y, z, frame)``. Must be False outside
+        ``union_mask``.
+    """
+    values = field_maps[union_mask]
+    np.copyto(values, recon, where=select[union_mask], casting="unsafe")
+    field_maps[union_mask] = values
+
+
 def svd_filtering(
     field_maps: npt.NDArray,
     new_masks: npt.NDArray,
@@ -879,14 +916,12 @@ def svd_filtering(
     """
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
         logging.info("Performing spatial/temporal filtering of border voxels...")
-        smoothed_field_maps = np.zeros(field_maps.shape, dtype=np.float32)
-
-        # smooth by 4 mm kernel
+        # smooth each frame spatially by a 4 mm kernel (a zero sigma on the
+        # frame axis leaves frames independent, as a per-frame loop would)
         sigma = (4 / voxel_size) / 2.355
-        for i_vol in range(field_maps.shape[-1]):
-            smoothed_field_maps[..., i_vol] = gaussian_filter(
-                field_maps[..., i_vol], sigma=sigma
-            )
+        smoothed_field_maps = gaussian_filter(
+            field_maps, sigma=(sigma, sigma, sigma, 0)
+        ).astype(np.float32, copy=False)
 
         # compute the union of all the masks
         union_mask = np.sum(new_masks, axis=-1) > 0
@@ -898,14 +933,9 @@ def svd_filtering(
         recon = np.dot(
             u[:, : border_filt[0]] * s[: border_filt[0]], vt[: border_filt[0], :]
         )
-        recon_img = np.zeros(field_maps.shape, dtype=np.float32)
-        recon_img[union_mask] = recon
 
         # set the border voxels in the field map to the recon values
-        for i_vol in range(field_maps.shape[-1]):
-            field_maps[new_masks[..., i_vol] == 1, i_vol] = recon_img[
-                new_masks[..., i_vol] == 1, i_vol
-            ]
+        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
 
         # do second SVD filtering pass
         u, s, vt = np.linalg.svd(field_maps[union_mask], full_matrices=False)
@@ -914,14 +944,9 @@ def svd_filtering(
         recon = np.dot(
             u[:, : border_filt[1]] * s[: border_filt[1]], vt[: border_filt[1], :]
         )
-        recon_img = np.zeros(field_maps.shape, dtype=np.float32)
-        recon_img[union_mask] = recon
 
         # set the border voxels in the field map to the recon values
-        for i_vol in range(field_maps.shape[-1]):
-            field_maps[new_masks[..., i_vol] == 1, i_vol] = recon_img[
-                new_masks[..., i_vol] == 1, i_vol
-            ]
+        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
@@ -936,14 +961,9 @@ def svd_filtering(
 
         # only keep the first n_components components
         recon = np.dot(u[:, :svd_filt] * s[:svd_filt], vt[:svd_filt, :])
-        recon_img = np.zeros(field_maps.shape, dtype=np.float32)
-        recon_img[union_mask] = recon
 
         # set the voxel values in the mask to the recon values
-        for i_vol in range(field_maps.shape[-1]):
-            field_maps[new_masks[..., i_vol] > 0, i_vol] = recon_img[
-                new_masks[..., i_vol] > 0, i_vol
-            ]
+        _replace_in_union(field_maps, union_mask, recon, new_masks > 0)
 
 
 def unwrap_phases(

@@ -295,6 +295,55 @@ def test_invert_displacement_maps_rejects_3d():
         invert_displacement_maps(dmap, axis="y")
 
 
+def test_invert_displacement_maps_parallel_matches_serial():
+    """Inverting frames on several threads gives exactly the serial result."""
+    rng = np.random.default_rng(0)
+    data = rng.normal(0.0, 1.5, (10, 12, 8, 6)).astype(np.float32)
+    dmap = nib.Nifti1Image(data, np.diag([2.0, 2.0, 2.0, 1.0]))
+    serial = invert_displacement_maps(dmap, axis="y", ignore_rotation=True)
+    parallel = invert_displacement_maps(dmap, axis="y", ignore_rotation=True, n_cpus=4)
+    np.testing.assert_array_equal(
+        np.asarray(parallel.dataobj), np.asarray(serial.dataobj)
+    )
+    assert np.any(np.asarray(serial.dataobj) != 0)
+
+
+def test_cpp_inverters_leave_input_unchanged():
+    """The C++ inverters return a new array instead of writing into the input."""
+    from warpkit import invert_displacement_field as invert_field_cpp
+    from warpkit import invert_displacement_map as invert_map_cpp
+
+    rng = np.random.default_rng(1)
+    origin, direction, spacing = np.zeros(3), np.eye(3), np.ones(3)
+
+    dmap = np.asfortranarray(rng.normal(0.0, 1.0, (8, 9, 10)))
+    dmap_before = dmap.copy()
+    out = invert_map_cpp(dmap, origin, direction, spacing, axis=1, verbose=False)
+    np.testing.assert_array_equal(dmap, dmap_before)
+    assert not np.shares_memory(out, dmap)
+
+    field = np.asfortranarray(rng.normal(0.0, 1.0, (8, 9, 10, 3)))
+    field_before = field.copy()
+    out = invert_field_cpp(field, origin, direction, spacing, verbose=False)
+    np.testing.assert_array_equal(field, field_before)
+    assert not np.shares_memory(out, field)
+
+
+def test_cpp_inverters_reject_bad_shapes():
+    from warpkit import invert_displacement_field as invert_field_cpp
+    from warpkit import invert_displacement_map as invert_map_cpp
+
+    origin, direction, spacing = np.zeros(3), np.eye(3), np.ones(3)
+    with pytest.raises(ValueError, match="must be 3D"):
+        invert_map_cpp(
+            np.zeros((4, 4)), origin, direction, spacing, axis=1, verbose=False
+        )
+    with pytest.raises(ValueError, match=r"\(x, y, z, 3\)"):
+        invert_field_cpp(
+            np.zeros((4, 4, 4, 2)), origin, direction, spacing, verbose=False
+        )
+
+
 def test_compute_jacobian_determinant_zero_field():
     """The Jacobian determinant of a zero displacement field is identically 1
     (the identity transform doesn't change volume). Exercises the
