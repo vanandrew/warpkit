@@ -946,6 +946,34 @@ def test_fill_holes_matches_scipy(connectivity):
         )
 
 
+def test_fill_holes_respects_structure_across_faces():
+    """A background voxel on a face is only exterior if the structure connects
+    across that face; one that is not is a hole, as scipy has it."""
+    mask = np.ones((3, 3), dtype=bool)
+    mask[0, 1] = False
+    structure = np.zeros((3, 3), dtype=bool)
+    structure[1] = True  # connects along axis 1 only
+    filled = fill_holes(mask, structure)
+    np.testing.assert_array_equal(filled, binary_fill_holes(mask, structure))
+    assert filled[0, 1]
+
+
+def test_fill_holes_matches_scipy_for_arbitrary_structures():
+    rng = np.random.default_rng(11)
+    for _ in range(400):
+        ndim = int(rng.choice([1, 2, 3]))
+        structure = rng.random((3,) * ndim) < rng.choice([0.0, 0.3, 0.6])
+        if rng.random() < 0.8:
+            structure = structure | np.flip(structure)  # symmetric: fast path
+        if rng.random() < 0.1:
+            structure = rng.random((5,) * ndim) < 0.3  # not 3-wide: scipy path
+        shape = tuple(int(n) for n in rng.integers(1, 9, ndim))
+        mask = rng.random(shape) < rng.choice([0.1, 0.5, 0.9])
+        np.testing.assert_array_equal(
+            fill_holes(mask, structure), binary_fill_holes(mask, structure)
+        )
+
+
 def test_fill_holes_fills_enclosed_cavity_only():
     mask = np.zeros((7, 7, 7), dtype=bool)
     mask[1:6, 1:6, 1:6] = True

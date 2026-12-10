@@ -20,6 +20,7 @@ from scipy import signal
 from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
+    binary_fill_holes,
     generate_binary_structure,
 )
 from scipy.ndimage import label as nd_label
@@ -243,20 +244,21 @@ def fill_holes(
 ) -> npt.NDArray[np.bool_]:
     """Fill the holes in a binary mask.
 
-    Gives the same result as :func:`scipy.ndimage.binary_fill_holes` with a
-    symmetric ``structure``: a background voxel is a hole when the
-    background component it belongs to (connected through ``structure``)
-    does not reach the edge of the array. scipy finds those components by
-    dilating from the edge until nothing changes; labelling the background
-    once is much faster.
+    Gives the same result as :func:`scipy.ndimage.binary_fill_holes`: a
+    background voxel is a hole when the background component it belongs to
+    (connected through ``structure``) does not reach outside the array.
+    scipy finds those components by dilating from the edge until nothing
+    changes; for a symmetric 3-wide ``structure`` this labels the background
+    once instead, which is much faster. Any other structure is passed to
+    scipy.
 
     Parameters
     ----------
     mask_data : numpy.ndarray
         Mask; nonzero values are foreground.
     structure : numpy.ndarray of bool
-        Symmetric connectivity structure, with the same number of dimensions
-        as ``mask_data`` and a size of 3 along every axis, for example from
+        Connectivity structure with the same number of dimensions as
+        ``mask_data``, for example from
         :func:`scipy.ndimage.generate_binary_structure`.
 
     Returns
@@ -264,15 +266,26 @@ def fill_holes(
     numpy.ndarray of bool
         ``mask_data`` with its holes filled.
     """
+    structure = np.asarray(structure, dtype=np.bool_)
+    mask_data = np.asarray(mask_data)
+    if structure.shape != (3,) * mask_data.ndim or not np.array_equal(
+        structure, np.flip(structure)
+    ):
+        return cast(npt.NDArray[np.bool_], binary_fill_holes(mask_data, structure))
+
     background = np.logical_not(mask_data)
     labels = cast(
         npt.NDArray[np.int32], cast(tuple, nd_label(background, structure))[0]
     )
-    # Background components that touch any face of the array connect to the
-    # outside, so they are not holes. With a 3-wide structure only voxels on
-    # a face have neighbours outside the array.
+    # A background component reaches outside the array when it has a voxel
+    # on a face that the structure connects across: only voxels on a face have
+    # neighbours outside, and only if the structure has an offset across that
+    # face (a True entry in its outer plane along that axis; by symmetry both
+    # outer planes agree).
     reaches_edge = np.zeros(labels.max() + 1, dtype=np.bool_)
     for axis in range(labels.ndim):
+        if not np.take(structure, 0, axis=axis).any():
+            continue
         for end in (0, -1):
             reaches_edge[np.take(labels, end, axis=axis)] = True
     # label 0 is the foreground itself, which stays set

@@ -912,13 +912,20 @@ def _replace_in_union(
         Spatial mask, shape ``(x, y, z)``, that ``recon`` was computed over.
     recon : numpy.ndarray
         Reconstructed values for the voxels in ``union_mask``, shape
-        ``(n_voxels, frame)``.
+        ``(n_voxels, frame)``. Rounded to float32 before being written.
     select : numpy.ndarray of bool
         Voxels to overwrite, shape ``(x, y, z, frame)``. Must be False outside
         ``union_mask``.
     """
     values = field_maps[union_mask]
-    np.copyto(values, recon, where=select[union_mask], casting="unsafe")
+    # the reconstruction is rounded to float32 whatever the field-map dtype,
+    # as the float32 scratch volume it used to be staged in did
+    np.copyto(
+        values,
+        recon.astype(np.float32, copy=False),
+        where=select[union_mask],
+        casting="unsafe",
+    )
     field_maps[union_mask] = values
 
 
