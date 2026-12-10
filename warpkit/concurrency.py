@@ -130,7 +130,9 @@ def run_executor(
         ``"process"``.
     Exception
         Any exception raised by a call to ``fn`` is re-raised, whether or not
-        ``post_fn`` is given. Calls that have not started yet are cancelled.
+        ``post_fn`` is given. With a pool (``ncpus`` not 1), calls that have
+        not started yet are cancelled; serially, every call has already run
+        by the time the exception is raised.
     """
     # Create executor
     if ncpus == 1:

@@ -1,3 +1,5 @@
+import threading
+
 import numpy as np
 import pytest
 from warpkit.concurrency import DummyExecutor, run_executor
@@ -95,3 +97,33 @@ def test_run_executor_propagates_exceptions(ncpus, executor_type, with_post_fn):
     post_fn = (lambda idx, result: None) if with_post_fn else None
     with pytest.raises(RuntimeError, match="boom"):
         run_executor(ncpus, executor_type, _raise, iter([()]), post_fn=post_fn)
+
+
+def test_run_executor_cancels_queued_calls_after_failure():
+    """After a call raises, calls still waiting in the pool's queue never run.
+
+    Both workers are kept busy: one holds a call that never finishes on its
+    own, the other is free only after the failing call, and every queued call
+    blocks once it starts. So at most one queued call can start before the
+    failure is seen. Without cancellation the idle workers would drain the
+    whole queue once the blocked calls time out.
+    """
+    started = []
+    lock = threading.Lock()
+    never_set = threading.Event()
+
+    def task(kind, i):
+        if kind == "raise":
+            raise RuntimeError("boom")
+        if kind == "queued":
+            with lock:
+                started.append(i)
+        # hold the worker; the timeout only bounds the test if the
+        # cancellation is broken
+        never_set.wait(timeout=1.0)
+
+    n_queued = 4
+    jobs = [("block", -1), ("raise", -1)] + [("queued", i) for i in range(n_queued)]
+    with pytest.raises(RuntimeError, match="boom"):
+        run_executor(2, "thread", task, iter(jobs))
+    assert len(started) <= 1, f"queued calls ran after the failure: {started}"
