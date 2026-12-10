@@ -438,4 +438,7 @@ jobs:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Only pull requests cancel a running pipeline. On main a running build
+  # always finishes, and GitHub keeps just the newest waiting run, so every
+  # burst of merges still ends with a full build of the tip.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
