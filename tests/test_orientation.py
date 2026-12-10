@@ -199,17 +199,20 @@ def test_correction_is_orientation_equivariant(axcodes, ras_references):
 
 
 @pytest.mark.parametrize(
-    "pe_dir, channel, lps_sign",
+    "pe_dir, channel, map_field_sign",
     [
-        ("i", 0, -1.0),  # world x: RAS->LPS flip
-        ("j", 1, -1.0),  # world y: RAS->LPS flip
-        ("k", 2, +1.0),  # world z: no flip
+        # The map -> field sign is the same on every axis. world z used to get
+        # +1 here, which reversed the correction for PE along S/I.
+        ("i", 0, -1.0),
+        ("j", 1, -1.0),
+        ("k", 2, -1.0),
     ],
 )
-def test_displacement_field_known_value_ras(pe_dir, channel, lps_sign):
+def test_displacement_field_known_value_ras(pe_dir, channel, map_field_sign):
     """A constant field map yields a constant displacement field: magnitude
-    ``fmap * trt * voxel`` in the PE world channel (carrying the RAS->LPS flip),
-    and exactly zero in the other two channels."""
+    ``fmap * trt * voxel`` in the PE world channel (negated from the map's
+    content-shift convention to the field's sampling convention), and exactly
+    zero in the other two channels."""
     voxel = (2.0, 3.0, 4.0)
     affine = np.diag([*voxel, 1.0])
     fmap_hz, trt = 10.0, 0.05
@@ -217,7 +220,7 @@ def test_displacement_field_known_value_ras(pe_dir, channel, lps_sign):
     dmap = field_maps_to_displacement_maps(fmap, trt, pe_dir)
     field = displacement_map_to_field(dmap, axis=pe_dir, format="itk", frame=0)
     data = field.get_fdata()
-    expected = fmap_hz * trt * voxel[channel] * lps_sign
+    expected = fmap_hz * trt * voxel[channel] * map_field_sign
     assert_allclose(data[..., channel], expected, atol=1e-5)
     for other in {0, 1, 2} - {channel}:
         assert_allclose(data[..., other], 0.0, atol=1e-6)
@@ -253,3 +256,89 @@ def test_resample_integer_voxel_shift_ras(pe_dir, expected_shift):
     field_data = field.get_fdata()
     assert_allclose(field_data[..., AXIS_MAP["x"]], 0.0, atol=1e-6)
     assert_allclose(field_data[..., AXIS_MAP["z"]], 0.0, atol=1e-6)
+
+
+# storages chosen so the PE voxel axis lands on each world axis, with and
+# without flips: voxel axis -> (world axis, sign)
+_SHIFT_STORAGES = {
+    "RAS": ((0, 1), (1, 1), (2, 1)),
+    "LPS": ((0, -1), (1, -1), (2, 1)),
+    "RSA": ((0, 1), (2, 1), (1, 1)),  # j -> world S
+    "ASR": ((1, 1), (2, 1), (0, 1)),  # i -> A, j -> S, k -> R
+    "SLP": ((2, 1), (0, -1), (1, -1)),  # i -> world S
+}
+
+
+@pytest.mark.parametrize("storage", sorted(_SHIFT_STORAGES))
+@pytest.mark.parametrize("pe_dir", ["i", "j", "k", "i-", "j-", "k-"])
+def test_resample_integer_voxel_shift_every_axis(storage, pe_dir):
+    """The correction shift in voxel terms depends only on the PE voxel axis
+    and polarity, never on which world axis that voxel axis points along.
+
+    A constant field map displacing by exactly two voxels must shift a ramp
+    along the PE voxel axis by -2 voxels for a "+" direction and +2 for "-",
+    the same as the RAS ``j`` anchor above. Before 1.6.1 any PE axis lying
+    along world S/I was shifted the other way, doubling the distortion."""
+    voxel = (2.0, 3.0, 4.0)
+    affine = np.zeros((4, 4))
+    affine[3, 3] = 1.0
+    for vox_axis, (world_axis, sign) in enumerate(_SHIFT_STORAGES[storage]):
+        affine[world_axis, vox_axis] = voxel[vox_axis] * sign
+    shape = (13, 15, 17)
+    ax = AXIS_MAP[pe_dir]
+    # fmap * trt = 20 * 0.1 = 2 voxels along the PE axis, whatever its size
+    fmap = nib.Nifti1Image(np.full(shape, 20.0, np.float32), affine)
+    dmap = field_maps_to_displacement_maps(fmap, 0.1, pe_dir)
+    field = displacement_map_to_field(dmap, axis=pe_dir, format="itk", frame=0)
+    ramp_shape = [1, 1, 1]
+    ramp_shape[ax] = shape[ax]
+    ramp = np.broadcast_to(
+        np.arange(shape[ax], dtype=np.float32).reshape(ramp_shape), shape
+    ).copy()
+    moving = nib.Nifti1Image(ramp, affine)
+    out = resample_image(moving, moving, field).get_fdata()
+
+    centre = [s // 2 for s in shape]
+    index: list[int | slice] = list(centre)
+    index[ax] = slice(4, shape[ax] - 4)  # avoid the clamped edges
+    expected = 2.0 if pe_dir.endswith("-") else -2.0
+    assert_allclose(
+        out[tuple(index)] - ramp[tuple(index)],
+        expected,
+        atol=1e-4,
+        err_msg=f"{storage} PED {pe_dir!r}",
+    )
+
+
+@pytest.mark.parametrize("pe_dir", ["j", "j-"])
+@pytest.mark.parametrize("storage", ["RSA", "ASR"])
+def test_reconstruction_independent_of_pe_world_axis(storage, pe_dir):
+    """The same voxel-space field map gives the same voxel-space correction
+    maps whether the PE voxel axis points along world A (RAS) or world S.
+
+    Uses a non-constant field, so it also covers the inversion step (for a
+    constant field the inverse is just the negation and hides a sign error)."""
+    shape = (12, 14, 10)
+    g = np.indices(shape).astype(np.float32)
+    fmap = 15.0 * np.exp(
+        -(((g[0] - 6) / 4) ** 2 + ((g[1] - 6) / 3) ** 2 + ((g[2] - 5) / 3) ** 2)
+    )
+    fmap4 = np.stack([fmap, 0.8 * fmap], axis=-1)
+    voxel = (2.0, 3.0, 4.0)
+    affines = {"RAS": np.diag([*voxel, 1.0])}
+    affines[storage] = np.zeros((4, 4))
+    affines[storage][3, 3] = 1.0
+    for vox_axis, (world_axis, sign) in enumerate(_SHIFT_STORAGES[storage]):
+        affines[storage][world_axis, vox_axis] = voxel[vox_axis] * sign
+    results = {
+        name: reconstruct_displacement_and_field_maps(
+            nib.Nifti1Image(fmap4, aff), 0.05, pe_dir
+        )
+        for name, aff in affines.items()
+    }
+    for out_idx in range(2):  # displacement maps, undistorted field maps
+        assert_allclose(
+            results[storage][out_idx].get_fdata(),
+            results["RAS"][out_idx].get_fdata(),
+            atol=1e-4,
+        )
