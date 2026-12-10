@@ -429,8 +429,9 @@ image1_direction : array_like of float64, shape (3, 3)
     Direction cosines of `image1`.
 image1_spacing : array_like of float64, shape (3,)
     Voxel size of `image1`.
-image2 : array_like of float64, shape (mx, my, mz)
-    Second image; nonzero voxels are foreground.
+image2 : array_like of float64, shape (nx, ny, nz)
+    Second image; nonzero voxels are foreground. Must have the same shape as
+    `image1`; reconcile differing image extents before calling this function.
 image2_origin : array_like of float64, shape (3,)
     Physical coordinates of `image2`'s voxel ``(0, 0, 0)``.
 image2_direction : array_like of float64, shape (3, 3)
