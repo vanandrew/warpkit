@@ -7,6 +7,10 @@ on:
   pull_request:
     branches:
       - 'main'
+    # `closed` is only here to cancel a closed PR's queued/running pipeline:
+    # this run joins the same concurrency group (cancel-in-progress) and every
+    # job below skips itself on that event.
+    types: [opened, synchronize, reopened, closed]
   release:
     types:
       - published
@@ -18,8 +22,40 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    # On pull requests, the packaging jobs (Docker image, PyInstaller bundles)
+    # only run when packaging-related files change. They always run on pushes
+    # to main, releases and manual runs.
+    name: Detect changed paths
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    outputs:
+      packaging: ${{ steps.filter.outputs.packaging }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          fetch-depth: 2
+      - name: Check for packaging changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The PR checkout is a merge commit; its first parent is the base.
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|packaging/|pyproject\.toml|uv\.lock|CMakeLists\.txt|\.github/workflows/build\.yml)'; then
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "packaging=false" >> "$GITHUB_OUTPUT"
+          fi
   lint:
     name: Lint and type-check
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -35,23 +71,24 @@ jobs:
       - name: Ruff format check
         run: uvx ruff format --check
       - name: Install dev dependencies
-        run: uv sync --group dev -v
+        # Pyright reads the extension's types from warpkit_cpp.pyi, so the
+        # extension (and ITK) doesn't need to be built here.
+        run: uv sync --group dev --no-install-project
       - name: Pyright
         run: uvx pyright
   wheels-build:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
-        python-versions: [
-          {version: '3.11', glob: cp311*},
-          {version: '3.12', glob: cp312*},
-          {version: '3.13', glob: cp313*},
-          {version: '3.14', glob: cp314-*},
-          {version: '3.14t', glob: cp314t*},
-          {version: '3.15', glob: cp315-*},
-          {version: '3.15t', glob: cp315t*}
-          ]
+        # Pull requests build the oldest and newest CPython (GIL and
+        # free-threaded). Pushes to main, releases and manual runs build every
+        # version, so the full matrix is still checked before anything ships.
+        python-versions: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"version":"3.11","glob":"cp311*"},{"version":"3.15","glob":"cp315-*"},{"version":"3.15t","glob":"cp315t*"}]'
+          || '[{"version":"3.11","glob":"cp311*"},{"version":"3.12","glob":"cp312*"},{"version":"3.13","glob":"cp313*"},{"version":"3.14","glob":"cp314-*"},{"version":"3.14t","glob":"cp314t*"},{"version":"3.15","glob":"cp315-*"},{"version":"3.15t","glob":"cp315t*"}]') }}
     name: Python ${{ matrix.python-versions.version }} wheel on ${{ matrix.os }}
+    if: github.event.action != 'closed'
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -77,6 +114,8 @@ jobs:
           path: ./wheelhouse/*.whl
   binaries-build-linux:
     name: PyInstaller bundle (${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.packaging == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -129,6 +168,8 @@ jobs:
           if-no-files-found: error
   binaries-build-macos:
     name: PyInstaller bundle (macos-arm64)
+    needs: changes
+    if: needs.changes.outputs.packaging == 'true'
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -188,6 +229,7 @@ jobs:
           gh release upload "${{ github.event.release.tag_name }}" bins/*.zip --clobber --repo "${{ github.repository }}"
   sdist-build:
     name: Sdist and coverage
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -223,6 +265,9 @@ jobs:
     # installs the lowest versions pyproject.toml allows (on the lowest
     # supported Python) so the declared floors stay honest.
     name: Test minimum dependency versions
+    # Reuses the Python 3.11 manylinux wheel from wheels-build instead of
+    # compiling ITK again.
+    needs: wheels-build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -235,8 +280,11 @@ jobs:
         run: uv python install 3.11
       - name: Resolve minimum runtime dependencies
         run: uv pip compile pyproject.toml --resolution lowest-direct --python-version 3.11 --no-header -o min-requirements.txt
-      - name: Build wheel
-        run: uv build --wheel --python 3.11 -o dist
+      - name: Download Python 3.11 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: wheel-ubuntu-latest-cp3.11
+          path: dist
       - name: Install minimum dependencies and test
         run: |
           uv venv --python 3.11 .venv-min
@@ -265,6 +313,8 @@ jobs:
     - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
   docker-build:
     name: Docker build (${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.packaging == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -367,20 +417,23 @@ jobs:
     # Single required status check for branch protection, so the required
     # list doesn't need editing whenever the wheel matrix changes.
     name: All CI checks passed
-    if: always()
-    # Only list jobs that run on every trigger (no job-level `if:`): a
-    # `skipped` result is treated as a failure, so a job that silently didn't
-    # run can't let a PR through.
-    needs: [lint, wheels-build, binaries-build-linux, binaries-build-macos, sdist-build, min-deps, docker-build]
+    if: always() && github.event.action != 'closed'
+    # Packaging jobs are skipped on PRs that don't touch packaging files, so
+    # `skipped` is accepted; any failure or cancellation fails the gate. If
+    # `changes` itself fails, it reports `failure` here.
+    needs: [changes, lint, wheels-build, binaries-build-linux, binaries-build-macos, sdist-build, min-deps, docker-build]
     runs-on: ubuntu-latest
     steps:
-      - name: Fail unless every needed job succeeded
+      - name: Fail if any needed job failed or was cancelled
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "needed job results: $RESULTS"
           for r in $RESULTS; do
-            [ "$r" = "success" ] || exit 1
+            case "$r" in
+              success|skipped) ;;
+              *) exit 1 ;;
+            esac
           done
 
 concurrency:
