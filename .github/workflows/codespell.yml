@@ -7,6 +7,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # "closed" starts a run whose only effect is to cancel in-flight runs for
+    # the PR through the concurrency group; the job below skips itself.
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
@@ -19,6 +22,7 @@ concurrency:
 jobs:
   codespell:
     name: Check for spelling errors
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
 
     steps:
