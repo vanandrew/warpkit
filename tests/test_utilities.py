@@ -612,3 +612,87 @@ def test_compute_jacobian_determinant_constant_translation_is_one():
     # Trim a 1-voxel border to skip any boundary differencing artifacts.
     interior = jdet.get_fdata()[1:-1, 1:-1, 1:-1]
     assert_allclose(interior, 1.0, atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# compute_jacobian_determinant on non-trivial (linear) fields
+# ---------------------------------------------------------------------------
+
+# A small, general (non-symmetric) displacement gradient du/dx.
+_JACOBIAN_GRADIENT = np.array(
+    [[0.08, 0.02, -0.01], [0.01, -0.05, 0.03], [-0.02, 0.01, 0.06]]
+)
+
+
+def _linear_field_image(
+    shape: tuple[int, int, int],
+    zooms: tuple[float, float, float],
+    euler_deg: tuple[float, float, float],
+    flips: tuple[int, int, int],
+) -> tuple[nib.Nifti1Image, np.ndarray]:
+    """Field u(x) = G (x - c) in world (mm) coordinates on an arbitrary grid.
+
+    Returns the itk-format field image and the world coordinates of each voxel.
+    """
+    from nibabel.affines import apply_affine
+    from transforms3d.euler import euler2mat
+
+    rotation = euler2mat(*np.deg2rad(euler_deg)) @ np.diag(flips)
+    affine = np.eye(4)
+    affine[:3, :3] = rotation @ np.diag(zooms)
+    affine[:3, 3] = [-30.0, 20.0, -10.0]
+    ijk = np.stack(np.meshgrid(*map(np.arange, shape), indexing="ij"), axis=-1)
+    xyz = apply_affine(affine, ijk.reshape(-1, 3))
+    field = (xyz - xyz.mean(axis=0)) @ _JACOBIAN_GRADIENT.T
+    return nib.Nifti1Image(field.reshape(*shape, 3), affine), xyz
+
+
+def test_compute_jacobian_determinant_cpp_uses_voxel_size():
+    """Regression: derivatives must be per mm, not per voxel. On a 2 mm grid,
+    u_x = 0.1 * x (mm) has Jacobian 1.1; per-voxel differencing gave 1.2."""
+    from warpkit.warpkit_cpp import (
+        compute_jacobian_determinant as compute_jacobian_determinant_cpp,
+    )
+
+    n, spacing = 12, 2.0
+    field = np.zeros((n, n, n, 3))
+    field[..., 0] = 0.1 * spacing * np.arange(n)[:, None, None]
+    jdet = compute_jacobian_determinant_cpp(
+        field, np.zeros(3), np.eye(3), np.full(3, spacing)
+    )
+    assert_allclose(jdet[1:-1, 1:-1, 1:-1], 1.1, rtol=1e-10)
+
+
+@pytest.mark.parametrize(
+    ("zooms", "euler_deg", "flips"),
+    [
+        ((1.0, 1.0, 1.0), (0, 0, 0), (1, 1, 1)),  # RAS, 1 mm isotropic
+        ((2.0, 2.0, 2.0), (0, 0, 0), (1, 1, 1)),  # RAS, 2 mm isotropic
+        ((1.5, 2.0, 3.0), (12, -8, 25), (-1, -1, -1)),  # oblique, anisotropic, LPI
+        ((2.5, 1.2, 2.0), (-20, 15, 5), (1, -1, 1)),  # oblique, anisotropic, mixed
+    ],
+)
+def test_compute_jacobian_determinant_linear_field_any_grid(zooms, euler_deg, flips):
+    """For u(x) = G x the Jacobian determinant is det(I + G) everywhere,
+    independent of voxel size, orientation, and voxel ordering."""
+    field, _ = _linear_field_image((14, 16, 12), zooms, euler_deg, flips)
+    jdet = compute_jacobian_determinant(field).get_fdata()
+    expected = np.linalg.det(np.eye(3) + _JACOBIAN_GRADIENT)
+    assert_allclose(jdet[1:-1, 1:-1, 1:-1], expected, rtol=1e-8)
+
+
+def test_compute_jacobian_determinant_matches_resample_volume_change():
+    """The Jacobian describes the mapping resample_image applies: resampling
+    through the field scales total intensity by 1 / det(J). Uses an oblique,
+    anisotropic, non-RAS grid so frame mix-ups would show."""
+    from warpkit.utilities import resample_image
+
+    shape = (40, 44, 36)
+    field, xyz = _linear_field_image(shape, (1.5, 2.0, 3.0), (12, -8, 25), (-1, -1, -1))
+    r2 = ((xyz - xyz.mean(axis=0)) ** 2).sum(axis=1)
+    blob = np.exp(-r2 / 100.0).reshape(shape)  # Gaussian, sigma ~7 mm
+    image = nib.Nifti1Image(blob, field.affine)
+
+    resampled = resample_image(image, image, field).get_fdata()
+    jdet = compute_jacobian_determinant(field).get_fdata()[1:-1, 1:-1, 1:-1]
+    assert_allclose(blob.sum() / resampled.sum(), jdet.mean(), rtol=5e-3)

@@ -294,19 +294,32 @@ py::array_t<T, py::array::f_style> compute_jacobian_determinant(py::array_t<T, p
     }
     typename DisplacementFieldType::SpacingType field_spacing({spacing.at(0), spacing.at(1), spacing.at(2)});
 
-    // Create the displacement field and fill it with data
+    // Create the displacement field and fill it with data.
+    //
+    // The input vectors are in the physical frame defined by `direction`, but
+    // DisplacementFieldJacobianDeterminantFilter differentiates along voxel
+    // axes and ignores the image direction. Expressing each vector in the
+    // voxel-axis frame (v = D^-1 u) and letting the filter scale derivatives
+    // by 1/spacing yields J = I + D^-1 A D, where A = du/dx is the physical
+    // gradient; det(J) = det(I + A), the physical Jacobian determinant.
     typename DisplacementFieldType::Pointer field = DisplacementFieldType::New();
     field->SetRegions(field_region);
     field->SetOrigin(field_origin);
     field->SetDirection(field_direction);
     field->SetSpacing(field_spacing);
     field->Allocate();
+    const auto inverse_direction = field_direction.GetInverse();
     itk::ImageRegionIteratorWithIndex<DisplacementFieldType> field_it(field, field->GetLargestPossibleRegion());
     for (field_it.GoToBegin(); !field_it.IsAtEnd(); ++field_it) {
-        field_it.Set(itk::Vector<T, 3>(
-            {displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 0),
-             displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 1),
-             displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 2)}));
+        const auto& idx = field_it.GetIndex();
+        const T u[3] = {displacement_field.at(idx[0], idx[1], idx[2], 0),
+                        displacement_field.at(idx[0], idx[1], idx[2], 1),
+                        displacement_field.at(idx[0], idx[1], idx[2], 2)};
+        itk::Vector<T, 3> v;
+        for (unsigned int r = 0; r < 3; r++) {
+            v[r] = inverse_direction(r, 0) * u[0] + inverse_direction(r, 1) * u[1] + inverse_direction(r, 2) * u[2];
+        }
+        field_it.Set(v);
     }
 
     // Create filter for computing jacobian determinant
@@ -315,9 +328,9 @@ py::array_t<T, py::array::f_style> compute_jacobian_determinant(py::array_t<T, p
     typename DisplacementFieldJacobianDeterminantFilterType::Pointer jacobian_filter =
         DisplacementFieldJacobianDeterminantFilterType::New();
 
-    // Pass displacement fields into jacobian filters
+    // Differentiate with respect to physical distance (mm), not voxel index.
     jacobian_filter->SetInput(field);
-    jacobian_filter->SetUseImageSpacingOff();
+    jacobian_filter->SetUseImageSpacingOn();
 
     // Get the jacobian determinant fields
     typename DisplacementFieldJacobianDeterminantFilterType::OutputImagePointer jacobian_determinant =

@@ -330,13 +330,15 @@ The determinant measures local volume change: 1 means no change, values below
 Parameters
 ----------
 displacement_field : array_like of float64, shape (nx, ny, nz, 3)
-    Displacement vectors; the last axis holds the three components.
+    Displacement vectors in physical coordinates (normally mm). The last axis
+    holds the components along the physical axes defined by `direction`.
 origin : array_like of float64, shape (3,)
     Physical coordinates of voxel ``(0, 0, 0)``. Does not affect the result.
 direction : array_like of float64, shape (3, 3)
-    Direction cosines. Does not affect the result.
+    Direction cosines; column ``j`` is the physical direction of voxel axis
+    ``j``.
 spacing : array_like of float64, shape (3,)
-    Voxel size. Does not affect the result.
+    Voxel size along each voxel axis, in the same units as the displacements.
 
 Returns
 -------
@@ -349,12 +351,11 @@ warpkit.utilities.compute_jacobian_determinant : NIfTI-aware wrapper.
 
 Notes
 -----
-Derivatives are taken per voxel step, ignoring voxel size and orientation:
-the result is ``det(I + du/di)``, where ``i`` is the voxel index. It equals
-the physical Jacobian when displacement components are expressed along the
-voxel axes in voxel units, or in mm along those axes with 1 mm isotropic voxels.
-For world-axis mm components, unit spacing alone is insufficient: the voxel
-axes must also coincide with the world axes (identity `direction`).
+The result is ``det(I + du/dx)``, where ``u`` is the displacement and ``x`` the
+physical position, i.e. the volume change of the mapping ``x -> x + u(x)``
+used by :func:`resample`. Derivatives are central differences between
+neighboring voxels; at the edge of the volume the outermost value is
+repeated.
 )pbdoc",
           py::arg("displacement_field"), py::arg("origin"), py::arg("direction"), py::arg("spacing"),
           py::return_value_policy::move);
