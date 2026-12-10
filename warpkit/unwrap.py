@@ -1338,6 +1338,42 @@ def compute_field_maps(
     return nib.Nifti1Image(field_maps, unwrapped[0].affine, unwrapped[0].header)
 
 
+def _select_frames(
+    imgs: list[nib.Nifti1Image], frames: list[int] | None
+) -> list[nib.Nifti1Image]:
+    """Return images holding only the requested frames, as 4D.
+
+    A 3D image is treated as a single frame and gains a trailing frame axis
+    of length 1. With ``frames`` None, every frame is kept and 4D images are
+    returned unchanged.
+
+    Parameters
+    ----------
+    imgs : list[nibabel.Nifti1Image]
+        3D ``(x, y, z)`` or 4D ``(x, y, z, n_frames)`` images.
+    frames : list[int] or None
+        Indices of the frames to keep, in output order. None keeps every
+        frame.
+
+    Returns
+    -------
+    list[nibabel.Nifti1Image]
+        4D images whose frame ``i`` is input frame ``frames[i]``.
+    """
+    selected = []
+    for img in imgs:
+        if img.ndim == 3:
+            frame_list = frames if frames is not None else [0]
+            data = np.asanyarray(img.dataobj)[..., np.newaxis][..., frame_list]
+        elif frames is None:
+            selected.append(img)
+            continue
+        else:
+            data = np.stack([img.dataobj[..., f] for f in frames], axis=-1)
+        selected.append(nib.Nifti1Image(data, img.affine, img.header))
+    return selected
+
+
 def unwrap_and_compute_field_maps(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -1360,11 +1396,13 @@ def unwrap_and_compute_field_maps(
     Parameters
     ----------
     phase : list[nibabel.Nifti1Image]
-        Wrapped phase images, one 4D image of shape ``(x, y, z, n_frames)``
-        per echo, at least two echoes.
+        Wrapped phase images, one per echo, at least two echoes. All images
+        must be 3D ``(x, y, z)`` or all 4D ``(x, y, z, n_frames)``; a 3D image
+        is treated as a single frame.
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one per echo, in the same order and with the same
-        shape and affine as ``phase``.
+        shape and affine as ``phase``. The magnitude frames selected by
+        ``frames`` weight the field-map fit for the matching phase frames.
     tes : list[float] or tuple[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
@@ -1393,7 +1431,8 @@ def unwrap_and_compute_field_maps(
     Returns
     -------
     nibabel.Nifti1Image
-        Field maps in Hz, float32, shape ``(x, y, z, len(frames))``.
+        Field maps in Hz, float32, shape ``(x, y, z, len(frames))``; output
+        frame ``i`` corresponds to input frame ``frames[i]``.
 
     See Also
     --------
@@ -1412,10 +1451,13 @@ def unwrap_and_compute_field_maps(
         n_cpus=n_cpus,
         debug=debug,
     )
+    # compute_field_maps pairs output frame i with magnitude frame i, so give it
+    # the magnitude frames that were unwrapped (as 4D, for 3D input) rather than
+    # the full input series.
     return compute_field_maps(
         unwrapped_imgs,
         masks_img,
-        mag,
+        _select_frames(mag, frames),
         tes,
         border_filt=border_filt,
         svd_filt=svd_filt,

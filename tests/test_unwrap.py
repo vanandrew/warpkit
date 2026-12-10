@@ -9,6 +9,7 @@ from warpkit.unwrap import (
     compute_field_maps,
     compute_offset,
     reject_outliers,
+    unwrap_and_compute_field_maps,
 )
 
 # ---------------------------------------------------------------------------
@@ -145,6 +146,55 @@ def test_compute_field_maps_rejects_mismatched_spatial_shape():
     bad_masks = nib.Nifti1Image(np.ones((5, 4, 4, 2), dtype=np.int8), np.eye(4))
     with pytest.raises(ValueError, match="masks must have shape"):
         compute_field_maps(unwrapped, bad_masks, mag, tes)
+
+
+# ---------------------------------------------------------------------------
+# unwrap_and_compute_field_maps: frame selection
+# ---------------------------------------------------------------------------
+
+
+def _take_frames(imgs, frames):
+    return [
+        nib.Nifti1Image(np.asanyarray(img.dataobj)[..., frames], img.affine, img.header)
+        for img in imgs
+    ]
+
+
+def test_unwrap_and_compute_field_maps_frames_use_matching_magnitude(test_data):
+    """With a ``frames`` subset, each output frame is fitted with the magnitude
+    of the same input frame: the result matches running on pre-sliced data."""
+    frames = [3, 7]
+    tes = test_data["tes"]
+    subset = unwrap_and_compute_field_maps(
+        test_data["phase"], test_data["mag"], tes, frames=frames, n_cpus=1
+    )
+    sliced = unwrap_and_compute_field_maps(
+        _take_frames(test_data["phase"], frames),
+        _take_frames(test_data["mag"], frames),
+        tes,
+        n_cpus=1,
+    )
+    assert subset.shape == (*test_data["phase"][0].shape[:3], len(frames))
+    assert_allclose(subset.get_fdata(), sliced.get_fdata(), atol=1e-5)
+
+
+def test_unwrap_and_compute_field_maps_accepts_3d(test_data):
+    """A 3D (single-volume) input is processed as one frame."""
+    tes = test_data["tes"]
+    as_3d = unwrap_and_compute_field_maps(
+        [img.slicer[..., 0] for img in test_data["phase"]],
+        [img.slicer[..., 0] for img in test_data["mag"]],
+        tes,
+        n_cpus=1,
+    )
+    as_4d = unwrap_and_compute_field_maps(
+        _take_frames(test_data["phase"], [0]),
+        _take_frames(test_data["mag"], [0]),
+        tes,
+        n_cpus=1,
+    )
+    assert as_3d.shape == (*test_data["phase"][0].shape[:3], 1)
+    assert_allclose(as_3d.get_fdata(), as_4d.get_fdata(), atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
