@@ -20,11 +20,11 @@ from scipy import signal
 from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
-    binary_fill_holes,
     generate_binary_structure,
 )
+from scipy.ndimage import label as nd_label
 from skimage.filters import threshold_otsu  # type: ignore
-from skimage.measure import label, regionprops
+from skimage.measure import label
 from transforms3d.affines import decompose44
 
 from . import (
@@ -238,6 +238,48 @@ def rescale_phase(
     return (data - float(min)) / span * 2 * np.pi - np.pi
 
 
+def fill_holes(
+    mask_data: npt.NDArray, structure: npt.NDArray[np.bool_]
+) -> npt.NDArray[np.bool_]:
+    """Fill the holes in a binary mask.
+
+    Gives the same result as :func:`scipy.ndimage.binary_fill_holes` with a
+    symmetric ``structure``: a background voxel is a hole when the
+    background component it belongs to (connected through ``structure``)
+    does not reach the edge of the array. scipy finds those components by
+    dilating from the edge until nothing changes; labelling the background
+    once is much faster.
+
+    Parameters
+    ----------
+    mask_data : numpy.ndarray
+        Mask; nonzero values are foreground.
+    structure : numpy.ndarray of bool
+        Symmetric connectivity structure, with the same number of dimensions
+        as ``mask_data`` and a size of 3 along every axis, for example from
+        :func:`scipy.ndimage.generate_binary_structure`.
+
+    Returns
+    -------
+    numpy.ndarray of bool
+        ``mask_data`` with its holes filled.
+    """
+    background = np.logical_not(mask_data)
+    labels = cast(
+        npt.NDArray[np.int32], cast(tuple, nd_label(background, structure))[0]
+    )
+    # Background components that touch any face of the array connect to the
+    # outside, so they are not holes. With a 3-wide structure only voxels on
+    # a face have neighbours outside the array.
+    reaches_edge = np.zeros(labels.max() + 1, dtype=np.bool_)
+    for axis in range(labels.ndim):
+        for end in (0, -1):
+            reaches_edge[np.take(labels, end, axis=axis)] = True
+    # label 0 is the foreground itself, which stays set
+    reaches_edge[0] = False
+    return cast(npt.NDArray[np.bool_], np.logical_not(reaches_edge[labels]))
+
+
 def get_largest_connected_component(
     mask_data: npt.NDArray[np.bool_],
 ) -> npt.NDArray[np.bool_]:
@@ -256,12 +298,13 @@ def get_largest_connected_component(
         ``mask_data`` has no nonzero voxels.
     """
     # get the largest connected component
-    labelled_mask = label(mask_data)
-    props = regionprops(labelled_mask)
-    if not props:
+    labelled_mask = cast(npt.NDArray[np.intp], label(mask_data))
+    # voxel count of each component (label 0 is the background); argmax takes
+    # the lowest label among equally large components
+    areas = np.bincount(labelled_mask.ravel())
+    if areas.size <= 1:
         return np.zeros(np.shape(mask_data), dtype=np.bool_)
-    sorted_props = sorted(props, key=lambda x: x.area, reverse=True)
-    mask_data = labelled_mask == sorted_props[0].label
+    mask_data = labelled_mask == int(np.argmax(areas[1:])) + 1
 
     # return the mask
     return mask_data
@@ -317,7 +360,7 @@ def _brain_mask_base(mag_shortest: npt.NDArray) -> npt.NDArray[np.bool_]:
     # get the otsu threshold
     threshold = threshold_otsu(mag_shortest)
     mask_data = mag_shortest > threshold
-    mask_data = cast(npt.NDArray[np.float32], binary_fill_holes(mask_data, strel))
+    mask_data = fill_holes(mask_data, strel)
 
     # erode mask
     mask_data = cast(

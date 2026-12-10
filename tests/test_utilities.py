@@ -5,6 +5,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from scipy.ndimage import binary_fill_holes, generate_binary_structure
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -18,6 +19,7 @@ from warpkit.utilities import (
     displacement_map_to_field,
     displacement_maps_to_field_maps,
     field_maps_to_displacement_maps,
+    fill_holes,
     get_largest_connected_component,
     get_ras_orient_transform,
     get_x_orient_transform,
@@ -929,3 +931,39 @@ def test_compute_jacobian_determinant_matches_resample_volume_change():
     resampled = resample_image(image, image, field).get_fdata()
     jdet = compute_jacobian_determinant(field).get_fdata()[1:-1, 1:-1, 1:-1]
     assert_allclose(blob.sum() / resampled.sum(), jdet.mean(), rtol=5e-3)
+
+
+@pytest.mark.parametrize("connectivity", [1, 2, 3])
+def test_fill_holes_matches_scipy(connectivity):
+    """fill_holes gives exactly scipy's binary_fill_holes on random masks."""
+    rng = np.random.default_rng(connectivity)
+    structure = generate_binary_structure(3, connectivity)
+    for _ in range(200):
+        shape = tuple(int(n) for n in rng.integers(1, 10, 3))
+        mask = rng.random(shape) < rng.choice([0.1, 0.5, 0.9])
+        np.testing.assert_array_equal(
+            fill_holes(mask, structure), binary_fill_holes(mask, structure)
+        )
+
+
+def test_fill_holes_fills_enclosed_cavity_only():
+    mask = np.zeros((7, 7, 7), dtype=bool)
+    mask[1:6, 1:6, 1:6] = True
+    mask[3, 3, 3] = False  # enclosed: filled
+    mask[3, 0:3, 1] = False  # channel to the edge, apart from the cavity: kept open
+    structure = generate_binary_structure(3, 2)
+    filled = fill_holes(mask, structure)
+    np.testing.assert_array_equal(filled, binary_fill_holes(mask, structure))
+    assert filled[3, 3, 3]
+    assert not filled[3, 1, 1]
+    assert not filled[0, 0, 0]
+
+
+def test_get_largest_connected_component_ties_take_lowest_label():
+    mask = np.zeros((9, 3, 3), dtype=bool)
+    mask[0:2] = True  # first component, 18 voxels
+    mask[5:7] = True  # second component, same size
+    largest = get_largest_connected_component(mask)
+    np.testing.assert_array_equal(largest[0:2], True)
+    assert not largest[5:7].any()
+    assert not get_largest_connected_component(np.zeros((3, 3, 3), bool)).any()

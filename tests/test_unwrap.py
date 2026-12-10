@@ -512,3 +512,22 @@ def test_unwrap_phases_echo_order_does_not_change_results(test_data):
         n_cpus=1,
     )
     assert_allclose(shuffled_fmaps.get_fdata(), sorted_fmaps.get_fdata(), atol=1e-4)
+
+
+@pytest.mark.parametrize("n_voxels", [0, 1, 2, 60])
+def test_mean_over_frames_matches_masked_mean(n_voxels):
+    """The frame-major average reproduces np.mean of the masked gather bit for bit."""
+    from warpkit.unwrap import _mean_over_frames
+
+    rng = np.random.default_rng(n_voxels)
+    echo_1 = rng.normal(0.0, 3.0, (6, 5, 4, 30)).astype(np.float32)
+    frames = np.ascontiguousarray(np.moveaxis(echo_1, -1, 0))
+    mask = np.zeros(echo_1.shape[:3], dtype=bool)
+    mask.flat[rng.choice(mask.size, n_voxels, replace=False)] = True
+    for k in (1, 2, 7, 8, 9, 30):
+        indices = np.sort(rng.choice(30, k, replace=False))
+        with np.errstate(invalid="ignore"):
+            expected = np.mean(echo_1[mask][:, indices], axis=-1)
+            got = _mean_over_frames(echo_1, frames, mask, indices)
+        np.testing.assert_array_equal(got, expected)
+        np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))

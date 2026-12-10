@@ -18,7 +18,6 @@ import numpy.typing as npt
 from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
-    binary_fill_holes,
     gaussian_filter,
     generate_binary_structure,
 )
@@ -32,6 +31,7 @@ from .utilities import (
     _finish_brain_mask,
     corr2_coeff,
     create_brain_mask,
+    fill_holes,
     get_largest_connected_component,
     rescale_phase,
 )
@@ -542,7 +542,7 @@ def unwrap_phase(
 
         vq_mask = vq > threshold_otsu(vq)
         strel = generate_binary_structure(3, 2)
-        vq_mask = cast(npt.NDArray[np.bool_], binary_fill_holes(vq_mask, strel))
+        vq_mask = fill_holes(vq_mask, strel)
         # get largest connected component
         vq_mask = get_largest_connected_component(vq_mask)
 
@@ -645,6 +645,50 @@ def unwrap_phase(
     return unwrapped, final_mask
 
 
+def _mean_over_frames(
+    echo_1: npt.NDArray,
+    echo_1_frames: npt.NDArray | None,
+    mask: npt.NDArray[np.bool_],
+    indices: npt.NDArray[np.intp],
+) -> npt.NDArray:
+    """Average the selected frames of ``echo_1`` at the voxels in ``mask``.
+
+    Parameters
+    ----------
+    echo_1 : numpy.ndarray
+        Data of shape ``(x, y, z, frame)``.
+    echo_1_frames : numpy.ndarray or None
+        The same data, frame-major and C-contiguous, shape
+        ``(frame, x, y, z)``, or None.
+    mask : numpy.ndarray of bool
+        Voxels to average, shape ``(x, y, z)``.
+    indices : numpy.ndarray of int
+        Frames to average, in ascending order.
+
+    Returns
+    -------
+    numpy.ndarray
+        Voxelwise mean over ``indices``, one value per voxel in ``mask``.
+    """
+    if (
+        echo_1_frames is None
+        or echo_1.dtype != np.float32
+        or len(indices) == 0
+        # a single row is C-contiguous too, so np.mean would sum it pairwise
+        or np.count_nonzero(mask) < 2
+    ):
+        return np.mean(echo_1[mask][:, indices], axis=-1)
+    # ``echo_1[mask][:, indices]`` comes out Fortran-ordered, so np.mean adds
+    # the selected frames one at a time, in order, in float32, and then divides
+    # by an intp count. Doing exactly that with whole contiguous frames gives
+    # the same bits without gathering an (n_voxels, n_frames) copy.
+    total = echo_1_frames[indices[0]].copy()
+    for i in indices[1:]:
+        total += echo_1_frames[i]
+    summed = total[mask]
+    return np.true_divide(summed, np.intp(len(indices)), out=summed, casting="unsafe")
+
+
 def check_temporal_consistency_corr(
     unwrapped_data: npt.NDArray,
     unwrapped_echo_1: npt.NDArray,
@@ -654,6 +698,7 @@ def check_temporal_consistency_corr(
     frame_idx,
     masks: npt.NDArray,
     threshold: float = 0.98,
+    echo_1_frames: npt.NDArray | None = None,
 ):
     """Make one frame's unwrapping solution temporally consistent.
 
@@ -691,6 +736,11 @@ def check_temporal_consistency_corr(
     threshold : float, default 0.98
         Minimum correlation with frame ``t`` for a frame to contribute to the
         voxelwise average.
+    echo_1_frames : numpy.ndarray or None, default None
+        The same data as ``unwrapped_echo_1`` stored frame-major, shape
+        ``(frame, x, y, z)``, C-contiguous. Optional: when given, the
+        voxelwise average is accumulated from whole frames, which is much
+        faster and gives the same result.
     """
     logging.info(f"Computing temporal consistency check for frame: {t}")
 
@@ -715,7 +765,7 @@ def check_temporal_consistency_corr(
     mask = masks[..., t] > 0
 
     # for each frame compute the mean value along the time axis (masked by indices and mask)
-    mean_voxels = np.mean(unwrapped_echo_1[mask][:, indices], axis=-1)
+    mean_voxels = _mean_over_frames(unwrapped_echo_1, echo_1_frames, mask, indices)
 
     # for this frame figure out the integer multiple that minimizes the value to the mean voxel
     int_map = np.round((mean_voxels - unwrapped_echo_1[mask, t]) / (2 * np.pi)).astype(
@@ -928,6 +978,7 @@ def svd_filtering(
 
         # do temporal filtering of border voxels with SVD
         u, s, vt = np.linalg.svd(smoothed_field_maps[union_mask], full_matrices=False)
+        del smoothed_field_maps
 
         # first pass of SVD filtering
         recon = np.dot(
@@ -936,6 +987,8 @@ def svd_filtering(
 
         # set the border voxels in the field map to the recon values
         _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
+        # free the factors before the next SVD allocates its own
+        del u, s, vt, recon
 
         # do second SVD filtering pass
         u, s, vt = np.linalg.svd(field_maps[union_mask], full_matrices=False)
@@ -947,6 +1000,7 @@ def svd_filtering(
 
         # set the border voxels in the field map to the recon values
         _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
+        del u, s, vt, recon
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
@@ -1198,10 +1252,9 @@ def unwrap_phases(
         post_fn=save_unwrapped_and_mask,
     )
 
-    def temporal_consistency_iterator(unwrapped, tes, mag, frames, masks):
-        # Make a copy of the first echo data
-        unwrapped_echo_1 = unwrapped[..., 0, :].copy()
-
+    def temporal_consistency_iterator(
+        unwrapped, unwrapped_echo_1, tes, mag, frames, masks
+    ):
         logging.info("Computing temporal consistency...")
         for t, frame_idx in enumerate(frames):
             yield (
@@ -1218,12 +1271,21 @@ def unwrap_phases(
         logging.info(f"Temporal consistency check for frame {idx} complete.")
 
     if not debug:
+        # Make a copy of the first echo data, as frames are corrected in place
+        # while others still read it; also keep it frame-major so the
+        # voxelwise average can add whole contiguous frames.
+        unwrapped_echo_1 = unwrapped[..., 0, :].copy()
+        echo_1_frames = np.ascontiguousarray(np.moveaxis(unwrapped_echo_1, -1, 0))
+
+        def check_frame(*args):
+            return check_temporal_consistency_corr(*args, echo_1_frames=echo_1_frames)
+
         run_executor(
             ncpus=n_cpus,
             type="thread",
-            fn=check_temporal_consistency_corr,
+            fn=check_frame,
             iterator=temporal_consistency_iterator(
-                unwrapped, tes, mag, frames, new_masks
+                unwrapped, unwrapped_echo_1, tes, mag, frames, new_masks
             ),
             post_fn=post_temporal_consistency_check,
         )
