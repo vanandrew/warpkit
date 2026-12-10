@@ -1240,7 +1240,7 @@ requires-dist = [
     { name = "nibabel", specifier = ">=4.0.2" },
     { name = "numpy", specifier = ">=1.23.3" },
     { name = "scikit-image", specifier = ">=0.20.0" },
-    { name = "scipy", specifier = ">=1.8.1" },
+    { name = "scipy", specifier = ">=1.9.2" },
     { name = "transforms3d", specifier = ">=0.4.1" },
 ]
 
