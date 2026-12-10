@@ -1,0 +1,51 @@
+version: 2
+
+# Commit/PR titles follow the repo's gitmoji convention (see CLAUDE.md).
+# cooldown holds off on brand-new releases for a few days, so a compromised or
+# broken upload has time to be yanked before it lands here. Security updates
+# ignore the cooldown.
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ":arrow_up:"
+    groups:
+      python-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      python-deps:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ":arrow_up:"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ":arrow_up:"
+    # Moving the Ubuntu base (e.g. 26.04 LTS -> 26.10) is a deliberate choice,
+    # not a routine bump; this entry is here for the pinned uv image.
+    ignore:
+      - dependency-name: ubuntu
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      docker:
+        patterns: ["*"]

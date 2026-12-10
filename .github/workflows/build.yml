@@ -12,6 +12,11 @@ on:
       - published
   workflow_dispatch:
 
+# Least privilege by default; jobs that publish (release assets, PyPI, GHCR)
+# request exactly what they need.
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Lint and type-check
@@ -213,6 +218,34 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+  min-deps:
+    # The lockfile only exercises the newest dependency versions. This job
+    # installs the lowest versions pyproject.toml allows (on the lowest
+    # supported Python) so the declared floors stay honest.
+    name: Test minimum dependency versions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.1.0
+      - name: Set up Python
+        run: uv python install 3.11
+      - name: Resolve minimum runtime dependencies
+        run: uv pip compile pyproject.toml --resolution lowest-direct --python-version 3.11 --no-header -o min-requirements.txt
+      - name: Build wheel
+        run: uv build --wheel --python 3.11 -o dist
+      - name: Install minimum dependencies and test
+        run: |
+          uv venv --python 3.11 .venv-min
+          uv pip install --python .venv-min/bin/python --only-binary :all: -r min-requirements.txt
+          uv pip install --python .venv-min/bin/python --no-deps dist/*.whl
+          # Test tools must not drag the runtime deps above their floors.
+          uv pip freeze --python .venv-min/bin/python > min-constraints.txt
+          uv pip install --python .venv-min/bin/python -c min-constraints.txt pytest pybids
+          .venv-min/bin/pytest --import-mode=append
   py-publish:
     name: Publish to PyPI
     if: github.event_name == 'release' && github.event.action == 'published'
@@ -330,6 +363,22 @@ jobs:
       - name: Inspect image
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.meta.outputs.version }}
+  ci-passed:
+    # Single required status check for branch protection, so the required
+    # list doesn't need editing whenever the wheel matrix changes.
+    name: All CI checks passed
+    if: always()
+    needs: [lint, wheels-build, binaries-build-linux, binaries-build-macos, sdist-build, min-deps, docker-build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail unless every needed job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "needed job results: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = "success" ] || exit 1
+          done
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
