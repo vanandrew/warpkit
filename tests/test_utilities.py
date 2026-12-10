@@ -965,9 +965,13 @@ def test_fill_holes_matches_scipy_for_arbitrary_structures():
         structure = rng.random((3,) * ndim) < rng.choice([0.0, 0.3, 0.6])
         if rng.random() < 0.8:
             structure = structure | np.flip(structure)  # symmetric: fast path
-        if rng.random() < 0.1:
-            structure = rng.random((5,) * ndim) < 0.3  # not 3-wide: scipy path
         shape = tuple(int(n) for n in rng.integers(1, 9, ndim))
+        if rng.random() < 0.1:
+            # not 3-wide: handed to scipy. Keep the mask at least as large as
+            # the structure: scipy's binary_fill_holes writes out of bounds
+            # when the structure is larger than the mask along an axis.
+            structure = rng.random((5,) * ndim) < 0.3
+            shape = tuple(max(n, 5) for n in shape)
         mask = rng.random(shape) < rng.choice([0.1, 0.5, 0.9])
         np.testing.assert_array_equal(
             fill_holes(mask, structure), binary_fill_holes(mask, structure)
