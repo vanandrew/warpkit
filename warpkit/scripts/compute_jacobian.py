@@ -107,8 +107,9 @@ def compute_jacobian(
         may be 3D or 4D with frames along the last axis; displacement fields
         (mm) may be 4D ``(X, Y, Z, 3)`` or 5D ``(X, Y, Z, T, 3)``.
     output : Sequence[PathLike[str] or str]
-        Output paths. Give one path to write all frames to a single 4D file,
-        or one path per frame.
+        Output paths. Give one path per frame, or one path to bundle several
+        frames into a single 4D file. A lone frame is written as a 3D volume,
+        not as a one-frame 4D series.
     from_type : str
         Input type: ``"map"`` (1-channel along ``axis``) or ``"field"``
         (3-channel).

@@ -217,8 +217,10 @@ def convert_warp(
         may be 3D or 4D with frames along the last axis; displacement fields
         (mm) may be 4D ``(X, Y, Z, 3)`` or 5D ``(X, Y, Z, T, 3)``.
     output : Sequence[PathLike[str] or str]
-        Output paths. Give one path to write all frames to a single file (4D
-        for maps, 5D for fields), or one path per frame.
+        Output paths. Give one path per frame, or one path to bundle several
+        frames into a single file (4D for maps, 5D for fields). A lone frame
+        is written in its per-frame shape (3D for a map, 4D ``(X, Y, Z, 3)``
+        for a field), not as a one-frame series.
     from_type : str
         Input type: ``"map"`` (1-channel along ``axis``) or ``"field"``
         (3-channel).

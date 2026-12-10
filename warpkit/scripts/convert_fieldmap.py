@@ -80,8 +80,10 @@ def convert_fieldmap(
         displacement fields (mm) may be 4D ``(X, Y, Z, 3)`` or 5D
         ``(X, Y, Z, T, 3)``.
     output : Sequence[PathLike[str] or str]
-        Output paths. Give one path to write all frames to a single file (4D
-        for maps and field maps, 5D for fields), or one path per frame.
+        Output paths. Give one path per frame, or one path to bundle several
+        frames into a single file (4D for maps and field maps, 5D for fields).
+        A lone frame is written in its per-frame shape (3D for a map or field
+        map, 4D ``(X, Y, Z, 3)`` for a field), not as a one-frame series.
     from_type : str
         Input type: ``"map"`` (1-channel, mm), ``"field"`` (3-channel, mm) or
         ``"fieldmap"`` (1-channel, Hz).

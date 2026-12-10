@@ -62,7 +62,7 @@ def compute_fieldmap(
         They are used as regression weights.
     masks : PathLike[str] or str or nib.Nifti1Image
         Per-frame mask image ``(x, y, z, n_frames)`` with values 0 (outside),
-        1 (brain core) and 2 (dilated border). Usually the ``masks`` output of
+        1 (dilated border) and 2 (brain core). Usually the ``masks`` output of
         :func:`~warpkit.scripts.unwrap_phase.unwrap_phase`.
     out_prefix : PathLike[str] or str
         Output path prefix. ``_fieldmaps_native.nii``,

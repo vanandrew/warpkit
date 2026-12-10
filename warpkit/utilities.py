@@ -483,8 +483,11 @@ def displacement_map_to_field(
     """Convert a 1-channel displacement map to a 3-channel displacement field.
 
     The scalar displacement along the voxel axis ``axis`` is written into the
-    world-space vector channel that axis corresponds to, so the result is
-    correct for any image orientation. The other two channels are zero.
+    world-space vector channel that axis corresponds to, and the other two
+    channels are zero. The result is exact for any axis-aligned orientation
+    (any permutation or flip of the voxel axes). For an oblique image the
+    voxel axis is matched to its closest world axis, so the field
+    approximates the displacement and ignores the obliquity.
 
     Parameters
     ----------
@@ -570,9 +573,11 @@ def displacement_field_to_map(
 
     This is the inverse of :func:`displacement_map_to_field`. The world-space
     vector channel that corresponds to the voxel axis ``axis`` is returned as
-    a scalar map along that axis; the other channels are discarded. The result
-    is exact for EPI distortion-correction warps, whose displacement lies
-    entirely along the phase-encoding axis.
+    a scalar map along that axis; the other channels are discarded. For an
+    axis-aligned image the result is exact for EPI distortion-correction
+    warps, whose displacement lies entirely along the phase-encoding axis. For
+    an oblique image the voxel axis is matched to its closest world axis, so
+    the result is approximate.
 
     Parameters
     ----------

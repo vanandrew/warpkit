@@ -46,8 +46,9 @@ def medic(
     ----------
     phase : Sequence[PathLike[str] or str or nib.Nifti1Image]
         Phase images, one per echo, as file paths or loaded images. Each image
-        may be 3D (one frame) or 4D with frames along the last axis. All
-        images must share the same affine and shape.
+        must be 4D with frames along the last axis; a single volume needs a
+        trailing frame axis of length 1. All images must share the same affine
+        and shape.
     magnitude : Sequence[PathLike[str] or str or nib.Nifti1Image]
         Magnitude images, one per echo, in the same order and with the same
         shape as ``phase``.

@@ -97,8 +97,8 @@ def unwrap_phase(
     UnwrapPhaseResult
         Absolute paths of the written files. Each unwrapped-phase image is 4D
         ``(x, y, z, n_frames)`` in radians. The mask image has the same shape;
-        0 marks voxels outside the mask, 1 the brain core and 2 the dilated
-        border.
+        0 marks voxels outside the mask, 1 the dilated border and 2 the brain
+        core.
 
     Raises
     ------
