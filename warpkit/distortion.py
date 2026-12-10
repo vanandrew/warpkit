@@ -10,7 +10,10 @@ import nibabel as nib
 import numpy as np
 
 from warpkit.unwrap import unwrap_and_compute_field_maps
-from warpkit.utilities import reconstruct_displacement_and_field_maps
+from warpkit.utilities import (
+    _validate_acquisition,
+    reconstruct_displacement_and_field_maps,
+)
 
 
 def medic(
@@ -47,8 +50,9 @@ def medic(
         the same shape and affine as the phase images.
     tes : list[float] or tuple[float]
         Echo time of each echo, in milliseconds, in the same order as
-        ``phase``. A warning is logged if any echo time is below 0.1, which
-        usually means the values were given in seconds.
+        ``phase``. Echoes need not be sorted by echo time. A warning is logged
+        if any echo time is below 0.1, which usually means the values were
+        given in seconds.
     total_readout_time : float
         Total readout time of the EPI acquisition, in seconds.
     phase_encoding_direction : str
@@ -96,8 +100,11 @@ def medic(
     Raises
     ------
     ValueError
-        If any input image has no affine, if ``phase`` and ``mag`` have
-        different lengths, or if the affines or shapes differ between echoes.
+        If ``phase_encoding_direction`` is not one of
+        ``warpkit.utilities.PE_DIRECTIONS``, if ``total_readout_time`` is not
+        positive, if any input image has no affine, if ``phase`` and ``mag``
+        have different lengths, or if the affines or shapes differ between
+        echoes. These are checked before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.
@@ -117,6 +124,9 @@ def medic(
        Opensource Minimum Spanning TreE AlgOrithm (ROMEO). Magnetic Resonance
        in Medicine. https://doi.org/10.1002/mrm.28563
     """
+    # reject bad acquisition parameters before the (slow) unwrapping
+    _validate_acquisition(phase_encoding_direction, total_readout_time)
+
     # make sure affines/shapes are all correct
     for img in (*phase, *mag):
         if img.affine is None:

@@ -10,6 +10,7 @@ from warpkit.unwrap import (
     compute_offset,
     reject_outliers,
     unwrap_and_compute_field_maps,
+    unwrap_phases,
 )
 
 # ---------------------------------------------------------------------------
@@ -478,3 +479,36 @@ def test_romeo_unwrap3d_rejects_unknown_weight_preset():
     mask = np.ones(phase.shape, dtype=bool)
     with pytest.raises(Exception, match='only the "romeo" weight preset'):
         romeo_unwrap3d(phase, "ramen", mag, mask)
+
+
+def test_unwrap_phases_echo_order_does_not_change_results(test_data):
+    """Echoes given out of echo-time order give the same result as sorted
+    input, with the unwrapped echoes returned in the order given."""
+    frames = [0, 1]
+    order = [1, 0, 2]
+    phase, mag, tes = test_data["phase"], test_data["mag"], test_data["tes"]
+    sorted_uw, sorted_masks = unwrap_phases(phase, mag, tes, frames=frames, n_cpus=1)
+    shuffled_uw, shuffled_masks = unwrap_phases(
+        [phase[i] for i in order],
+        [mag[i] for i in order],
+        [tes[i] for i in order],
+        frames=frames,
+        n_cpus=1,
+    )
+    assert_allclose(shuffled_masks.get_fdata(), sorted_masks.get_fdata())
+    for out_pos, in_pos in enumerate(order):
+        assert_allclose(
+            shuffled_uw[out_pos].get_fdata(), sorted_uw[in_pos].get_fdata(), atol=1e-5
+        )
+
+    sorted_fmaps = unwrap_and_compute_field_maps(
+        phase, mag, tes, frames=frames, n_cpus=1
+    )
+    shuffled_fmaps = unwrap_and_compute_field_maps(
+        [phase[i] for i in order],
+        [mag[i] for i in order],
+        [tes[i] for i in order],
+        frames=frames,
+        n_cpus=1,
+    )
+    assert_allclose(shuffled_fmaps.get_fdata(), sorted_fmaps.get_fdata(), atol=1e-4)
