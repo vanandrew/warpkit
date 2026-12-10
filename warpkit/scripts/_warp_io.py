@@ -1,14 +1,15 @@
-"""Shared IO helpers for the warpkit warp-CLI scripts.
+"""Shared IO helpers for the warpkit warp scripts.
 
-Both ``wk-convert-warp`` and ``wk-compute-jacobian`` accept the same
-"1+ files of maps or fields" input model and the same "1 bundled file or N
-per-frame files" output model. This module hosts the frame splitting and
-bundling helpers that the scripts share.
-
-Validation errors are raised as :class:`ValueError`. The CLI shims catch
-``ValueError`` and forward to ``parser.error`` so the user-visible behaviour
-(``SystemExit(2)`` with ``error: ...`` on stderr) is preserved.
+``wk-convert-warp`` and ``wk-compute-jacobian`` accept one or more input files
+of displacement maps or displacement fields, and write either one bundled
+output file or one file per frame. This module provides the frame splitting,
+bundling and writing helpers they share. Validation errors are raised as
+:class:`ValueError`.
 """
+
+# The CLI shims catch ``ValueError`` and forward it to ``parser.error`` so the
+# user-visible behaviour (``SystemExit(2)`` with ``error: ...`` on stderr) is
+# preserved.
 
 from __future__ import annotations
 
@@ -26,15 +27,36 @@ def read_input_frames(
     inputs: Sequence[PathLike[str] | str | nib.Nifti1Image],
     from_type: str,
 ) -> list[nib.Nifti1Image]:
-    """Load input file(s) and split into a flat list of single-frame images.
+    """Load displacement maps or fields and split them into single-frame images.
 
-    ``from_type`` is ``"map"`` (1-channel) or ``"field"`` (3-channel) — the
-    user-supplied input type. Each input may be a single 3D map, a 4D map
-    series, a 4D field, or a 5D field (singleton or multi-frame). The
-    returned frames are 3D for maps and 4D ``(X, Y, Z, 3)`` for fields.
+    Frames are returned in input order, and within each input in frame
+    order.
 
-    Inputs may be paths, ``str`` paths, or already-loaded ``Nifti1Image``
-    objects.
+    Parameters
+    ----------
+    inputs : Sequence[os.PathLike[str] or str or nibabel.Nifti1Image]
+        Input images, given as paths or already-loaded images. For maps,
+        each input is a 3D map ``(X, Y, Z)`` or a 4D map series
+        ``(X, Y, Z, T)``. For fields, each input is a 4D field
+        ``(X, Y, Z, 3)`` or a 5D field series ``(X, Y, Z, T, 3)``, where
+        ``T`` may be 1.
+    from_type : str
+        Input type: ``"map"`` for 1-channel displacement maps; any other
+        value (normally ``"field"``) is treated as a 3-channel displacement
+        field.
+
+    Returns
+    -------
+    list[nibabel.Nifti1Image]
+        One image per frame: 3D ``(X, Y, Z)`` for maps and 4D
+        ``(X, Y, Z, 3)`` for fields. Split frames keep the affine and header
+        of the image they came from.
+
+    Raises
+    ------
+    ValueError
+        If an input does not have one of the accepted shapes for
+        ``from_type``.
     """
     frames: list[nib.Nifti1Image] = []
     for idx, p in enumerate(inputs):
@@ -70,11 +92,24 @@ def read_input_frames(
 def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
     """Stack 3D scalar frames into a 4D ``(X, Y, Z, T)`` series.
 
-    Used for both 1-channel displacement maps and scalar Jacobian fields.
-    The frame headers may have inherited a vector intent code from an upstream
-    field operation; clear it so downstream tools don't misread the bundled
-    scalar series as a field.
+    Used for both 1-channel displacement maps and scalar Jacobian
+    determinants.
+
+    Parameters
+    ----------
+    frames : list[nibabel.Nifti1Image]
+        Non-empty list of 3D images with identical shapes.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        4D float32 image with the frames stacked along the last axis, using
+        the affine and a copy of the header of the first frame with its
+        intent code set to none.
     """
+    # The frame headers may have inherited a vector intent code from an
+    # upstream field operation; clear it so downstream tools don't misread the
+    # bundled scalar series as a field.
     data = np.stack([f.get_fdata() for f in frames], axis=-1).astype(np.float32)
     header = cast(nib.Nifti1Header, frames[0].header.copy())
     header.set_intent("none", (), "")
@@ -82,8 +117,21 @@ def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image
 
 
 def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
-    """Stack 4D ``(X, Y, Z, 3)`` field frames into a 5D ``(X, Y, Z, T, 3)``
-    series."""
+    """Stack displacement-field frames into a 5D ``(X, Y, Z, T, 3)`` series.
+
+    Parameters
+    ----------
+    frames : list[nibabel.Nifti1Image]
+        Non-empty list of field frames with identical shapes, each
+        ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        5D float32 image with the frames stacked along axis 3, using the
+        affine and header of the first frame with its intent code set to
+        vector.
+    """
     arrs: list[np.ndarray] = []
     for f in frames:
         a = f.get_fdata()
@@ -101,12 +149,29 @@ def write_output(
     out_paths: list[str] | list[PathLike[str]],
     out_type: str,
 ) -> None:
-    """Write per-frame images either bundled into one file (when exactly one
-    output path is given for >1 frames) or one file per frame.
+    """Write frames either bundled into one file or as one file per frame.
 
-    ``out_type`` is ``"map"`` or ``"field"`` for warp-style outputs; the
-    Jacobian script passes ``"map"`` since a scalar Jacobian is shaped like
-    a 1-channel map.
+    If a single output path is given for more than one frame, the frames are
+    bundled into one series (see :func:`bundle_frames_to_3d_series` and
+    :func:`bundle_frames_to_field_series`). If the number of output paths
+    equals the number of frames, frame ``i`` is written to ``out_paths[i]``;
+    per-frame map outputs have their header intent code set to none.
+
+    Parameters
+    ----------
+    frames : list[nibabel.Nifti1Image]
+        Images to write, one per frame.
+    out_paths : list[str] or list[os.PathLike[str]]
+        Output file paths: either one path, or one path per frame.
+    out_type : str
+        Output type: ``"map"`` for scalar outputs (1-channel displacement
+        maps or Jacobian determinants); any other value (normally
+        ``"field"``) is treated as a 3-channel displacement field.
+
+    Raises
+    ------
+    ValueError
+        If the number of output paths is neither 1 nor the number of frames.
     """
     n = len(frames)
     n_out = len(out_paths)

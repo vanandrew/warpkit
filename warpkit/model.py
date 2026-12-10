@@ -1,3 +1,5 @@
+"""Voxelwise linear models used by the MEDIC field-map fit."""
+
 import numpy as np
 import numpy.typing as npt
 
@@ -5,26 +7,34 @@ import numpy.typing as npt
 def weighted_regression(
     x: npt.NDArray, y: npt.NDArray, w: npt.NDArray
 ) -> tuple[npt.NDArray, npt.NDArray]:
-    """Single parameter weighted regression
+    """Fit a single-parameter weighted linear regression independently for every voxel.
 
-    This function does a single parameter weighted regression using elementwise matrix operations.
+    For each column (voxel) ``v`` this fits the no-intercept model
+    ``y[:, v] = beta[v] * x[:, v]`` by minimizing
+    ``sum((w[:, v] * (y[:, v] - beta[v] * x[:, v])) ** 2)`` over the rows
+    (echoes), using vectorized elementwise operations.
 
     Parameters
     ----------
-    x : npt.NDArray
-        Design Matrix, rows are each echo, columns are voxels. If column is size 1, this array will be broadcasted
-        across all voxels
-    y : npt.NDArray
-        Ordinate Matrix, rows are each echo, columns are voxels. (This is meant for phase values)
-    w : npt.NDArray
-        Weight Matrix (usually the magnitude image) echos x voxels
+    x : numpy.typing.NDArray
+        Design matrix of shape ``(n_echoes, n_voxels)``, or ``(n_echoes, 1)``
+        to use the same regressor (for example the echo times) for every
+        voxel.
+    y : numpy.typing.NDArray
+        Observations of shape ``(n_echoes, n_voxels)``, for example unwrapped
+        phase values.
+    w : numpy.typing.NDArray
+        Weights of shape ``(n_echoes, n_voxels)``, for example magnitude
+        values.
 
     Returns
     -------
-    npt.NDArray
-        model weights
-    npt.NDArray
-        residuals
+    model_weights : numpy.typing.NDArray
+        Fitted slope for each voxel, shape ``(n_voxels,)``. Voxels whose
+        weighted regressor is all zero get a slope of 0.
+    residuals : numpy.typing.NDArray
+        Unweighted sum of squared residuals ``sum((y - beta * x) ** 2)`` over
+        echoes for each voxel, shape ``(n_voxels,)``.
     """
     # compute weighted x and y
     wy = w * y

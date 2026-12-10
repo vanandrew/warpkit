@@ -1,13 +1,13 @@
-"""Typed Python entry points for the seven warpkit operations.
+"""Typed Python entry points for the seven warpkit command-line operations.
 
-Every ``wk-*`` CLI tool is mirrored here as a typed Python function so
-library callers (e.g. nipype interfaces, fmriprep) can drive warpkit without
-shelling out or fabricating ``argv``. Each function takes keyword-only
-arguments, raises :class:`ValueError` on validation problems, writes its
-outputs to disk, and returns a frozen dataclass with the absolute paths of
-the written NIfTIs.
+Every ``wk-*`` CLI tool is mirrored here as a typed Python function, so library
+callers (for example nipype interfaces) can drive warpkit without shelling out
+or building an ``argv`` list. Each function takes keyword-only arguments,
+raises :class:`ValueError` on validation problems, writes its outputs to disk,
+and returns a frozen dataclass holding the absolute paths of the written NIfTI
+files.
 
-Mapping CLI -> Python:
+Mapping from CLI tool to Python function and result type:
 
 * ``wk-medic``              -> :func:`medic` -> :class:`MedicResult`
 * ``wk-unwrap-phase``       -> :func:`unwrap_phase` -> :class:`UnwrapPhaseResult`
@@ -17,9 +17,9 @@ Mapping CLI -> Python:
 * ``wk-convert-fieldmap``   -> :func:`convert_fieldmap` -> :class:`ConvertFieldmapResult`
 * ``wk-compute-jacobian``   -> :func:`compute_jacobian` -> :class:`ComputeJacobianResult`
 
-The CLI flag-name → Python kwarg mapping is the obvious dash-to-underscore
-transform; the only difference is ``--TEs`` (kept for MR convention) →
-``tes`` (lowercase, per repo style).
+Keyword arguments are named after the CLI flags with dashes replaced by
+underscores (``--total-readout-time`` -> ``total_readout_time``). The one
+exception is ``--TEs``, whose keyword argument is ``tes``.
 """
 
 from .scripts.apply_warp import ApplyWarpResult, apply_warp

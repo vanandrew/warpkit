@@ -1,3 +1,13 @@
+"""Multi-echo phase unwrapping and field map estimation for MEDIC.
+
+This module unwraps multi-echo EPI phase frame by frame with ROMEO (via the
+compiled ``warpkit.warpkit_cpp`` bindings), removes the per-voxel phase offset
+with MCPC-3D-S, enforces temporal consistency across frames, and fits
+per-frame B0 field maps in Hz from the unwrapped phase. The main entry points
+are :func:`unwrap_phases`, :func:`compute_field_maps` and
+:func:`unwrap_and_compute_field_maps`.
+"""
+
 import logging
 from types import SimpleNamespace
 from typing import cast
@@ -33,7 +43,24 @@ BRANCH_CANDIDATES = (-1, 0, 1)
 
 
 def reject_outliers(data, m=2.0):
-    """Reject outliers from data."""
+    """Remove outliers from an array using a median-absolute-deviation test.
+
+    Parameters
+    ----------
+    data : numpy.ndarray
+        1D array of values to filter.
+    m : float, default 2.0
+        Cutoff, in units of the median absolute deviation from the median.
+        Elements whose absolute deviation from the median is at least ``m``
+        times the median absolute deviation are removed.
+
+    Returns
+    -------
+    numpy.ndarray
+        The elements of ``data`` that are not outliers, in their original
+        order. If the median absolute deviation is zero, every element is kept
+        (for ``m > 0``).
+    """
     d = np.abs(data - np.median(data))
     mdev = np.median(d)
     s = d / mdev if mdev else np.zeros(len(d))
@@ -41,25 +68,31 @@ def reject_outliers(data, m=2.0):
 
 
 def get_dual_echo_fieldmap(phases, tes, mags, mask):
-    """Compute the fieldmap from the first two echoes.
+    """Unwrap multi-echo phase and compute a field map from the first two echoes.
+
+    All echoes are unwrapped jointly with ``romeo_unwrap4d`` (ROMEO weights,
+    global correction on, a single seed, no region merging or correction).
+    The field map is the difference between the unwrapped phase of echo 1
+    and echo 0 divided by their echo-time difference.
 
     Parameters
     ----------
-    phases : np.ndarray
-        Array of unwrapped phase data with shape (x, y, z, echo)
-    tes : np.ndarray
-        Echo times associated with each phase
-    mags : np.ndarray
-        Array of magnitude data with shape (x, y, z, echo)
-    mask : np.ndarray
-        Mask of voxels to use for unwrapping
+    phases : numpy.ndarray
+        Wrapped phase in radians, shape ``(x, y, z, echo)``, float32.
+    tes : numpy.ndarray
+        Echo times in milliseconds, one per echo, float32.
+    mags : numpy.ndarray
+        Magnitude images, shape ``(x, y, z, echo)``, float32. Used as ROMEO
+        weights.
+    mask : numpy.ndarray
+        Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
 
     Returns
     -------
-    np.ndarray of shape (x, y, z)
-        Fieldmap in Hz
-    np.ndarray of shape (x, y, z, echo)
-        Unwrapped phases
+    fieldmap : numpy.ndarray
+        Field map in Hz, shape ``(x, y, z)``.
+    unwrapped_phases : numpy.ndarray
+        Unwrapped phase in radians, shape ``(x, y, z, echo)``.
     """
     # unwrap the phases
     unwrapped_phases = romeo_unwrap4d(
@@ -91,30 +124,62 @@ def _evaluate_branch(
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
 ):
-    """Reconstruct one candidate global 2*pi branch and score how well it fits.
+    """Evaluate one candidate global 2*pi branch of the phase difference.
 
-    Shifting the unwrapped phase difference by ``2*pi*n_wraps`` moves the
-    MCPC-3D-S phase offset by ``wrap(2*pi*n_wraps*te0/dTE)``. That lands as the
-    same additive constant on every echo, so the echoes no longer extrapolate
-    back through zero at TE=0. Fitting a line through the two echoes and
-    reading off its intercept measures that constant directly: the right branch
-    gives ~0, a wrong branch gives roughly one ``_branch_intercept_step``.
+    The unwrapped phase difference is shifted by ``2*pi*n_wraps``, the
+    MCPC-3D-S phase offset implied by the shifted difference is removed from
+    both echoes, the two echoes are re-unwrapped with
+    :func:`get_dual_echo_fieldmap`, and a line through the two unwrapped
+    echoes is extrapolated to TE = 0 in every voxel of ``score_mask``. The
+    score is the absolute value of the median of those intercepts.
 
-    The intercept is taken as a median over ``score_mask`` because the error is
-    a single global constant, not a per-voxel effect.
+    Parameters
+    ----------
+    n_wraps : int
+        Number of 2*pi wraps to add to ``unwrapped_diff``.
+    unwrapped_diff : numpy.ndarray
+        Unwrapped phase difference ``phase1 - phase0`` in radians, shape
+        ``(x, y, z)``.
+    phase0 : numpy.ndarray
+        Wrapped phase of the first echo in radians, shape ``(x, y, z)``.
+    phase1 : numpy.ndarray
+        Wrapped phase of the second echo in radians, shape ``(x, y, z)``.
+    mag0 : numpy.ndarray
+        Magnitude of the first echo, shape ``(x, y, z)``.
+    mag1 : numpy.ndarray
+        Magnitude of the second echo, shape ``(x, y, z)``.
+    te0 : numpy.float32 or float
+        Echo time of the first echo in milliseconds.
+    te1 : numpy.float32 or float
+        Echo time of the second echo in milliseconds.
+    mask : numpy.ndarray
+        Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
+    score_mask : numpy.ndarray
+        Boolean mask of voxels used to compute the intercept score, shape
+        ``(x, y, z)``.
 
     Returns
     -------
     intercept : float
-        |median intercept| in radians over ``score_mask``. Zero means the
-        echoes are proportional to TE, which is what a correct offset gives.
-    offset : npt.NDArray[np.float32]
-        Phase offset implied by this branch.
-    fieldmap : npt.NDArray[np.float32]
-        Dual-echo field map in Hz implied by this branch.
-    unwrapped_phases : npt.NDArray[np.float32]
-        Dual-echo unwrapped phases implied by this branch.
+        Absolute median TE = 0 intercept in radians over ``score_mask``. A
+        value near zero means the echoes are proportional to TE. ``inf`` if
+        ``score_mask`` is empty.
+    offset : numpy.ndarray
+        Phase offset in radians implied by this branch, shape ``(x, y, z)``.
+    fieldmap : numpy.ndarray
+        Dual-echo field map in Hz implied by this branch, shape ``(x, y, z)``.
+    unwrapped_phases : numpy.ndarray
+        Dual-echo unwrapped phase in radians implied by this branch, shape
+        ``(x, y, z, 2)``.
     """
+    # Shifting the unwrapped phase difference by 2*pi*n_wraps moves the
+    # MCPC-3D-S phase offset by wrap(2*pi*n_wraps*te0/dTE). That lands as the
+    # same additive constant on every echo, so the echoes no longer extrapolate
+    # back through zero at TE=0. The intercept of a line through the two echoes
+    # measures that constant directly: the right branch gives ~0, a wrong
+    # branch gives roughly one _branch_intercept_step. The median over
+    # score_mask is used because the error is a single global constant, not a
+    # per-voxel effect.
     shifted = unwrapped_diff + 2 * np.pi * n_wraps
     offset = np.angle(np.exp(1j * (phase0 - ((te0 * shifted) / (te1 - te0)))))
     proposed_phases = (
@@ -136,24 +201,32 @@ def _evaluate_branch(
 
 
 def _weighted_median(values: npt.NDArray, weights: npt.NDArray) -> float:
-    """Weighted median of ``values``. Used with magnitude-squared weights so
-    low-SNR voxels do not sway the global field estimate.
+    """Compute the weighted median of an array.
 
-    A median, not a mean or an M-estimator. The field distribution over the
-    brain is wide (~2 wraps) and right-skewed, and the 1/(2*dTE) threshold this
-    feeds sits *inside* its bulk, between the 50th and 75th percentiles. So the
-    question the threshold asks -- is most of the brain within half a wrap of
-    zero -- is a question about the 50% point, and the median is the statistic
-    that answers it. Anything pulled toward the mean reads ~2 Hz higher and
-    moves the estimate toward the boundary for no gain in accuracy: a Huber
-    M-estimator tried here cut the worst-case margin from 1.5 Hz to 0.05 Hz.
+    Parameters
+    ----------
+    values : numpy.ndarray
+        1D array of values.
+    weights : numpy.ndarray
+        1D array of non-negative weights, same length as ``values``.
 
-    Nor an argmax. The threshold comparison has to give the same answer on
-    consecutive frames, and a median moves smoothly with the data; field
-    distributions are often bimodal and a near-tie between peaks makes an
-    argmax flip frame to frame. A half-sample mode was tried and reverted for
-    exactly that reason.
+    Returns
+    -------
+    float
+        The smallest element of ``values`` at which the cumulative weight
+        (in ascending order of ``values``) reaches half the total weight. If
+        the total weight is not positive, the unweighted median of
+        ``values``.
     """
+    # A median, not a mean or an M-estimator: the field distribution over the
+    # brain is wide (~2 wraps) and right-skewed, and the 1/(2*dTE) threshold
+    # this feeds sits inside its bulk (between the 50th and 75th percentiles),
+    # so "is most of the brain within half a wrap of zero" is a question about
+    # the 50% point. Mean-like estimators read ~2 Hz higher and push toward the
+    # boundary (a Huber M-estimator cut the worst-case margin from 1.5 Hz to
+    # 0.05 Hz). Not an argmax/mode either: field distributions are often
+    # bimodal and a near-tie flips frame to frame, whereas a median moves
+    # smoothly (a half-sample mode was tried and reverted for that reason).
     order = np.argsort(values)
     values, weights = values[order], weights[order]
     cumulative = np.cumsum(weights)
@@ -163,16 +236,27 @@ def _weighted_median(values: npt.NDArray, weights: npt.NDArray) -> float:
 
 
 def _branch_intercept_step(te0: np.float32 | float, te1: np.float32 | float) -> float:
-    """Intercept, in radians, that one wrap of branch error introduces.
+    """Compute the TE = 0 intercept introduced by one wrap of branch error.
 
-    Candidate branches are spaced exactly this far apart in intercept, so it is
-    the natural scale for "this branch does not fit". It depends only on the
-    echo times -- no data required.
+    Parameters
+    ----------
+    te0 : numpy.float32 or float
+        Echo time of the first echo in milliseconds.
+    te1 : numpy.float32 or float
+        Echo time of the second echo in milliseconds.
 
-    Returns 0.0 when te0/dTE is an integer: there the branch does not move the
-    phase offset at all, so the candidates are indistinguishable (and the choice
-    cannot affect the output either).
+    Returns
+    -------
+    float
+        ``|wrap(2*pi*te0/(te1 - te0))|`` in radians, in ``[0, pi]``. Zero when
+        ``te1 <= te0`` or when ``te0/(te1 - te0)`` is an integer, in which
+        case all candidate branches give the same phase offset.
     """
+    # Candidate branches are spaced exactly this far apart in intercept, so it
+    # is the natural scale for "this branch does not fit". It depends only on
+    # the echo times. When te0/dTE is an integer the branch does not move the
+    # phase offset at all, so the candidates are indistinguishable (and the
+    # choice cannot affect the output either).
     dte = float(te1) - float(te0)
     if dte <= 0:
         return 0.0
@@ -190,46 +274,72 @@ def _select_branch(
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
 ) -> tuple[int, dict[int, float]]:
-    """Pick the global 2*pi branch, in two stages.
+    """Select the global 2*pi branch of the unwrapped phase difference.
 
-    1. **Consistency.** A branch carrying a leftover intercept is not a valid
-       explanation of the data at all, so discard those. If exactly one
-       candidate survives it is the answer, whatever its field looks like. If
-       none survives, return 0 -- a failed fit is not evidence for any branch.
-    2. **Prior, only to break a tie.** Depending on TE0/dTE several branches can
-       be exactly through-origin; the alias is genuinely reachable and no
-       statistic computed from the phase can separate them. Among the survivors,
-       take the smallest weighted-median field.
+    Each candidate in ``BRANCH_CANDIDATES`` is scored with
+    :func:`_evaluate_branch`. Candidates whose intercept score is below half
+    of a calibration scale (the smaller of the largest observed score and
+    :func:`_branch_intercept_step`) are considered consistent with the data.
+    If exactly one candidate is consistent it is selected. If several are,
+    the one whose field map has the smallest absolute ``mag1**2``-weighted
+    median over ``score_mask`` is selected. If none are, or if the
+    calibration scale is not a positive finite number, 0 is returned.
 
-    Stage 2 is the same prior ``correct_global`` already applies, but on a much
-    better conditioned statistic: weighted by ``mag1**2``, over an eroded brain
-    mask, on the field itself rather than an unweighted median of rounded wrap
-    counts over a dilated mask. That difference is the whole point.
-    ``correct_global``'s ballot becomes unstable when the global field sits near
-    1/(2*dTE), and then it flips frame to frame.
+    Parameters
+    ----------
+    unwrapped_diff : numpy.ndarray
+        Unwrapped phase difference ``phase1 - phase0`` in radians, shape
+        ``(x, y, z)``.
+    phase0 : numpy.ndarray
+        Wrapped phase of the first echo in radians, shape ``(x, y, z)``.
+    phase1 : numpy.ndarray
+        Wrapped phase of the second echo in radians, shape ``(x, y, z)``.
+    mag0 : numpy.ndarray
+        Magnitude of the first echo, shape ``(x, y, z)``.
+    mag1 : numpy.ndarray
+        Magnitude of the second echo, shape ``(x, y, z)``. Its square is used
+        as the weight when breaking ties.
+    te0 : numpy.float32 or float
+        Echo time of the first echo in milliseconds.
+    te1 : numpy.float32 or float
+        Echo time of the second echo in milliseconds.
+    mask : numpy.ndarray
+        Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
+    score_mask : numpy.ndarray
+        Boolean mask of voxels used for scoring and tie-breaking, shape
+        ``(x, y, z)``.
 
-    The weight is the *second* echo's magnitude because the field comes from
-    ``phase1 - phase0``, whose noise is dominated by the weaker echo. Weighting
-    on ``mag0`` instead lets voxels with fast T2* decay -- a healthy echo 0 and a
-    collapsed echo 1, i.e. exactly the air-tissue interfaces -- carry full
-    weight. Measured over 29 runs, this does not move the decision boundary
-    (that is fixed at 1/(2*dTE)) and barely moves the margin; what it buys is
-    stability. The estimator's offset varies by 0.43 Hz across subjects under
-    ``mag1**2`` against 0.99 Hz under ``mag0**2``, and that between-subject
-    spread, not the per-subject margin, is what predicts a wrap flip.
-
-    Measured on `ds006131` sub-20828 (k = 0.5742, wrap 40.44 Hz, half-wrap
-    20.22 Hz), whose field sits at 17.7 Hz -- 2.5 Hz under the boundary. On 19
-    of 243 frames ``correct_global``'s median jumps to +/-1 and the dual-echo
-    field flips from +16.2 Hz to -22.8 Hz, a full wrap, for a single frame at a
-    time. The intercept test detects that something moved (the fitting set goes
-    from {-1, 0} to {0, +1}) but cannot rank the two survivors. The prior can:
-    branch +1 restores +17.7 Hz against branch 0's -22.8 Hz, so it fixes all 19
-    and leaves the other 224 untouched.
-
-    The prior is consulted *only* between branches that already fit, so it can
-    never select something the data contradicts.
+    Returns
+    -------
+    n_wraps : int
+        Selected number of 2*pi wraps to add to ``unwrapped_diff``.
+    scores : dict[int, float]
+        Intercept score in radians for every candidate branch, keyed by
+        number of wraps.
     """
+    # Two stages:
+    # 1. Consistency. A branch carrying a leftover intercept is not a valid
+    #    explanation of the data, so discard it. If exactly one candidate
+    #    survives it is the answer, whatever its field looks like. If none
+    #    survives, return 0 -- a failed fit is not evidence for any branch.
+    # 2. Prior, only to break a tie. Depending on te0/dTE several branches can
+    #    be exactly through-origin; no statistic computed from the phase can
+    #    separate them. Among the survivors, take the smallest weighted-median
+    #    field. This is the same prior correct_global applies, but on a better
+    #    conditioned statistic (mag1**2-weighted, eroded brain mask, on the
+    #    field itself rather than an unweighted median of rounded wrap counts
+    #    over a dilated mask); correct_global's ballot becomes unstable and
+    #    flips frame to frame when the global field sits near 1/(2*dTE).
+    #    The prior is consulted only between branches that already fit, so it
+    #    can never select something the data contradicts.
+    # The tie-break weight is the second echo's magnitude because the field
+    # comes from phase1 - phase0, whose noise is dominated by the weaker echo;
+    # weighting on mag0 lets fast-T2* voxels (air-tissue interfaces) carry full
+    # weight. Over 29 runs the estimator's between-subject offset spread was
+    # 0.43 Hz under mag1**2 vs 0.99 Hz under mag0**2. On ds006131 sub-20828
+    # (field 17.7 Hz, 2.5 Hz under the half-wrap boundary) correct_global
+    # flipped 19 of 243 frames by a full wrap; the tie-break fixes all 19 and
+    # leaves the other 224 untouched.
     evaluated = {
         n: _evaluate_branch(
             n, unwrapped_diff, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask
@@ -283,31 +393,40 @@ def mcpc_3d_s(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
 ):
-    """Apply the MCPC-3D-S algorithm to compute the phase offset.
+    """Estimate the per-voxel phase offset with MCPC-3D-S.
+
+    The complex phase difference between the two echoes is unwrapped in 3D
+    with ROMEO (magnitude-weighted, global correction on). The global 2*pi
+    branch of the unwrapped difference is then chosen with
+    :func:`_select_branch`, scored over a brain mask computed from ``mag0``
+    and eroded by two voxels. The phase offset is the first-echo phase
+    extrapolated back to TE = 0 using the unwrapped difference, wrapped to
+    ``[-pi, pi]``.
 
     Parameters
     ----------
-    mag0 : npt.NDArray[np.float32]
-        Magnitude image for the first echo
-    mag1 : npt.NDArray[np.float32]
-        Magnitude image for the second echo
-    phase0 : npt.NDArray[np.float32]
-        Phase image for the first echo
-    phase1 : npt.NDArray[np.float32]
-        Phase image for the second echo
-    te0 : np.float32 | float
-        Echo time for the first echo
-    te1 : np.float32 | float
-        Echo time for the second echo
-    mask : npt.NDArray[np.bool_]
-        Mask of voxels to use for unwrapping
+    mag0 : numpy.ndarray
+        Magnitude of the first echo, shape ``(x, y, z)``.
+    mag1 : numpy.ndarray
+        Magnitude of the second echo, shape ``(x, y, z)``.
+    phase0 : numpy.ndarray
+        Wrapped phase of the first echo in radians, shape ``(x, y, z)``.
+    phase1 : numpy.ndarray
+        Wrapped phase of the second echo in radians, shape ``(x, y, z)``.
+    te0 : numpy.float32 or float
+        Echo time of the first echo in milliseconds.
+    te1 : numpy.float32 or float
+        Echo time of the second echo in milliseconds.
+    mask : numpy.ndarray
+        Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
 
     Returns
     -------
-    npt.NDArray[np.float32]
-        Phase offset in radians
-    npt.NDArray[np.float32]
-        Unwrapped difference in phase
+    phase_offset : numpy.ndarray
+        Phase offset in radians, in ``[-pi, pi]``, shape ``(x, y, z)``.
+    unwrapped_diff : numpy.ndarray
+        Unwrapped phase difference ``phase1 - phase0`` in radians after branch
+        selection, shape ``(x, y, z)``.
     """
     signal_diff = mag0 * mag1 * np.exp(1j * (phase1 - phase0))
     mag_diff = np.abs(signal_diff)
@@ -348,40 +467,63 @@ def unwrap_phase(
     idx: int | None = None,
     debug: bool = False,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]:
-    """Unwraps the phase for a single frame of ME-EPI data.
+    """Unwrap the phase of a single frame of multi-echo EPI data.
+
+    The per-voxel phase offset is estimated from the first two echoes with
+    :func:`mcpc_3d_s` and subtracted from every echo. All echoes are then
+    unwrapped jointly with ROMEO, and each echo after the first is shifted by
+    the global multiple of 2*pi (see :func:`compute_offset`) that best matches
+    a magnitude-weighted linear fit through the preceding echoes, evaluated
+    over a brain mask from the shortest-echo magnitude. Voxels outside the
+    unwrapping mask are set to 0.
 
     Parameters
     ----------
-    phase_data : npt.NDArray[np.float32]
-        Single frame of phase data with shape (x, y, z, echo)
-    mag_data : npt.NDArray[np.float32]
-        Single frame of magnitude data with shape (x, y, z, echo)
-    tes : npt.NDArray[np.float32]
-        Echo times associated with each phase
-    mask_data : npt.NDArray[np.bool_]
-        Mask of voxels to use for unwrapping
-    automask : bool, optional
-        Automatically compute a mask, by default True
-    automask_dilation : int, optional
-        Number of extra dilations (or erosions if negative) to perform, by default 3
-    idx : int, optional
-        Index of the frame being processed for verbosity, by default None
+    phase_data : numpy.ndarray
+        Wrapped phase in radians for one frame, shape ``(x, y, z, echo)``,
+        float32, with at least two echoes. Modified in place: the MCPC-3D-S
+        phase offset is subtracted from it.
+    mag_data : numpy.ndarray
+        Magnitude for one frame, shape ``(x, y, z, echo)``, float32.
+    tes : numpy.ndarray
+        Echo times in milliseconds, one per echo, float32.
+    mask_data : numpy.ndarray
+        Boolean mask of voxels to unwrap, shape ``(x, y, z)``. Ignored when
+        ``automask`` is True.
+    automask : bool, default True
+        If True, build the unwrapping mask from the data: the union of an
+        Otsu-thresholded ROMEO voxel-quality mask and a magnitude brain mask
+        of the shortest echo, cleaned up morphologically and then dilated by
+        ``automask_dilation`` voxels.
+    automask_dilation : int, default 3
+        Number of binary dilation iterations used to grow the automask into
+        its border region. Only used when ``automask`` is True.
+    idx : int or None, default None
+        Frame index, used for logging and for naming debug output files.
+    debug : bool, default False
+        If True, write the phase offset and the unwrapped phase difference to
+        ``phase_offset{idx}.nii`` and ``ud{idx}.nii`` in the current working
+        directory. Requires the module-level ``affine`` and ``header`` globals
+        that :func:`unwrap_phases` sets when called with ``debug=True``.
 
     Returns
     -------
-    npt.NDArray[np.float32]
-        unwrapped phase in radians
-    npt.NDArray[np.int8]
-        mask
+    unwrapped : numpy.ndarray
+        Unwrapped phase in radians, shape ``(x, y, z, echo)``, float32, with
+        voxels outside the unwrapping mask set to 0.
+    final_mask : numpy.ndarray
+        Unwrapping mask, shape ``(x, y, z)``, int8. With ``automask`` it is 0
+        outside the mask, 1 in the dilated border and 2 in the core mask;
+        otherwise it is ``mask_data`` as 0/1.
     """
     if idx is not None:
         logging.info(f"Processing frame: {idx}")
 
     # if automask is True, generate a mask for the frame, instead of using mask_data
     if automask:
-        # the theory goes like this, the magnitude/otsu base mask can be too aggressive occasionally
-        # and the voxel quality mask can get extra voxels that are not brain, but is noisy
-        # so we combine the two masks to get a better mask
+        # the magnitude/otsu base mask can occasionally be too aggressive, and
+        # the voxel quality mask picks up extra non-brain voxels but is noisy,
+        # so the two masks are combined
         vq = romeo_voxelquality(
             phase_data, tes, np.ones(shape=mag_data.shape, dtype=np.float32)
         )
@@ -502,23 +644,42 @@ def check_temporal_consistency_corr(
     masks: npt.NDArray,
     threshold: float = 0.98,
 ):
-    """Ensures phase unwrapping solutions are temporally consistent
+    """Make one frame's unwrapping solution temporally consistent.
 
-    This uses correlation as a similarity metric between frames to enforce temporal consistency.
+    The first echo of frame ``t`` is compared, by spatial correlation over a
+    brain mask, with the first echo of every frame. Frames whose correlation
+    exceeds ``threshold`` are averaged voxelwise, and each voxel of frame
+    ``t`` is shifted by the integer multiple of 2*pi that brings its first
+    echo closest to that average. Each later echo is then shifted voxelwise
+    by the integer multiple of 2*pi closest to the prediction of a
+    magnitude-weighted, through-origin linear fit of phase against echo time
+    over the preceding echoes.
 
     Parameters
     ----------
-    unwrapped_data : npt.NDArray
-        unwrapped phase data, where last column is time, and second to last column are the echoes.
-        This array will be modified in place by this function.
-    tes : npt.NDArray
-        echo times
-    mag : List[nib.Nifti1Image]
-        magnitude images
-    frames : List[int]
-        list of frames that are being processed
-    threshold : float
-        threshold for correlation similarity. By default 0.98
+    unwrapped_data : numpy.ndarray
+        Unwrapped phase in radians, shape ``(x, y, z, echo, frame)``.
+        Frame ``t`` is corrected in place.
+    unwrapped_echo_1 : numpy.ndarray
+        Unwrapped first-echo phase in radians for all frames, shape
+        ``(x, y, z, frame)``. Used as the reference for the correlation and
+        the voxelwise average; not modified.
+    tes : numpy.ndarray
+        Echo times in milliseconds, one per echo.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one 4D image per echo, in the same order as
+        ``tes``.
+    t : int
+        Index of the frame to correct along the frame axis of
+        ``unwrapped_data``, ``unwrapped_echo_1`` and ``masks``.
+    frame_idx : int
+        Index of the same frame along the frame axis of the ``mag`` images.
+    masks : numpy.ndarray
+        Per-frame masks, shape ``(x, y, z, frame)``. Voxels with a value
+        greater than 0 in frame ``t`` are corrected.
+    threshold : float, default 0.98
+        Minimum correlation with frame ``t`` for a frame to contribute to the
+        voxelwise average.
     """
     logging.info(f"Computing temporal consistency check for frame: {t}")
 
@@ -586,25 +747,30 @@ def compute_field_map(
     tes_mat: npt.NDArray,
     frame_num: int,
 ) -> npt.NDArray:
-    """Function for computing field map for a given frame.
+    """Compute the field map for one frame from its unwrapped phase.
+
+    In each voxel, the unwrapped phase is fit against echo time with a
+    magnitude-weighted, through-origin linear regression; the slope is
+    converted from radians per millisecond to Hz.
 
     Parameters
     ----------
-    unwrapped_mat : np.ndarray of shape (x, y, z, num_echos)
-        Array of unwrapped phase data for a given frame
-    mag : List[nib.NiftiImage] of shape (x, y, z, num_echos)
-        List of magnitudes
+    unwrapped_mat : numpy.ndarray
+        Unwrapped phase in radians for one frame, shape
+        ``(x, y, z, num_echos)``.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one 4D image per echo, used as regression weights.
     num_echos : int
-        Number of echos
-    tes_mat : npt.NDArray of shape (num_echos, 1)
-        Echo times in a 2d matrix
+        Number of echoes.
+    tes_mat : numpy.ndarray
+        Echo times in milliseconds, shape ``(num_echos, 1)``.
     frame_num : int
-        Frame number
+        Index of the frame along the frame axis of the ``mag`` images.
 
     Returns
     -------
-    b0 : np.ndarray of shape (x, y, z)
-        Field map in Hertz.
+    numpy.ndarray
+        Field map in Hz, shape ``(x, y, z)``.
     """
     logging.info(f"Computing field map for frame: {frame_num}")
     unwrapped_mat = unwrapped_mat.reshape(-1, num_echos).T
@@ -622,22 +788,31 @@ def compute_field_map(
 def compute_offset(
     echo_ind: int, w_mat: npt.NDArray, x_mat: npt.NDArray, y_mat: npt.NDArray
 ) -> int:
-    """Method for computing the global mode offset for echoes > 1.
+    """Compute the global 2*pi offset of one echo relative to the earlier echoes.
+
+    A weighted, through-origin linear fit of phase against echo time over
+    echoes ``0 .. echo_ind - 1`` predicts the phase of echo ``echo_ind`` in
+    every voxel. The voxelwise difference between prediction and data is
+    rounded to an integer number of 2*pi wraps, and the most common value
+    across voxels is returned.
 
     Parameters
     ----------
     echo_ind : int
-        Echo index
-    w_mat : npt.NDArray of shape (num_echos, n_voxels)
-        Weights
-    x_mat : npt.NDArray of shape (num_echos, 1)
-        tes in 2d matrix
-    y_mat : npt.NDArray of shape (num_echos, n_voxels)
-        Masked unwrapped data weighted by magnitude
+        Index of the echo to compute the offset for. Must be at least 1.
+    w_mat : numpy.ndarray
+        Regression weights (typically magnitude), shape
+        ``(num_echos, n_voxels)``.
+    x_mat : numpy.ndarray
+        Echo times in milliseconds, shape ``(num_echos, 1)``.
+    y_mat : numpy.ndarray
+        Unwrapped phase in radians, shape ``(num_echos, n_voxels)``.
 
     Returns
     -------
-    best_offset : int
+    int
+        Number of 2*pi wraps to add to echo ``echo_ind`` to bring it in line
+        with the fit through the earlier echoes.
     """
     # fit the model to the up to previous echo
     coefficients, _ = weighted_regression(
@@ -668,24 +843,39 @@ def svd_filtering(
     border_filt: tuple[int, int],
     svd_filt: int,
 ):
-    """Apply an SVD-based filter to a 4D field map.
+    """Denoise a 4D field map in place with temporal SVD filtering.
+
+    Two optional stages are applied, both over the union of all frame masks:
+
+    1. Border filtering, run only when ``new_masks`` contains the value 2 and
+       ``n_frames >= max(border_filt)``. The field maps are smoothed with a
+       Gaussian of 4 mm FWHM, reconstructed from their first
+       ``border_filt[0]`` SVD components, and the result replaces the field
+       map at border voxels (mask value 1). The field maps are then
+       reconstructed from their first ``border_filt[1]`` SVD components, and
+       that result again replaces the border voxels.
+    2. Global denoising, run only when ``n_frames >= svd_filt``. The field
+       maps are reconstructed from their first ``svd_filt`` SVD components,
+       and the result replaces every voxel inside each frame's mask.
 
     Parameters
     ----------
-    field_maps : np.ndarray of shape (x, y, z, n_frames)
-        4D field map array.
-        This array will be modified in place.
-    new_masks : np.ndarray of shape (x, y, z, n_frames)
-        Brain mask array. May be binary or may have 0s, 1s, and 2s.
+    field_maps : numpy.ndarray
+        Field maps in Hz, shape ``(x, y, z, n_frames)``. Modified in place.
+    new_masks : numpy.ndarray
+        Per-frame masks, shape ``(x, y, z, n_frames)``. Either binary, or
+        0 = outside, 1 = border, 2 = core as returned by
+        :func:`unwrap_phases` with ``automask=True``.
     voxel_size : float
-        Voxel size along the first dimension of the phase image, in millimeters.
-        Does this assume isotropic voxels?
+        Voxel size in millimeters, used to convert the 4 mm smoothing kernel
+        to voxels. The same kernel width is applied along every axis.
     n_frames : int
-        Number of volumes in the run.
-    border_filt : tuple of (int, int)
-        Border filter.
+        Number of frames in ``field_maps``.
+    border_filt : tuple[int, int]
+        Number of SVD components kept in the first and second border
+        filtering passes.
     svd_filt : int
-        SVD filter size.
+        Number of SVD components kept in the global denoising stage.
     """
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
         logging.info("Performing spatial/temporal filtering of border voxels...")
@@ -767,44 +957,70 @@ def unwrap_phases(
     n_cpus: int = 4,
     debug: bool = False,
 ) -> tuple[list[nib.Nifti1Image], nib.Nifti1Image]:
-    """Unwrap multi-echo phase per frame and enforce temporal consistency.
+    """Unwrap multi-echo phase frame by frame and enforce temporal consistency.
 
-    Calls ROMEO via the warpkit C++ bindings. The returned unwrapped phases are
-    useful outside of distortion correction (e.g. phase regression, T2*
-    estimation). Pair with :func:`compute_field_maps` to reconstruct the
-    native-space B0 field map.
+    Each frame is unwrapped with :func:`unwrap_phase` (MCPC-3D-S phase offset
+    removal followed by ROMEO), then each frame is made consistent with the
+    others with :func:`check_temporal_consistency_corr`. Frames are processed
+    in a thread pool. The unwrapped phase can be passed to
+    :func:`compute_field_maps` to obtain B0 field maps.
+
+    Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
+    using the most common minimum and maximum across echoes of the first
+    requested frame.
 
     Parameters
     ----------
-    phase : list[nib.Nifti1Image]
-        Phase images, one per echo. Each may be 3D or 4D.
-    mag : list[nib.Nifti1Image]
-        Magnitude images matched to ``phase``.
-    tes : list[float] | tuple[float] | npt.NDArray
-        Echo times in milliseconds, one per echo.
-    mask : nib.Nifti1Image, optional
-        Boolean mask. Ignored when ``automask`` is True.
-    automask : bool, optional
-        Auto-generate the mask, by default True.
-    automask_dilation : int, optional
-        Dilation iterations for the auto mask, by default 3.
-    frames : list[int], optional
-        Subset of frame indices to process, by default None (all frames).
-    n_cpus : int, optional
-        CPU parallelism for the unwrap loop, by default 4.
-    debug : bool, optional
-        Skip the temporal consistency pass and dump intermediate files, by
-        default False.
+    phase : list[nibabel.Nifti1Image]
+        Wrapped phase images, one per echo, at least two echoes. All images
+        must be 3D ``(x, y, z)`` or all 4D ``(x, y, z, n_frames)``.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one per echo, in the same order and with the same
+        shape and affine as ``phase``.
+    tes : list[float] or tuple[float] or numpy.ndarray
+        Echo times in milliseconds, one per echo. A warning is logged if any
+        echo time is below 0.1.
+    mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
+        Unwrapping mask with a trailing frame axis, ``(x, y, z, n_frames)``,
+        indexed by the values in ``frames``; any object with a ``dataobj``
+        attribute is accepted. Ignored when ``automask`` is True. If None and
+        ``automask`` is False, every voxel is unwrapped.
+    automask : bool, default True
+        If True, compute an unwrapping mask for each frame from the data
+        instead of using ``mask``.
+    automask_dilation : int, default 3
+        Number of binary dilation iterations used to grow each automask into
+        its border region.
+    frames : list[int] or None, optional
+        Indices of the frames to process. If None, all frames are processed
+        (a 3D input is treated as a single frame).
+    n_cpus : int, default 4
+        Number of threads. With 1, frames are processed in the calling
+        thread.
+    debug : bool, default False
+        If True, skip the temporal consistency step and write intermediate
+        images (``phase_offset{idx}.nii``, ``ud{idx}.nii``, ``phase{echo}.nii``
+        and ``masks.nii``) to the current working directory.
 
     Returns
     -------
-    list[nib.Nifti1Image]
-        Per-echo unwrapped phase images (radians), each of shape
-        ``(x, y, z, n_frames)``.
-    nib.Nifti1Image
-        Per-frame masks, shape ``(x, y, z, n_frames)``, dtype int8. 0 = outside,
-        1 = brain core, 2 = dilated border (consumed by SVD filtering in
-        :func:`compute_field_maps`).
+    unwrapped_imgs : list[nibabel.Nifti1Image]
+        Unwrapped phase in radians, one float32 image per echo, each of shape
+        ``(x, y, z, len(frames))``, with the affine and header of
+        ``phase[0]``. Voxels outside each frame's mask are 0. The frame axis
+        follows the order of ``frames``.
+    masks_img : nibabel.Nifti1Image
+        Per-frame masks, int8, shape ``(x, y, z, len(frames))``, with the
+        affine and header of ``mag[0]``. With ``automask`` the values are
+        0 = outside, 1 = dilated border, 2 = core mask; otherwise 0/1.
+
+    Raises
+    ------
+    ValueError
+        If any input image has no affine, if the affines or shapes of the
+        phase and magnitude images do not all match, if the images are not
+        3D or 4D, or if the number of echo times differs from the number of
+        phase or magnitude images.
     """
     # check tes if < 0.1, tell user they probably need to convert to ms
     if np.min(tes) < 0.1:
@@ -1014,35 +1230,51 @@ def compute_field_maps(
     svd_filt: int = 10,
     n_cpus: int = 4,
 ) -> nib.Nifti1Image:
-    """Compute native-space B0 field maps from unwrapped phases.
+    """Compute native-space B0 field maps from unwrapped phase.
 
-    Performs the second half of MEDIC: weighted echo regression per frame to
-    yield a field map in Hz, followed by border-aware + global SVD filtering
-    using the per-frame masks from :func:`unwrap_phases`.
+    For each frame, the field map is the slope of a magnitude-weighted,
+    through-origin linear fit of unwrapped phase against echo time,
+    converted to Hz. The field maps are then denoised with
+    :func:`svd_filtering` using ``masks``, with the smoothing kernel sized
+    from the voxel size along the first axis of ``unwrapped[0]``. Frames are
+    processed in a thread pool.
 
     Parameters
     ----------
-    unwrapped : list[nib.Nifti1Image]
-        Per-echo unwrapped phase images (radians), each shape
-        ``(x, y, z, n_frames)``. Order must match ``mag`` and ``tes``.
-    masks : nib.Nifti1Image
-        Per-frame masks, shape ``(x, y, z, n_frames)``, with values 0/1/2 as
-        produced by :func:`unwrap_phases`.
-    mag : list[nib.Nifti1Image]
-        Magnitude images, used as regression weights.
-    tes : list[float] | tuple[float] | npt.NDArray
-        Echo times in milliseconds.
-    border_filt : tuple[int, int], optional
-        SVD components for the two-pass border filter, by default ``(1, 5)``.
-    svd_filt : int, optional
-        SVD components for global denoising, by default 10.
-    n_cpus : int, optional
-        CPU parallelism for the field map loop, by default 4.
+    unwrapped : list[nibabel.Nifti1Image]
+        Unwrapped phase in radians, one 4D image of shape
+        ``(x, y, z, n_frames)`` per echo, in the same order as ``mag`` and
+        ``tes``. Typically the first output of :func:`unwrap_phases`.
+    masks : nibabel.Nifti1Image
+        Per-frame masks of shape ``(x, y, z, n_frames)``, either binary or
+        with values 0 = outside, 1 = border, 2 = core as returned by
+        :func:`unwrap_phases`.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one 4D image per echo, used as regression weights.
+        Frame ``i`` of the output uses frame ``i`` of these images.
+    tes : list[float] or tuple[float] or numpy.ndarray
+        Echo times in milliseconds, one per echo.
+    border_filt : tuple[int, int], default (1, 5)
+        Number of SVD components kept in the first and second border
+        filtering passes.
+    svd_filt : int, default 10
+        Number of SVD components kept in the global denoising stage.
+    n_cpus : int, default 4
+        Number of threads. With 1, frames are processed in the calling
+        thread.
 
     Returns
     -------
-    nib.Nifti1Image
-        Native-space field map in Hz, shape ``(x, y, z, n_frames)``.
+    nibabel.Nifti1Image
+        Field maps in Hz, float32, shape ``(x, y, z, n_frames)``, with the
+        affine and header of ``unwrapped[0]``.
+
+    Raises
+    ------
+    ValueError
+        If ``unwrapped``, ``mag`` and ``tes`` differ in length, or if
+        ``masks`` is not 4D with the spatial shape and frame count of
+        ``unwrapped``.
     """
     if len(unwrapped) != len(mag) or len(unwrapped) != len(tes):
         raise ValueError(
@@ -1120,12 +1352,53 @@ def unwrap_and_compute_field_maps(
     n_cpus: int = 4,
     debug: bool = False,
 ) -> nib.Nifti1Image:
-    """Unwrap phase and compute native-space field maps in a single call.
+    """Unwrap multi-echo phase and compute native-space field maps.
 
-    Thin wrapper around :func:`unwrap_phases` followed by
-    :func:`compute_field_maps`. See those functions for parameter and return
-    semantics. ``border_size`` is accepted for backwards compatibility but is
-    currently unused. Returns the native-space field map in Hz.
+    Runs :func:`unwrap_phases` and passes its outputs to
+    :func:`compute_field_maps`.
+
+    Parameters
+    ----------
+    phase : list[nibabel.Nifti1Image]
+        Wrapped phase images, one 4D image of shape ``(x, y, z, n_frames)``
+        per echo, at least two echoes.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one per echo, in the same order and with the same
+        shape and affine as ``phase``.
+    tes : list[float] or tuple[float] or numpy.ndarray
+        Echo times in milliseconds, one per echo.
+    mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
+        Unwrapping mask of shape ``(x, y, z, n_frames)``. Ignored when
+        ``automask`` is True. See :func:`unwrap_phases`.
+    automask : bool, default True
+        If True, compute an unwrapping mask for each frame from the data.
+    automask_dilation : int, default 3
+        Number of binary dilation iterations used to grow each automask into
+        its border region.
+    border_size : int, default 5
+        Unused; accepted for backwards compatibility.
+    border_filt : tuple[int, int], default (1, 5)
+        Number of SVD components kept in the first and second border
+        filtering passes.
+    svd_filt : int, default 10
+        Number of SVD components kept in the global denoising stage.
+    frames : list[int] or None, optional
+        Indices of the frames to process. If None, all frames are processed.
+    n_cpus : int, default 4
+        Number of threads used by both stages.
+    debug : bool, default False
+        If True, skip the temporal consistency step and write intermediate
+        images to the current working directory.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Field maps in Hz, float32, shape ``(x, y, z, len(frames))``.
+
+    See Also
+    --------
+    unwrap_phases : Phase unwrapping stage.
+    compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
     unwrapped_imgs, masks_img = unwrap_phases(

@@ -1,10 +1,9 @@
-"""``wk-apply-warp`` — resample an image through a displacement transform.
+"""Implement the ``wk-apply-warp`` command (resample an image through a warp).
 
-Public surface:
-
-* :func:`apply_warp` — typed Python entry point. Returns an
-  :class:`ApplyWarpResult` with the absolute path of the written NIfTI.
-* :func:`main` — argparse CLI shim.
+``wk-apply-warp`` resamples a 3D or 4D image through a 1-channel displacement
+map or a 3-channel displacement field, frame by frame for time series.
+:func:`apply_warp` is the Python entry point; :func:`main` is the command-line
+interface.
 """
 
 from __future__ import annotations
@@ -35,6 +34,19 @@ from ._metadata import ensure_image, ensure_images
 
 @dataclass(frozen=True, slots=True)
 class ApplyWarpResult:
+    """Output path written by :func:`apply_warp`.
+
+    Parameters
+    ----------
+    output : Path
+        Absolute path of the resampled NIfTI.
+
+    Attributes
+    ----------
+    output : Path
+        Absolute path of the resampled NIfTI.
+    """
+
     output: Path
 
 
@@ -44,13 +56,47 @@ def _build_transform_getter(
     phase_encoding_axis: str | None,
     in_format: str,
 ) -> tuple[int, str, Callable[[int], nib.Nifti1Image]]:
-    """Validate and wrap the user-supplied transform inputs.
+    """Validate the transforms and return a per-frame accessor for them.
 
-    Returns (frame_count, transform_type, getter). The getter takes a
-    0-indexed frame number and returns an itk-format ``Nifti1Image`` ready
-    for ``resample_image``. Single-frame transforms are cached on first
-    access. Validation errors raise :class:`ValueError`.
+    Parameters
+    ----------
+    transforms : list[nib.Nifti1Image]
+        Loaded transform images. More than one image is a per-frame series of
+        4D ``(X, Y, Z, 3)`` displacement fields.
+    transform_type : str
+        ``"map"`` for a 1-channel displacement map or ``"field"`` for a
+        3-channel displacement field.
+    phase_encoding_axis : str or None
+        Axis a displacement map is along (a key of
+        :data:`warpkit.utilities.AXIS_MAP`). Required when
+        ``transform_type`` is ``"map"``.
+    in_format : str
+        Convention of 3-channel fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
+
+    Returns
+    -------
+    n_frames : int
+        Number of transform frames. 1 means a single transform to apply to
+        every input frame.
+    transform_type : str
+        ``"map"`` or ``"field"``, describing the input transform.
+    get_transform : Callable[[int], nib.Nifti1Image]
+        Function that takes a 0-based frame index and returns that frame as an
+        ITK-format displacement field ready for
+        :func:`warpkit.utilities.resample_image`.
+
+    Raises
+    ------
+    ValueError
+        If several transform files are given with ``transform_type="map"`` or
+        any of them is not 4D with 3 channels; if ``phase_encoding_axis`` is
+        missing for a map; or if a map is not 3D/4D or a field is not
+        ``(X, Y, Z, 3)`` or ``(X, Y, Z, T, 3)``.
     """
+    # Single-frame transforms are converted to ITK once, up front. A
+    # multi-file field series is converted lazily and cached per file; a 4D
+    # map series and a 5D field series are converted on every call.
     if len(transforms) > 1:
         if transform_type != "field":
             raise ValueError(
@@ -136,15 +182,53 @@ def apply_warp(
     phase_encoding_axis: str | None = None,
     format: str = "itk",
 ) -> ApplyWarpResult:
-    """Resample ``input`` through one or more displacement transforms and
-    write the result to ``output``.
+    """Resample an image through a displacement transform and write it.
 
-    ``transform_type`` is ``"map"`` (1-channel along ``phase_encoding_axis``)
-    or ``"field"`` (3-channel). A multi-file transform must be ``"field"``;
-    a single-frame transform broadcasts across all frames of a 4D input.
+    A 3D input is resampled once. A 4D input is resampled frame by frame:
+    with an N-frame transform, input frame i uses transform frame i; a
+    single-frame transform is applied to every input frame.
 
-    ``format`` is the input format of 3-channel fields and must be one of
-    ``itk`` / ``fsl`` / ``ants`` / ``afni`` (default ``itk``).
+    Parameters
+    ----------
+    input : PathLike[str] or str or nib.Nifti1Image
+        Image to resample (3D or 4D), as a file path or a loaded image.
+    transform : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        One or more displacement transforms, as file paths or loaded images.
+        A single transform may be a displacement map (3D, or 4D with frames
+        along the last axis) or a displacement field (4D ``(X, Y, Z, 3)``,
+        or 5D ``(X, Y, Z, T, 3)`` for a series). Several transforms form a
+        per-frame series and must each be a 4D ``(X, Y, Z, 3)`` field.
+    output : PathLike[str] or str
+        Path of the output NIfTI.
+    transform_type : str
+        ``"map"`` for 1-channel displacement maps (mm) along
+        ``phase_encoding_axis``, or ``"field"`` for 3-channel displacement
+        fields (mm). Must be ``"field"`` when several transforms are given.
+    reference : PathLike[str] or str or nib.Nifti1Image or None, optional
+        Image that defines the output grid. Defaults to ``input`` (its first
+        frame if ``input`` is 4D).
+    phase_encoding_axis : str or None, optional
+        Axis the displacement maps are along: one of ``i``, ``j``, ``k``,
+        ``x``, ``y``, ``z``, optionally followed by ``-``. Required when
+        ``transform_type`` is ``"map"``.
+    format : str, default "itk"
+        Convention of 3-channel displacement fields: ``"itk"``, ``"fsl"``,
+        ``"ants"`` or ``"afni"``. Not used for displacement maps.
+
+    Returns
+    -------
+    ApplyWarpResult
+        Absolute path of the written image. A 4D input gives a 4D
+        output with one frame per input frame.
+
+    Raises
+    ------
+    ValueError
+        If ``transform_type``, ``format`` or ``phase_encoding_axis`` is not
+        an accepted value; if ``phase_encoding_axis`` is missing for a map;
+        if the input or a transform has an unsupported shape; or if a
+        multi-frame transform is applied to a 3D input or its frame count
+        differs from the input's.
     """
     if transform_type not in ("map", "field"):
         raise ValueError(
@@ -231,6 +315,12 @@ def apply_warp(
 
 
 def main():
+    """Run the ``wk-apply-warp`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`apply_warp` with
+    them. Invalid arguments are reported as an argparse usage error (exit
+    status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Resample an image through a displacement transform. Supports "
