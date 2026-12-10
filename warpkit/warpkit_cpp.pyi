@@ -113,8 +113,9 @@ def compute_hausdorff_distance(
         Direction cosines of `image1`.
     image1_spacing : array_like of float64, shape (3,)
         Voxel size of `image1`.
-    image2 : array_like of float64, shape (mx, my, mz)
-        Second image; nonzero voxels are foreground.
+    image2 : array_like of float64, shape (nx, ny, nz)
+        Second image; nonzero voxels are foreground. Must have the same shape as
+        `image1`; reconcile differing image extents before calling this function.
     image2_origin : array_like of float64, shape (3,)
         Physical coordinates of `image2`'s voxel ``(0, 0, 0)``.
     image2_direction : array_like of float64, shape (3, 3)
@@ -169,8 +170,10 @@ def compute_jacobian_determinant(
     -----
     Derivatives are taken per voxel step, ignoring voxel size and orientation:
     the result is ``det(I + du/di)``, where ``i`` is the voxel index. It equals
-    the physical Jacobian only when the displacements are in voxel units, or in
-    mm with 1 mm isotropic voxels.
+    the physical Jacobian when displacement components are expressed along the
+    voxel axes in voxel units, or in mm along those axes with 1 mm isotropic voxels.
+    For world-axis mm components, unit spacing alone is insufficient: the voxel
+    axes must also coincide with the world axes (identity `direction`).
     """
 
 def invert_displacement_field(
