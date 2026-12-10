@@ -733,7 +733,18 @@ def invert_displacement_maps(
     nibabel.Nifti1Image
         Inverted displacement maps in mm along ``axis``, float32, on the same
         grid as ``displacement_maps``.
+
+    Raises
+    ------
+    ValueError
+        If ``displacement_maps`` is not 4D.
     """
+    if displacement_maps.ndim != 4:
+        raise ValueError(
+            "displacement_maps must be 4D (X, Y, Z, frames); got shape "
+            f"{tuple(displacement_maps.shape)}. Add a trailing frame axis of "
+            "length 1 to invert a single 3D map."
+        )
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
 
@@ -920,9 +931,10 @@ def resample_image(
     input_data = input_image_ras.get_fdata()
     transform_data = transform_ras.get_fdata()
 
-    # if the transform data is 5D do a squeeze
-    if transform_data.ndim == 5:
-        transform_data = transform_data.squeeze()
+    # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
+    # squeeze would also drop a spatial axis of size 1 (a single-slice image)
+    if transform_data.ndim == 5 and transform_data.shape[3] == 1:
+        transform_data = transform_data[..., 0, :]
 
     # check the last dimension for size 3
     if transform_data.shape[-1] != 3:
@@ -1013,8 +1025,11 @@ def convert_warp(
     # get to RAS orientation
     in_warp_ras = in_warp.as_reoriented(to_canonical)
 
-    # get data in itk form (without extra dim)
-    warp_data = in_warp_ras.get_fdata().squeeze()
+    # get data in itk form: drop only the singleton frame axis of a 5D warp,
+    # so a spatial axis of size 1 (a single-slice image) is kept
+    warp_data = in_warp_ras.get_fdata()
+    if warp_data.ndim == 5:
+        warp_data = warp_data[..., 0, :]
 
     # convert input to itk form
     if in_type in WARP_ITK_FLIPS:
@@ -1093,8 +1108,8 @@ def compute_hausdorff_distance(
     """Compute the average Hausdorff distance between two 3D images.
 
     The distance is computed with ITK's Hausdorff distance filter using image
-    spacing, so it is in mm. Both images are reoriented with the RAS
-    transform computed from ``image1``.
+    spacing, so it is in mm. Each image is reoriented to RAS before the
+    comparison, so the two may store their voxel axes in different orders.
 
     Parameters
     ----------
@@ -1108,12 +1123,10 @@ def compute_hausdorff_distance(
     float
         Average Hausdorff distance in mm.
     """
-    # get all data in RAS orientation
-    to_canonical, _ = get_ras_orient_transform(image1)
-
-    # get to RAS orientation
-    image1_ras = image1.as_reoriented(to_canonical)
-    image2_ras = image2.as_reoriented(to_canonical)
+    # get each image in RAS orientation with its own transform, so two images
+    # on the same grid line up voxel for voxel however each one is stored
+    image1_ras = image1.as_reoriented(get_ras_orient_transform(image1)[0])
+    image2_ras = image2.as_reoriented(get_ras_orient_transform(image2)[0])
 
     # get data
     image1_data = image1_ras.get_fdata()

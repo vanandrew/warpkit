@@ -120,16 +120,17 @@ def run_executor(
     post_fn : Callable or None, optional
         Function called as ``post_fn(idx, result)`` for each completed call,
         where ``idx`` is the zero-based position of the call's arguments in
-        ``iterator`` and ``result`` is the return value of ``fn``. If a call
-        to ``fn`` raised, that exception is re-raised from this function
-        instead of calling ``post_fn``. When ``post_fn`` is None, results are
-        discarded and exceptions raised by ``fn`` are not propagated.
+        ``iterator`` and ``result`` is the return value of ``fn``. When None,
+        results are discarded.
 
     Raises
     ------
     ValueError
         If ``ncpus`` is not 1 and ``type`` is neither ``"thread"`` nor
         ``"process"``.
+    Exception
+        Any exception raised by a call to ``fn`` is re-raised, whether or not
+        ``post_fn`` is given. Calls that have not started yet are cancelled.
     """
     # Create executor
     if ncpus == 1:
@@ -143,20 +144,18 @@ def run_executor(
     else:
         raise ValueError("type must be either 'thread' or 'process'")
 
-    # Create dict to store futures
-    futures = dict()
+    try:
+        # Submit one job per item of the iterator, keyed to its position
+        futures = {executor.submit(fn, *args): idx for idx, args in enumerate(iterator)}
 
-    # Loop over iterator and submit jobs to executor
-    for idx, args in enumerate(iterator):
-        futures[executor.submit(fn, *args)] = idx
-
-    # Loop over futures and unpack results
-    for future in as_completed(futures):
-        # get the index of the future
-        idx = futures[future]
-        # pass the result of the future to the post_fn
-        if post_fn is not None:
-            post_fn(idx, future.result())
-
-    # Shutdown executor
+        # Collect results as they complete. future.result() is called even
+        # without a post_fn so that an exception raised by fn propagates.
+        for future in as_completed(futures):
+            result = future.result()
+            if post_fn is not None:
+                post_fn(futures[future], result)
+    except BaseException:
+        # Don't start queued work after a failure (or Ctrl+C)
+        executor.shutdown(cancel_futures=True)
+        raise
     executor.shutdown()

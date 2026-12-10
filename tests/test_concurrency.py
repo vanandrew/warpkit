@@ -84,3 +84,14 @@ def test_run_executor_calls_initializer_in_single_cpu_path():
 def test_run_executor_no_post_fn_smoke():
     """post_fn=None is allowed: results are simply discarded."""
     run_executor(1, "thread", _add, iter([(1, 2)]))
+
+
+@pytest.mark.parametrize(
+    ("ncpus", "executor_type"), [(1, "thread"), (2, "thread"), (2, "process")]
+)
+@pytest.mark.parametrize("with_post_fn", [False, True])
+def test_run_executor_propagates_exceptions(ncpus, executor_type, with_post_fn):
+    """An exception raised by fn reaches the caller, with or without post_fn."""
+    post_fn = (lambda idx, result: None) if with_post_fn else None
+    with pytest.raises(RuntimeError, match="boom"):
+        run_executor(ncpus, executor_type, _raise, iter([()]), post_fn=post_fn)

@@ -256,6 +256,13 @@ def test_invert_displacement_maps_zero(ignore_rotation):
     assert_allclose(inverted.get_fdata(), 0.0, atol=1e-5)
 
 
+def test_invert_displacement_maps_rejects_3d():
+    """A 3D map gets a clear error instead of failing inside the binding."""
+    dmap = nib.Nifti1Image(np.zeros((6, 6, 6), dtype=np.float32), np.eye(4))
+    with pytest.raises(ValueError, match="must be 4D"):
+        invert_displacement_maps(dmap, axis="y")
+
+
 def test_compute_jacobian_determinant_zero_field():
     """The Jacobian determinant of a zero displacement field is identically 1
     (the identity transform doesn't change volume). Exercises the
@@ -291,6 +298,18 @@ def test_compute_hausdorff_distance_symmetric():
     d_ab = compute_hausdorff_distance(a, b)
     d_ba = compute_hausdorff_distance(b, a)
     assert d_ab == pytest.approx(d_ba, abs=1e-6)
+
+
+def test_compute_hausdorff_distance_ignores_storage_order():
+    """The same mask stored with a flipped first axis (LAS instead of RAS) is
+    the same object in space, so its distance to the RAS copy is zero."""
+    data = np.zeros((8, 6, 6), dtype=np.float64)
+    data[1:4, 2:5, 2:5] = 1.0  # off-centre along x, so a flip moves it
+    ras = nib.Nifti1Image(data, np.diag([2.0, 2.0, 2.0, 1.0]))
+    las = ras.as_reoriented([[0, -1], [1, 1], [2, 1]])
+    assert not np.array_equal(las.get_fdata(), data)
+    assert compute_hausdorff_distance(ras, las) == pytest.approx(0.0, abs=1e-6)
+    assert compute_hausdorff_distance(las, ras) == pytest.approx(0.0, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +376,28 @@ def test_convert_warp_accepts_5d_ants_layout():
     expected[..., 0] *= -1
     expected[..., 1] *= -1
     assert_allclose(out.get_fdata().squeeze(), expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("in_type", "shape", "out_type", "expected"),
+    [
+        ("itk", (4, 5, 1, 3), "fsl", (4, 5, 1, 3)),
+        ("itk", (4, 5, 1, 3), "ants", (4, 5, 1, 1, 3)),
+        ("ants", (4, 5, 1, 1, 3), "itk", (4, 5, 1, 3)),
+    ],
+)
+def test_convert_warp_keeps_single_slice(in_type, shape, out_type, expected):
+    """A spatial axis of size 1 survives conversion; only the 5D frame axis
+    is dropped or added."""
+    rng = np.random.default_rng(0)
+    data = rng.random(shape).astype(np.float32)
+    warp = nib.Nifti1Image(data, np.eye(4))
+    out = convert_warp(warp, in_type=in_type, out_type=out_type)
+    assert out.shape == expected
+    flips = np.asarray(WARP_ITK_FLIPS[in_type]) * np.asarray(WARP_ITK_FLIPS[out_type])
+    assert_allclose(
+        out.get_fdata().reshape(-1, 3), data.reshape(-1, 3) * flips, atol=1e-6
+    )
 
 
 def test_convert_warp_rejects_bad_5d_shape():
@@ -564,6 +605,21 @@ def test_resample_image_squeezes_5d_transform():
     transform = nib.Nifti1Image(np.zeros((6, 6, 6, 1, 3), dtype=np.float32), affine)
     out = resample_image(ref, inp, transform)
     assert_allclose(out.get_fdata().squeeze(), img_data, atol=1e-3)
+
+
+def test_resample_image_keeps_single_slice_with_5d_transform():
+    """Dropping the frame axis of a 5D transform must not also drop a spatial
+    axis of size 1."""
+    from warpkit.utilities import resample_image
+
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    rng = np.random.default_rng(0)
+    img_data = rng.random((6, 6, 1), dtype=np.float32)
+    inp = nib.Nifti1Image(img_data, affine)
+    ref = nib.Nifti1Image(np.zeros((6, 6, 1), dtype=np.float32), affine)
+    transform = nib.Nifti1Image(np.zeros((6, 6, 1, 1, 3), dtype=np.float32), affine)
+    out = resample_image(ref, inp, transform)
+    assert out.shape == (6, 6, 1)
 
 
 def test_create_brain_mask_negative_extra_dilation_erodes():
