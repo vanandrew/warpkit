@@ -10,7 +10,7 @@ The phase-unwrapping core is a self-contained C++17 port of [ROMEO](https://gith
 
 ## 📣 MEDIC is now part of fMRIPrep and SDCFlows
 
-MEDIC is available in [fMRIPrep](https://github.com/nipreps/fmriprep) releases after **26.0.0**.
+MEDIC is available in [fMRIPrep](https://github.com/nipreps/fmriprep) **26.0.0** and later.
 
 It is also available as of [SDCFlows](https://github.com/nipreps/sdcflows) **2.18.0** as a field map estimation method in the NiPreps ecosystem, powered by warpkit. If your pipeline already uses SDCFlows, you can get MEDIC distortion correction without calling warpkit directly:
 
