@@ -32,15 +32,21 @@ The image's entrypoint is the `wk-medic` CLI.
 
 ### From source
 
-You need a C++17 compiler and CMake ≥ 3.24. Everything else (Python, build deps, ITK) is resolved by [uv](https://docs.astral.sh/uv/).
+You need a C++17 compiler and `git`. Everything else (Python, CMake, Ninja, ITK, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
 
 ```bash
 git clone https://github.com/vanandrew/warpkit.git
 cd warpkit
-uv sync --group dev --config-setting editable_mode=strict
+uv sync --group dev
 ```
 
-`editable_mode=strict` is the [recommended setuptools editable layout](https://setuptools.pypa.io/en/latest/userguide/development_mode.html#strict-editable-installs) — it avoids the import-path pitfalls of the default editable install. Append `-v` to `uv sync` if a build fails and include the full log when reporting the issue.
+The first build compiles ITK and takes a few minutes; the CMake build tree is kept in `build/` so later builds are fast. uv won't rebuild the extension on its own after you edit C++ sources, so force it with:
+
+```bash
+uv sync --group dev --reinstall-package warpkit
+```
+
+Append `-v` to `uv sync` if a build fails and include the full log when reporting the issue.
 
 ## What is MEDIC?
 
