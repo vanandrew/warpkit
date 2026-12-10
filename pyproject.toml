@@ -4,12 +4,37 @@ description = "A python library for neuroimaging transformations"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Andrew Van", email = "vanandrew77@gmail.com" }]
-keywords = ["neuroimaging"]
-classifiers = ["Programming Language :: Python :: 3"]
-urls = { github = "https://github.com/vanandrew/warpkit", paper = "https://doi.org/10.1162/IMAG.a.1262" }
-# include/romeo/LICENSE is the upstream MIT notice for the ROMEO C++ port; it
-# travels with the headers in source distributions and (via PEP 639
-# license-files) gets bundled into wheels under *.dist-info/licenses/.
+keywords = [
+  "neuroimaging",
+  "MRI",
+  "fMRI",
+  "multi-echo",
+  "distortion correction",
+  "field map",
+  "phase unwrapping",
+]
+classifiers = [
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Scientific/Engineering :: Image Processing",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+  "Typing :: Typed",
+]
+urls = { github = "https://github.com/vanandrew/warpkit", paper = "https://doi.org/10.1162/IMAG.a.1262", issues = "https://github.com/vanandrew/warpkit/issues" }
+# warpkit itself is under WashU's non-commercial license (LICENSE); the vendored
+# ROMEO C++ port under include/romeo/ is MIT. Both notices travel with the
+# sdist and (via PEP 639 license-files) get bundled into wheels under
+# *.dist-info/licenses/.
+license = "LicenseRef-WashU-NonCommercial AND MIT"
 license-files = ["LICENSE", "include/romeo/LICENSE"]
 dynamic = ["version"]
 dependencies = [
@@ -40,7 +65,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["scikit-build-core >= 0.10", "setuptools-scm >= 8.0"]
+requires = ["scikit-build-core >= 0.11", "setuptools-scm >= 8.0"]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
