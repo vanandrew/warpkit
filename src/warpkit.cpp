@@ -351,8 +351,10 @@ Notes
 -----
 Derivatives are taken per voxel step, ignoring voxel size and orientation:
 the result is ``det(I + du/di)``, where ``i`` is the voxel index. It equals
-the physical Jacobian only when the displacements are in voxel units, or in
-mm with 1 mm isotropic voxels.
+the physical Jacobian when displacement components are expressed along the
+voxel axes in voxel units, or in mm along those axes with 1 mm isotropic voxels.
+For world-axis mm components, unit spacing alone is insufficient: the voxel
+axes must also coincide with the world axes (identity `direction`).
 )pbdoc",
           py::arg("displacement_field"), py::arg("origin"), py::arg("direction"), py::arg("spacing"),
           py::return_value_policy::move);
