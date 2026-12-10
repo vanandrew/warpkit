@@ -28,7 +28,18 @@ Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a 
 docker run -it --rm ghcr.io/vanandrew/warpkit:latest --help
 ```
 
-The image's entrypoint is the `wk-medic` CLI.
+The image's entrypoint is the `wk-medic` CLI. It runs as an unprivileged user with `/data` as the working directory. When writing outputs to a bind mount, pass your own user ID so the files are owned by you:
+
+```bash
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" \
+  ghcr.io/vanandrew/warpkit:latest \
+  --magnitude mag_e1.nii.gz mag_e2.nii.gz mag_e3.nii.gz \
+  --phase phase_e1.nii.gz phase_e2.nii.gz phase_e3.nii.gz \
+  --metadata mag_e1.json mag_e2.json mag_e3.json \
+  --out-prefix sub-01_run-01
+```
+
+Other CLIs are available via `--entrypoint`, e.g. `--entrypoint wk-apply-warp`.
 
 ### From source
 

@@ -1,0 +1,19 @@
+# Keep local build products and environments out of the Docker build context.
+# (A local build/ tree with ITK in it is several GB.)
+#
+# .git and tracked files are intentionally NOT ignored: setuptools-scm derives
+# the package version from git and marks it dirty if a tracked file is missing.
+build/
+dist/
+.venv/
+.venv-*/
+**/__pycache__/
+**/*.py[cod]
+**/*.so
+*.egg-info/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+packaging/pyinstaller/build/
+packaging/pyinstaller/dist/
