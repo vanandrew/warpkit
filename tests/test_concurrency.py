@@ -127,3 +127,32 @@ def test_run_executor_cancels_queued_calls_after_failure():
     with pytest.raises(RuntimeError, match="boom"):
         run_executor(2, "thread", task, iter(jobs))
     assert len(started) <= 1, f"queued calls ran after the failure: {started}"
+
+
+@pytest.mark.parametrize(("ncpus", "executor_type"), [(1, "thread"), (2, "thread")])
+def test_run_executor_consumes_iterator_lazily(ncpus, executor_type):
+    """Only a bounded number of items are pulled ahead of completed calls.
+
+    Each item stands in for a frame's input arrays: draining the iterator up
+    front would hold every frame in memory at once.
+    """
+    lock = threading.Lock()
+    counts = {"yielded": 0, "done": 0, "max_ahead": 0}
+
+    def gen(n):
+        for i in range(n):
+            with lock:
+                counts["yielded"] += 1
+                ahead = counts["yielded"] - counts["done"]
+                counts["max_ahead"] = max(counts["max_ahead"], ahead)
+            yield (i,)
+
+    def task(i):
+        with lock:
+            counts["done"] += 1
+        return i
+
+    results = {}
+    run_executor(ncpus, executor_type, task, gen(50), post_fn=results.__setitem__)
+    assert results == {i: i for i in range(50)}
+    assert counts["max_ahead"] <= 2 * ncpus

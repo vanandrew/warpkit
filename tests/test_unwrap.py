@@ -9,6 +9,7 @@ from warpkit.unwrap import (
     compute_field_maps,
     compute_offset,
     reject_outliers,
+    svd_filtering,
     unwrap_and_compute_field_maps,
     unwrap_phases,
 )
@@ -512,3 +513,69 @@ def test_unwrap_phases_echo_order_does_not_change_results(test_data):
         n_cpus=1,
     )
     assert_allclose(shuffled_fmaps.get_fdata(), sorted_fmaps.get_fdata(), atol=1e-4)
+
+
+@pytest.mark.parametrize("n_voxels", [0, 1, 2, 60])
+def test_mean_over_frames_matches_masked_mean(n_voxels):
+    """The frame-major average reproduces np.mean of the masked gather bit for bit."""
+    from warpkit.unwrap import _mean_over_frames
+
+    rng = np.random.default_rng(n_voxels)
+    echo_1 = rng.normal(0.0, 3.0, (6, 5, 4, 30)).astype(np.float32)
+    frames = np.ascontiguousarray(np.moveaxis(echo_1, -1, 0))
+    mask = np.zeros(echo_1.shape[:3], dtype=bool)
+    mask.flat[rng.choice(mask.size, n_voxels, replace=False)] = True
+    for k in (1, 2, 7, 8, 9, 30):
+        indices = np.sort(rng.choice(30, k, replace=False))
+        with np.errstate(invalid="ignore"):
+            expected = np.mean(echo_1[mask][:, indices], axis=-1)
+            got = _mean_over_frames(echo_1, frames, mask, indices)
+        np.testing.assert_array_equal(got, expected)
+        np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+
+
+def _svd_filtering_reference(field_maps, new_masks, voxel_size, n_frames, bf, sf):
+    """The original per-frame loop implementation of svd_filtering."""
+    from scipy.ndimage import gaussian_filter
+
+    def replace(union_mask, recon, select):
+        recon_img = np.zeros(field_maps.shape, dtype=np.float32)
+        recon_img[union_mask] = recon
+        for i in range(field_maps.shape[-1]):
+            field_maps[select[..., i], i] = recon_img[select[..., i], i]
+
+    union_mask = np.sum(new_masks, axis=-1) > 0
+    if new_masks.max() == 2 and n_frames >= np.max(bf):
+        smoothed = np.zeros(field_maps.shape, dtype=np.float32)
+        sigma = (4 / voxel_size) / 2.355
+        for i in range(field_maps.shape[-1]):
+            smoothed[..., i] = gaussian_filter(field_maps[..., i], sigma=sigma)
+        for k, source in ((bf[0], smoothed), (bf[1], None)):
+            data = (source if source is not None else field_maps)[union_mask]
+            u, s, vt = np.linalg.svd(data, full_matrices=False)
+            replace(union_mask, np.dot(u[:, :k] * s[:k], vt[:k, :]), new_masks == 1)
+    if n_frames >= sf:
+        u, s, vt = np.linalg.svd(field_maps[union_mask], full_matrices=False)
+        replace(union_mask, np.dot(u[:, :sf] * s[:sf], vt[:sf, :]), new_masks > 0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_svd_filtering_matches_reference(dtype):
+    """svd_filtering reproduces the original loop implementation exactly,
+    including its float32 rounding of the reconstruction for float64 input."""
+    rng = np.random.default_rng(7)
+    shape = (9, 8, 7, 12)
+    field_maps = rng.normal(0.0, 20.0, shape).astype(dtype)
+    new_masks = rng.choice(np.array([0, 1, 2], dtype=np.int8), size=shape)
+    expected = field_maps.copy()
+    _svd_filtering_reference(expected, new_masks, 2.0, 12, (1, 5), 10)
+    svd_filtering(field_maps, new_masks, 2.0, 12, (1, 5), 10)
+    assert field_maps.dtype == dtype
+    np.testing.assert_array_equal(field_maps, expected)
+
+
+def test_svd_filtering_rounds_reconstruction_to_float32():
+    field_maps = np.full((1, 1, 1, 1), 1 + 2**-30, dtype=np.float64)
+    new_masks = np.ones((1, 1, 1, 1), dtype=np.int8)
+    svd_filtering(field_maps, new_masks, 2.0, 1, (1, 5), 1)
+    assert field_maps[0, 0, 0, 0] == 1.0

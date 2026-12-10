@@ -75,7 +75,8 @@ def medic(
         maps inside the mask. The filter runs only when at least ``svd_filt``
         frames are processed.
     n_cpus : int, default 4
-        Number of threads used for phase unwrapping and field-map fitting.
+        Number of threads used for phase unwrapping, field-map fitting and
+        displacement-map inversion.
     debug : bool, default False
         If True, skip the temporal phase-consistency correction across frames
         and write intermediate NIfTI files (unwrapped phase per echo, masks,
@@ -178,7 +179,7 @@ def medic(
 
     # reconstruct displacement maps and undistorted-space field maps
     displacement_maps, field_maps = reconstruct_displacement_and_field_maps(
-        field_maps_native, total_readout_time, phase_encoding_direction
+        field_maps_native, total_readout_time, phase_encoding_direction, n_cpus=n_cpus
     )
 
     # return correction maps

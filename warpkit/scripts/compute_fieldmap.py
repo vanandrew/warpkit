@@ -152,7 +152,9 @@ def compute_fieldmap(
     # Convert native-space field maps to displacement maps in distorted space,
     # invert to get distorted -> undistorted, then re-derive an undistorted-
     # space field map. Shared with warpkit.distortion.medic.
-    dmaps, fmaps = reconstruct_displacement_and_field_maps(fmaps_native, trt, ped)
+    dmaps, fmaps = reconstruct_displacement_and_field_maps(
+        fmaps_native, trt, ped, n_cpus=n_cpus
+    )
 
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
 

@@ -21,9 +21,10 @@ namespace py = pybind11;
 
 // Signal checking is intentionally a no-op on all builds. PyErr_CheckSignals()
 // requires holding the GIL, which would block releasing it around the compute
-// kernels (see py::gil_scoped_release in the bindings). We trade in-call Ctrl+C
-// interruptibility for GIL-free execution; SIGINT is still handled between the
-// per-frame C++ calls dispatched from Python.
+// kernels (the ROMEO unwrappers and the displacement inverters release it with
+// py::gil_scoped_release). We trade in-call Ctrl+C interruptibility for
+// GIL-free execution; SIGINT is still handled between the per-frame C++ calls
+// dispatched from Python.
 #define WARPKIT_CHECK_SIGNALS() ((void)0)
 
 /**
@@ -62,6 +63,10 @@ py::array_t<T, py::array::f_style> invert_displacement_map(py::array_t<T, py::ar
             break;
         default:
             throw std::invalid_argument("axis must be 0, 1, or 2");
+    }
+
+    if (displacement_map.ndim() != 3) {
+        throw std::invalid_argument("displacement_map must be 3D");
     }
 
     // Get the displacement map shape
@@ -144,18 +149,29 @@ py::array_t<T, py::array::f_style> invert_displacement_map(py::array_t<T, py::ar
     identity_filter->SetExtractionRegion(map_region);
     identity_filter->SetDirectionCollapseToIdentity();
 
+    // Allocate a new output array (the input is left untouched) and take a
+    // raw view of it while the GIL is still held
+    py::array_t<T, py::array::f_style> inverted_displacement_map({shape[0], shape[1], shape[2]});
+    auto out = inverted_displacement_map.template mutable_unchecked<3>();
+
     // Get output
     typename DisplacementMapType::Pointer inv_map = identity_filter->GetOutput();
     WARPKIT_CHECK_SIGNALS();
-    inv_map->Update();
-    WARPKIT_CHECK_SIGNALS();
-    itk::ImageRegionConstIteratorWithIndex<DisplacementMapType> inv_map_it(inv_map,
-                                                                           inv_map->GetLargestPossibleRegion());
-    py::array_t<T, py::array::f_style> inverted_displacement_map(displacement_map);
-    for (inv_map_it.GoToBegin(); !inv_map_it.IsAtEnd(); ++inv_map_it) {
-        inverted_displacement_map.mutable_at(inv_map_it.GetIndex()[0], inv_map_it.GetIndex()[1],
-                                             inv_map_it.GetIndex()[2]) = inv_map_it.Get();
+    {
+        // Neither the ITK pipeline nor the copy-out touches a Python object
+        // (the input buffer is borrowed from displacement_map, which outlives
+        // this call), so let other Python threads run, e.g. to invert several
+        // frames at once.
+        py::gil_scoped_release release;
+        inv_map->Update();
+        itk::ImageRegionConstIteratorWithIndex<DisplacementMapType> inv_map_it(inv_map,
+                                                                               inv_map->GetLargestPossibleRegion());
+        for (inv_map_it.GoToBegin(); !inv_map_it.IsAtEnd(); ++inv_map_it) {
+            const auto idx = inv_map_it.GetIndex();
+            out(idx[0], idx[1], idx[2]) = inv_map_it.Get();
+        }
     }
+    WARPKIT_CHECK_SIGNALS();
     return inverted_displacement_map;
 }
 
@@ -178,6 +194,10 @@ py::array_t<T, py::array::f_style> invert_displacement_field(py::array_t<T, py::
                                                              py::array_t<T, py::array::f_style> spacing,
                                                              ssize_t iterations, bool verbose) {
     WARPKIT_CHECK_SIGNALS();
+
+    if (displacement_field.ndim() != 4 || displacement_field.shape(3) != 3) {
+        throw std::invalid_argument("displacement_field must have shape (x, y, z, 3)");
+    }
 
     // Get the displacement field shape
     const ssize_t* shape = displacement_field.shape();
@@ -210,12 +230,22 @@ py::array_t<T, py::array::f_style> invert_displacement_field(py::array_t<T, py::
     field->SetDirection(field_direction);
     field->SetSpacing(field_spacing);
     field->Allocate();
-    itk::ImageRegionIteratorWithIndex<DisplacementFieldType> field_it(field, field->GetLargestPossibleRegion());
-    for (field_it.GoToBegin(); !field_it.IsAtEnd(); ++field_it) {
-        field_it.Set(itk::Vector<T, 3>(
-            {displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 0),
-             displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 1),
-             displacement_field.at(field_it.GetIndex()[0], field_it.GetIndex()[1], field_it.GetIndex()[2], 2)}));
+
+    // Raw views of the input and of a new output array (the input is left
+    // untouched), taken while the GIL is held and used without it below
+    auto in = displacement_field.template unchecked<4>();
+    py::array_t<T, py::array::f_style> inverted_displacement_field({shape[0], shape[1], shape[2], shape[3]});
+    auto out = inverted_displacement_field.template mutable_unchecked<4>();
+
+    {
+        // the copy-in touches no Python object
+        py::gil_scoped_release release;
+        itk::ImageRegionIteratorWithIndex<DisplacementFieldType> field_it(field, field->GetLargestPossibleRegion());
+        for (field_it.GoToBegin(); !field_it.IsAtEnd(); ++field_it) {
+            const auto idx = field_it.GetIndex();
+            field_it.Set(itk::Vector<T, 3>({in(idx[0], idx[1], idx[2], 0), in(idx[0], idx[1], idx[2], 1),
+                                            in(idx[0], idx[1], idx[2], 2)}));
+        }
     }
 
     // Create an inverse displacement field filter
@@ -235,19 +265,21 @@ py::array_t<T, py::array::f_style> invert_displacement_field(py::array_t<T, py::
     // Get output
     typename DisplacementFieldType::Pointer inv_field = invert_displacement_filter->GetOutput();
     WARPKIT_CHECK_SIGNALS();
-    inv_field->Update();
-    WARPKIT_CHECK_SIGNALS();
-    itk::ImageRegionConstIteratorWithIndex<DisplacementFieldType> inv_field_it(inv_field,
-                                                                               inv_field->GetLargestPossibleRegion());
-    py::array_t<T, py::array::f_style> inverted_displacement_field(displacement_field);
-    for (inv_field_it.GoToBegin(); !inv_field_it.IsAtEnd(); ++inv_field_it) {
-        inverted_displacement_field.mutable_at(inv_field_it.GetIndex()[0], inv_field_it.GetIndex()[1],
-                                               inv_field_it.GetIndex()[2], 0) = inv_field_it.Get()[0];
-        inverted_displacement_field.mutable_at(inv_field_it.GetIndex()[0], inv_field_it.GetIndex()[1],
-                                               inv_field_it.GetIndex()[2], 1) = inv_field_it.Get()[1];
-        inverted_displacement_field.mutable_at(inv_field_it.GetIndex()[0], inv_field_it.GetIndex()[1],
-                                               inv_field_it.GetIndex()[2], 2) = inv_field_it.Get()[2];
+    {
+        // neither the ITK pipeline nor the copy-out touches a Python object
+        py::gil_scoped_release release;
+        inv_field->Update();
+        itk::ImageRegionConstIteratorWithIndex<DisplacementFieldType> inv_field_it(
+            inv_field, inv_field->GetLargestPossibleRegion());
+        for (inv_field_it.GoToBegin(); !inv_field_it.IsAtEnd(); ++inv_field_it) {
+            const auto idx = inv_field_it.GetIndex();
+            const auto value = inv_field_it.Get();
+            for (ssize_t c = 0; c < 3; c++) {
+                out(idx[0], idx[1], idx[2], c) = value[c];
+            }
+        }
     }
+    WARPKIT_CHECK_SIGNALS();
 
     // Return the inverted displacement field
     return inverted_displacement_field;

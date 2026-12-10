@@ -5,6 +5,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from scipy.ndimage import binary_fill_holes, generate_binary_structure
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -18,6 +19,7 @@ from warpkit.utilities import (
     displacement_map_to_field,
     displacement_maps_to_field_maps,
     field_maps_to_displacement_maps,
+    fill_holes,
     get_largest_connected_component,
     get_ras_orient_transform,
     get_x_orient_transform,
@@ -293,6 +295,55 @@ def test_invert_displacement_maps_rejects_3d():
     dmap = nib.Nifti1Image(np.zeros((6, 6, 6), dtype=np.float32), np.eye(4))
     with pytest.raises(ValueError, match="must be 4D"):
         invert_displacement_maps(dmap, axis="y")
+
+
+def test_invert_displacement_maps_parallel_matches_serial():
+    """Inverting frames on several threads gives exactly the serial result."""
+    rng = np.random.default_rng(0)
+    data = rng.normal(0.0, 1.5, (10, 12, 8, 6)).astype(np.float32)
+    dmap = nib.Nifti1Image(data, np.diag([2.0, 2.0, 2.0, 1.0]))
+    serial = invert_displacement_maps(dmap, axis="y", ignore_rotation=True)
+    parallel = invert_displacement_maps(dmap, axis="y", ignore_rotation=True, n_cpus=4)
+    np.testing.assert_array_equal(
+        np.asarray(parallel.dataobj), np.asarray(serial.dataobj)
+    )
+    assert np.any(np.asarray(serial.dataobj) != 0)
+
+
+def test_cpp_inverters_leave_input_unchanged():
+    """The C++ inverters return a new array instead of writing into the input."""
+    from warpkit import invert_displacement_field as invert_field_cpp
+    from warpkit import invert_displacement_map as invert_map_cpp
+
+    rng = np.random.default_rng(1)
+    origin, direction, spacing = np.zeros(3), np.eye(3), np.ones(3)
+
+    dmap = np.asfortranarray(rng.normal(0.0, 1.0, (8, 9, 10)))
+    dmap_before = dmap.copy()
+    out = invert_map_cpp(dmap, origin, direction, spacing, axis=1, verbose=False)
+    np.testing.assert_array_equal(dmap, dmap_before)
+    assert not np.shares_memory(out, dmap)
+
+    field = np.asfortranarray(rng.normal(0.0, 1.0, (8, 9, 10, 3)))
+    field_before = field.copy()
+    out = invert_field_cpp(field, origin, direction, spacing, verbose=False)
+    np.testing.assert_array_equal(field, field_before)
+    assert not np.shares_memory(out, field)
+
+
+def test_cpp_inverters_reject_bad_shapes():
+    from warpkit import invert_displacement_field as invert_field_cpp
+    from warpkit import invert_displacement_map as invert_map_cpp
+
+    origin, direction, spacing = np.zeros(3), np.eye(3), np.ones(3)
+    with pytest.raises(ValueError, match="must be 3D"):
+        invert_map_cpp(
+            np.zeros((4, 4)), origin, direction, spacing, axis=1, verbose=False
+        )
+    with pytest.raises(ValueError, match=r"\(x, y, z, 3\)"):
+        invert_field_cpp(
+            np.zeros((4, 4, 4, 2)), origin, direction, spacing, verbose=False
+        )
 
 
 def test_compute_jacobian_determinant_zero_field():
@@ -880,3 +931,71 @@ def test_compute_jacobian_determinant_matches_resample_volume_change():
     resampled = resample_image(image, image, field).get_fdata()
     jdet = compute_jacobian_determinant(field).get_fdata()[1:-1, 1:-1, 1:-1]
     assert_allclose(blob.sum() / resampled.sum(), jdet.mean(), rtol=5e-3)
+
+
+@pytest.mark.parametrize("connectivity", [1, 2, 3])
+def test_fill_holes_matches_scipy(connectivity):
+    """fill_holes gives exactly scipy's binary_fill_holes on random masks."""
+    rng = np.random.default_rng(connectivity)
+    structure = generate_binary_structure(3, connectivity)
+    for _ in range(200):
+        shape = tuple(int(n) for n in rng.integers(1, 10, 3))
+        mask = rng.random(shape) < rng.choice([0.1, 0.5, 0.9])
+        np.testing.assert_array_equal(
+            fill_holes(mask, structure), binary_fill_holes(mask, structure)
+        )
+
+
+def test_fill_holes_respects_structure_across_faces():
+    """A background voxel on a face is only exterior if the structure connects
+    across that face; one that is not is a hole, as scipy has it."""
+    mask = np.ones((3, 3), dtype=bool)
+    mask[0, 1] = False
+    structure = np.zeros((3, 3), dtype=bool)
+    structure[1] = True  # connects along axis 1 only
+    filled = fill_holes(mask, structure)
+    np.testing.assert_array_equal(filled, binary_fill_holes(mask, structure))
+    assert filled[0, 1]
+
+
+def test_fill_holes_matches_scipy_for_arbitrary_structures():
+    rng = np.random.default_rng(11)
+    for _ in range(400):
+        ndim = int(rng.choice([1, 2, 3]))
+        structure = rng.random((3,) * ndim) < rng.choice([0.0, 0.3, 0.6])
+        if rng.random() < 0.8:
+            structure = structure | np.flip(structure)  # symmetric: fast path
+        shape = tuple(int(n) for n in rng.integers(1, 9, ndim))
+        if rng.random() < 0.1:
+            # not 3-wide: handed to scipy. Keep the mask at least as large as
+            # the structure: scipy's binary_fill_holes writes out of bounds
+            # when the structure is larger than the mask along an axis.
+            structure = rng.random((5,) * ndim) < 0.3
+            shape = tuple(max(n, 5) for n in shape)
+        mask = rng.random(shape) < rng.choice([0.1, 0.5, 0.9])
+        np.testing.assert_array_equal(
+            fill_holes(mask, structure), binary_fill_holes(mask, structure)
+        )
+
+
+def test_fill_holes_fills_enclosed_cavity_only():
+    mask = np.zeros((7, 7, 7), dtype=bool)
+    mask[1:6, 1:6, 1:6] = True
+    mask[3, 3, 3] = False  # enclosed: filled
+    mask[3, 0:3, 1] = False  # channel to the edge, apart from the cavity: kept open
+    structure = generate_binary_structure(3, 2)
+    filled = fill_holes(mask, structure)
+    np.testing.assert_array_equal(filled, binary_fill_holes(mask, structure))
+    assert filled[3, 3, 3]
+    assert not filled[3, 1, 1]
+    assert not filled[0, 0, 0]
+
+
+def test_get_largest_connected_component_ties_take_lowest_label():
+    mask = np.zeros((9, 3, 3), dtype=bool)
+    mask[0:2] = True  # first component, 18 voxels
+    mask[5:7] = True  # second component, same size
+    largest = get_largest_connected_component(mask)
+    np.testing.assert_array_equal(largest[0:2], True)
+    assert not largest[5:7].any()
+    assert not get_largest_connected_component(np.zeros((3, 3, 3), bool)).any()
