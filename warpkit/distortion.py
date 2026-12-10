@@ -36,10 +36,9 @@ def medic(
     Parameters
     ----------
     phase : list[nibabel.Nifti1Image]
-        Wrapped phase images, one per echo, each 4D ``(x, y, z, n_frames)``.
-        To correct a single volume, give it a trailing frame axis of length 1;
-        3D images are not supported. All echoes must share the same shape and
-        affine. Values may be in radians
+        Wrapped phase images, one per echo, each 3D ``(x, y, z)`` or 4D
+        ``(x, y, z, n_frames)``; a 3D image is treated as a single frame. All
+        echoes must share the same shape and affine. Values may be in radians
         or any linear scaling of them (for example scanner integer units):
         they are linearly rescaled to [-pi, pi] using the minimum and maximum
         of the first processed frame.

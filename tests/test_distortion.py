@@ -24,6 +24,17 @@ def test_medic(test_data):
         )
 
 
+def test_medic_accepts_3d_inputs(test_data):
+    """A single 3D volume per echo runs end to end and yields one frame."""
+    inputs = dict(test_data)
+    inputs["phase"] = [img.slicer[..., 0] for img in test_data["phase"]]
+    inputs["mag"] = [img.slicer[..., 0] for img in test_data["mag"]]
+    native, dmaps, fmaps = medic(**inputs, n_cpus=1)
+    expected = (*test_data["phase"][0].shape[:3], 1)
+    assert native.shape == dmaps.shape == fmaps.shape == expected
+    assert np.isfinite(fmaps.get_fdata()).all()
+
+
 # ---------------------------------------------------------------------------
 # Validation paths — exercised on minimal inputs that fail before the heavy
 # unwrap/inversion stages run.
