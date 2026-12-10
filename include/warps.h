@@ -61,7 +61,7 @@ py::array_t<T, py::array::f_style> invert_displacement_map(py::array_t<T, py::ar
             void_map_axis_1 = 1;
             break;
         default:
-            throw std::invalid_argument("axis must be one of 'x', 'y', or 'z'");
+            throw std::invalid_argument("axis must be 0, 1, or 2");
     }
 
     // Get the displacement map shape

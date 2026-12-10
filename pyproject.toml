@@ -172,4 +172,5 @@ check-hidden = true
 #   datas     - PyInstaller Analysis() parameter name (packaging/pyinstaller/)
 #   framei    - loop variable "frame i" in tests/test_distortion.py
 #   thirdparty - refers to ITK's ThirdParty/Eigen3 module in CMakeLists.txt comment
-ignore-words-list = 'te,tes,nd,datas,framei,thirdparty'
+#   reson      - "Magn Reson Med" journal abbreviation in the ROMEO citation
+ignore-words-list = 'te,tes,nd,datas,framei,thirdparty,reson'
