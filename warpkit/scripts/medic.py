@@ -1,17 +1,9 @@
-"""``wk-medic`` — full Multi-Echo DIstortion Correction pipeline.
+"""Implement the ``wk-medic`` command (full MEDIC distortion-correction pipeline).
 
-This module exposes two surfaces:
-
-* :func:`medic` — the typed Python entry point. Takes paths or in-memory
-  ``Nifti1Image`` objects, runs MEDIC, writes outputs, and returns a
-  :class:`MedicResult` with the absolute paths of the three NIfTIs written
-  (``<prefix>_fieldmaps_native.nii``, ``_displacementmaps.nii`` and
-  ``_fieldmaps.nii``). Library/integration code (e.g. nipype interfaces)
-  should call this.
-* :func:`main` — the argparse CLI entry point. Parses ``sys.argv``, then
-  defers to :func:`medic`. ``ValueError`` from the latter is forwarded to
-  ``parser.error`` so CLI behaviour (``SystemExit(2)``, ``error: ...`` on
-  stderr) is preserved.
+``wk-medic`` unwraps multi-echo phase with ROMEO, computes B0 field maps and
+writes the native-space field maps, the displacement maps and the
+undistorted-space field maps as NIfTI files. :func:`medic` is the Python entry
+point; :func:`main` is the command-line interface.
 """
 
 from __future__ import annotations
@@ -46,16 +38,66 @@ def medic(
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
-    Either pass ``metadata`` (one BIDS sidecar per echo) or all three of
-    ``tes`` (ms), ``total_readout_time`` (s) and ``phase_encoding_direction``
-    (``i``/``j``/``k``/``x``/``y``/``z`` with optional trailing ``-``). The
-    two are mutually exclusive.
+    Acquisition parameters come either from ``metadata`` (one BIDS sidecar per
+    echo) or from all three of ``tes``, ``total_readout_time`` and
+    ``phase_encoding_direction``; the two options are mutually exclusive.
 
-    ``noise_frames`` trims that many frames from the end of every
-    phase/magnitude file before unwrapping (matches the CLI's ``-f``).
+    Parameters
+    ----------
+    phase : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Phase images, one per echo, as file paths or loaded images. Each image
+        may be 3D (one frame) or 4D with frames along the last axis. All
+        images must share the same affine and shape.
+    magnitude : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Magnitude images, one per echo, in the same order and with the same
+        shape as ``phase``.
+    out_prefix : PathLike[str] or str
+        Output path prefix. ``_fieldmaps_native.nii``,
+        ``_displacementmaps.nii`` and ``_fieldmaps.nii`` are appended to it.
+    tes : Sequence[float] or None, optional
+        Echo times in ms, one per echo, in the same order as ``phase``.
+        Required unless ``metadata`` is given.
+    total_readout_time : float or None, optional
+        Total readout time in s. Required unless ``metadata`` is given.
+    phase_encoding_direction : str or None, optional
+        Phase-encoding direction: one of ``i``, ``j``, ``k``, ``x``, ``y``,
+        ``z``, optionally followed by ``-`` (for example ``j-``). Required
+        unless ``metadata`` is given.
+    metadata : Sequence[PathLike[str] or str] or None, optional
+        BIDS-style JSON sidecars, one per echo. ``EchoTime`` (s) is read from
+        each file; ``TotalReadoutTime`` (s) and ``PhaseEncodingDirection``
+        are read from the first file.
+    noise_frames : int, default 0
+        Number of frames to remove from the end of every phase and magnitude
+        image before processing. When greater than 0, every image must be 4D
+        with more than ``noise_frames`` frames.
+    n_cpus : int, default 4
+        Number of CPUs to use.
+    debug : bool, default False
+        Run in debug mode: skip the temporal-consistency pass of the phase
+        unwrapping, write intermediate files, and use 1000 SVD components for
+        the border and global field-map filters.
 
-    Returns a :class:`MedicResult` with absolute paths of the three written
-    NIfTIs.
+    Returns
+    -------
+    MedicResult
+        Absolute paths of the written files: the native-space (distorted)
+        field maps in Hz (``<out_prefix>_fieldmaps_native.nii``), the
+        displacement maps in mm (``<out_prefix>_displacementmaps.nii``) and
+        the undistorted-space field maps in Hz (``<out_prefix>_fieldmaps.nii``).
+
+    Raises
+    ------
+    ValueError
+        If the numbers of phase images, magnitude images and echo times
+        differ; if ``metadata`` is combined with any of ``tes``,
+        ``total_readout_time`` or ``phase_encoding_direction``, or neither
+        source is complete; if a sidecar lacks a required key; or if
+        ``noise_frames`` is negative or incompatible with the image shapes.
+
+    See Also
+    --------
+    warpkit.distortion.medic : Run MEDIC on in-memory images.
     """
     if len(phase) != len(magnitude):
         raise ValueError(
@@ -115,6 +157,12 @@ def medic(
 
 
 def main():
+    """Run the ``wk-medic`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`medic` with them.
+    Invalid arguments are reported as an argparse usage error (exit
+    status 2).
+    """
     parser = argparse.ArgumentParser(
         description="Multi-Echo DIstortion Correction", epilog=f"{epilog}"
     )

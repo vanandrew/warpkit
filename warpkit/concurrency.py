@@ -1,3 +1,11 @@
+"""Helpers for running a function over many argument sets, serially or in parallel.
+
+Provides :func:`run_executor`, which maps a function over an iterator of
+argument tuples using a thread pool, a process pool, or (for a single CPU) a
+synchronous in-thread executor, and :class:`DummyExecutor`, the synchronous
+executor it uses.
+"""
+
 from collections.abc import Callable, Iterator
 from concurrent.futures import (
     Executor,
@@ -10,11 +18,40 @@ from threading import Lock
 
 
 class DummyExecutor(Executor):
+    """Executor that runs each submitted call immediately in the calling thread.
+
+    Implements the :class:`concurrent.futures.Executor` interface without any
+    worker threads or processes: :meth:`submit` runs the function to completion
+    before returning an already-resolved :class:`~concurrent.futures.Future`.
+    """
+
     def __init__(self):
         self._shutdown = False
         self._shutdownLock = Lock()
 
     def submit(self, fn: Callable, *args, **kwargs):
+        """Run ``fn(*args, **kwargs)`` synchronously and wrap the outcome in a future.
+
+        Parameters
+        ----------
+        fn : Callable
+            Function to call.
+        *args : Any
+            Positional arguments passed to ``fn``.
+        **kwargs : Any
+            Keyword arguments passed to ``fn``.
+
+        Returns
+        -------
+        concurrent.futures.Future
+            A completed future holding the return value of ``fn``, or the
+            exception ``fn`` raised.
+
+        Raises
+        ------
+        RuntimeError
+            If :meth:`shutdown` has already been called.
+        """
         with self._shutdownLock:
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
@@ -30,6 +67,17 @@ class DummyExecutor(Executor):
             return f
 
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False):
+        """Mark the executor as shut down so that further submissions fail.
+
+        Parameters
+        ----------
+        wait : bool, default True
+            Ignored; accepted for compatibility with
+            :meth:`concurrent.futures.Executor.shutdown`.
+        cancel_futures : bool, default False
+            Ignored; accepted for compatibility with
+            :meth:`concurrent.futures.Executor.shutdown`.
+        """
         with self._shutdownLock:
             self._shutdown = True
 
@@ -42,33 +90,46 @@ def run_executor(
     initializer: Callable | None = None,
     post_fn: Callable | None = None,
 ):
-    """Runs executor with given number of cpus and type of executor.
+    """Call a function on every argument tuple from an iterator, optionally in parallel.
 
-    This function will create a concurrent.futures.Executor object and run the
-    given function with the given arguments using the executor. If `ncpus` is
-    set to 1, then the executor will be a DummyExecutor, which will run the
-    function in the current thread. The `type` of executor can be set to either
-    "thread" or "process", which will create a ThreadPoolExecutor or ProcessPoolExecutor,
-    respectively. If `ncpus` is set to a number greater than 1, then the function
-    will be run in parallel using the given number of threads or processes.
+    Each item yielded by ``iterator`` is unpacked as positional arguments to
+    ``fn``. With ``ncpus == 1`` every call runs synchronously in the current
+    thread (via :class:`DummyExecutor`); otherwise the calls are distributed
+    over a :class:`~concurrent.futures.ThreadPoolExecutor` or
+    :class:`~concurrent.futures.ProcessPoolExecutor` with ``ncpus`` workers.
+    Results are passed to ``post_fn`` as they complete, which may be out of
+    submission order.
 
     Parameters
     ----------
     ncpus : int
-        Number of cpus to use. If set to 1 then the function will be run in the
-        current thread. If set to a number greater than 1, then the function
-        will be run in parallel using the given number of threads or processes.
+        Number of workers. ``1`` runs everything serially in the current
+        thread.
     type : str
-        Type of executor to use. Can be either "thread" or "process".
+        Kind of pool to use when ``ncpus`` is not 1: ``"thread"`` or
+        ``"process"``. Ignored when ``ncpus`` is 1.
     fn : Callable
-        Function to call. The output of the iterator will be passed as unpacked
-        arguments to this function.
+        Function to call once per item of ``iterator``, with the item unpacked
+        as positional arguments.
     iterator : Iterator
-        Iterator that yields the arguments to pass to the function.
-    initializer : Callable, optional
-        Function to call to initialize the executor.
-    post_fn : Callable, optional
-        Function to call after future has been unpacked.
+        Iterator yielding one tuple of positional arguments per call.
+    initializer : Callable or None, optional
+        Function called with no arguments to initialize each worker. When
+        ``ncpus`` is 1 it is called once in the current thread before any work
+        is run.
+    post_fn : Callable or None, optional
+        Function called as ``post_fn(idx, result)`` for each completed call,
+        where ``idx`` is the zero-based position of the call's arguments in
+        ``iterator`` and ``result`` is the return value of ``fn``. If a call
+        to ``fn`` raised, that exception is re-raised from this function
+        instead of calling ``post_fn``. When ``post_fn`` is None, results are
+        discarded and exceptions raised by ``fn`` are not propagated.
+
+    Raises
+    ------
+    ValueError
+        If ``ncpus`` is not 1 and ``type`` is neither ``"thread"`` nor
+        ``"process"``.
     """
     # Create executor
     if ncpus == 1:

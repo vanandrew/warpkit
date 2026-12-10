@@ -1,3 +1,9 @@
+"""Multi-Echo DIstortion Correction (MEDIC) entry point.
+
+Provides :func:`medic`, which computes framewise B0 field maps and
+displacement maps from multi-echo phase and magnitude images.
+"""
+
 from typing import cast
 
 import nibabel as nib
@@ -20,49 +26,96 @@ def medic(
     n_cpus: int = 4,
     debug: bool = False,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
-    """This runs Multi-Echo DIstortion Correction (MEDIC) on a set of phase and magnitude images.
+    """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
-    Computes field maps from unwrapped phase images, converts to displacement maps, and inverts to
-    get a set of correction maps for a Multi-Echo EPI sequence. Underneath the hood, this uses
-    the ROMEO algorithm to unwrap the phase images. To learn more, see the following paper:
-
-    Dymerska, B., Eckstein, K., Bachrata, B., Siow, B., Trattnig, S., Shmueli, K., Robinson, S.D., 2020.
-    Phase Unwrapping with a Rapid Opensource Minimum Spanning TreE AlgOrithm (ROMEO).
-    Magnetic Resonance in Medicine. https://doi.org/10.1002/mrm.28563
+    Unwraps the phase of every echo and frame with a C++ port of ROMEO, fits a
+    B0 field map per frame from the unwrapped phase, converts it to a
+    displacement map along the phase-encoding axis, and inverts that map to
+    obtain framewise correction maps.
 
     Parameters
     ----------
-    phase : List[nib.Nifti1Image]
-        Phases to unwrap
-    mag : List[nib.Nifti1Image]
-        Magnitudes associated with each phase
-    tes : Union[List[float], Tuple[float]]
-        Echo times associated with each phase (in milliseconds)
+    phase : list[nibabel.Nifti1Image]
+        Wrapped phase images, one per echo, each 3D ``(x, y, z)`` or 4D
+        ``(x, y, z, n_frames)``; a 3D image is treated as a single frame. All
+        echoes must share the same shape and affine. Values may be in radians
+        or any linear scaling of them (for example scanner integer units):
+        they are linearly rescaled to [-pi, pi] using the minimum and maximum
+        of the first processed frame.
+    mag : list[nibabel.Nifti1Image]
+        Magnitude images, one per echo and in the same order as ``phase``, with
+        the same shape and affine as the phase images.
+    tes : list[float] or tuple[float]
+        Echo time of each echo, in milliseconds, in the same order as
+        ``phase``. A warning is logged if any echo time is below 0.1, which
+        usually means the values were given in seconds.
     total_readout_time : float
-        Total readout time (in seconds)
+        Total readout time of the EPI acquisition, in seconds.
     phase_encoding_direction : str
-        Phase encoding direction (can be i, j, k, i-, j-, k-) or (x, y, z, x-, y-, z-)
-    frames : int, optional
-        Only process these frame indices, by default None (which means all frames)
-    border_size : int, optional
-        Size of border in automask, by default 5
-    border_filt : Tuple[int, int], optional
-        Number of SVD components for each step of border filtering, by default (1, 5)
-    svd_filt : int, optional
-        Number of SVD components to use for filtering of field maps, by default 10
-    n_cpus : int, optional
-        Number of CPUs to use, by default 4
-    debug : bool, optional
-        Whether to save intermediate files, by default False
+        Phase-encoding direction as a voxel axis with optional polarity: one of
+        ``"i"``, ``"j"``, ``"k"``, ``"i-"``, ``"j-"``, ``"k-"``. ``"x"``,
+        ``"y"``, ``"z"`` (with optional ``"-"``) are accepted as aliases for
+        ``"i"``, ``"j"``, ``"k"`` and likewise refer to voxel axes, not world
+        axes.
+    frames : list[int] or None, optional
+        Indices of the frames to process, in output order. None (the default)
+        processes every frame.
+    border_size : int, default 5
+        Accepted for backward compatibility; has no effect.
+    border_filt : tuple[int, int], default (1, 5)
+        Number of SVD components kept in the first and second passes of the
+        spatiotemporal filter applied to voxels at the mask border. The filter
+        runs only when at least ``max(border_filt)`` frames are processed.
+    svd_filt : int, default 10
+        Number of SVD components kept when temporally denoising the field
+        maps inside the mask. The filter runs only when at least ``svd_filt``
+        frames are processed.
+    n_cpus : int, default 4
+        Number of threads used for phase unwrapping and field-map fitting.
+    debug : bool, default False
+        If True, skip the temporal phase-consistency correction across frames
+        and write intermediate NIfTI files (unwrapped phase per echo, masks,
+        per-frame phase offsets) to the current working directory.
 
     Returns
     -------
-    nib.Nifti1Image
-        Field maps in Hz (distorted space)
-    nib.Nifti1Image
-        Displacement maps (distorted -> undistorted) in mm
-    nib.Nifti1Image
-        Field maps in Hz (undistorted space)
+    field_maps_native : nibabel.Nifti1Image
+        B0 field maps in Hz in native (distorted) space, shape
+        ``(x, y, z, n_frames)``.
+    displacement_maps : nibabel.Nifti1Image
+        Correction displacement maps in mm along the phase-encoding voxel
+        axis, in undistorted space, shape ``(x, y, z, n_frames)``. Convert a
+        frame to a warp field with
+        :func:`warpkit.utilities.displacement_map_to_field` to resample the
+        distorted data into undistorted space.
+    field_maps : nibabel.Nifti1Image
+        B0 field maps in Hz in undistorted space, shape
+        ``(x, y, z, n_frames)``; the framewise equivalent of a topup or fugue
+        field map.
+
+    Raises
+    ------
+    ValueError
+        If any input image has no affine, if ``phase`` and ``mag`` have
+        different lengths, or if the affines or shapes differ between echoes.
+    IndexError
+        If phase unwrapping fails with an :class:`IndexError`, which commonly
+        happens when noise frames have been left in the data.
+
+    See Also
+    --------
+    warpkit.utilities.displacement_map_to_field : Convert a displacement map to a warp field.
+    warpkit.unwrap.unwrap_and_compute_field_maps : Compute only ``field_maps_native``.
+
+    References
+    ----------
+    .. [1] Van, A.N., Montez, D.F., Laumann, T.O., et al., 2026. Frame-wise
+       multi-echo distortion correction for superior functional MRI. Imaging
+       Neuroscience 4. https://doi.org/10.1162/IMAG.a.1262
+    .. [2] Dymerska, B., Eckstein, K., Bachrata, B., Siow, B., Trattnig, S.,
+       Shmueli, K., Robinson, S.D., 2020. Phase Unwrapping with a Rapid
+       Opensource Minimum Spanning TreE AlgOrithm (ROMEO). Magnetic Resonance
+       in Medicine. https://doi.org/10.1002/mrm.28563
     """
     # make sure affines/shapes are all correct
     for img in (*phase, *mag):

@@ -1,18 +1,21 @@
-"""Shared acquisition-metadata helpers for the warpkit script entry points.
+"""Shared input and acquisition-metadata helpers for the warpkit scripts.
 
-Centralises:
+Provides helpers to:
 
-* coercing user-supplied images (``Path`` / ``str`` / ``Nifti1Image``) into
+* coerce user-supplied images (``Path`` / ``str`` / ``Nifti1Image``) into
   ``Nifti1Image`` objects,
-* loading echo time / total readout time / phase encoding direction from
+* load echo times, total readout time and phase-encoding direction from
   BIDS-style JSON sidecars,
-* the "either ``--metadata`` or direct args" mutex/either-or check shared by
-  ``wk-medic``, ``wk-unwrap-phase``, and ``wk-compute-fieldmap``.
+* resolve those acquisition parameters from either sidecars or direct
+  arguments (the "``--metadata`` or direct arguments, not both" rule shared
+  by ``wk-medic``, ``wk-unwrap-phase`` and ``wk-compute-fieldmap``),
+* drop trailing noise frames from 4D images.
 
-Validation errors raise :class:`ValueError`; the CLI shims forward those to
-``parser.error`` so the user-visible behaviour (``SystemExit(2)``) is
-preserved.
+Validation errors are raised as :class:`ValueError`.
 """
+
+# The CLI shims forward ``ValueError`` to ``parser.error`` so the user-visible
+# behaviour (``SystemExit(2)``) is preserved.
 
 from __future__ import annotations
 
@@ -25,7 +28,19 @@ import nibabel as nib
 
 
 def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
-    """Coerce a path or in-memory image into a ``Nifti1Image``."""
+    """Return an in-memory image, loading it from disk if given a path.
+
+    Parameters
+    ----------
+    x : os.PathLike[str] or str or nibabel.Nifti1Image
+        Path to an image file, or an already-loaded image.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        ``x`` itself if it is already an image, otherwise the image loaded
+        with :func:`nibabel.load`.
+    """
     if isinstance(x, nib.Nifti1Image):
         return x
     return cast(nib.Nifti1Image, nib.load(str(x)))
@@ -34,6 +49,19 @@ def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
 def ensure_images(
     xs: Sequence[PathLike[str] | str | nib.Nifti1Image],
 ) -> list[nib.Nifti1Image]:
+    """Return in-memory images, loading any that are given as paths.
+
+    Parameters
+    ----------
+    xs : Sequence[os.PathLike[str] or str or nibabel.Nifti1Image]
+        Paths to image files and/or already-loaded images.
+
+    Returns
+    -------
+    list[nibabel.Nifti1Image]
+        One image per element of ``xs``, in the same order (see
+        :func:`ensure_image`).
+    """
     return [ensure_image(x) for x in xs]
 
 
@@ -42,14 +70,39 @@ def load_acquisition_from_metadata(
     *,
     require_trt_pe: bool = True,
 ) -> tuple[list[float], float | None, str | None]:
-    """Read EchoTime (s → ms) — and optionally TotalReadoutTime (s) and
-    PhaseEncodingDirection — from BIDS-style JSON sidecars.
+    """Read acquisition parameters from BIDS-style JSON sidecars.
 
-    Per-echo ``EchoTime`` is read from each file; ``TotalReadoutTime`` and
-    ``PhaseEncodingDirection`` are taken from the first. When
-    ``require_trt_pe=False`` the latter two are skipped so callers that only
-    need echo times (e.g. ``unwrap_phase``) accept sidecars that omit them.
-    Missing required keys raise :class:`ValueError`.
+    ``EchoTime`` is read from every sidecar (one per echo) and converted from
+    seconds to milliseconds. ``TotalReadoutTime`` and
+    ``PhaseEncodingDirection`` are read from the first sidecar only, and only
+    when ``require_trt_pe`` is True.
+
+    Parameters
+    ----------
+    metadata_paths : Sequence[os.PathLike[str] or str]
+        Paths to the JSON sidecars, one per echo, in echo order.
+    require_trt_pe : bool, default True
+        Whether to read and require ``TotalReadoutTime`` and
+        ``PhaseEncodingDirection``. Set to False when only echo times are
+        needed, so sidecars without those keys are accepted.
+
+    Returns
+    -------
+    tes : list[float]
+        Echo times in milliseconds, one per sidecar.
+    total_readout_time : float or None
+        ``TotalReadoutTime`` in seconds from the first sidecar, or None when
+        ``require_trt_pe`` is False.
+    phase_encoding_direction : str or None
+        ``PhaseEncodingDirection`` from the first sidecar (for example
+        ``"j-"``), or None when ``require_trt_pe`` is False.
+
+    Raises
+    ------
+    ValueError
+        If any sidecar lacks ``EchoTime``, or if ``require_trt_pe`` is True
+        and the first sidecar lacks ``TotalReadoutTime`` or
+        ``PhaseEncodingDirection``.
     """
     metadatas = []
     for j in metadata_paths:
@@ -86,16 +139,54 @@ def resolve_acquisition(
     phase_encoding_direction: str | None = None,
     require_trt_pe: bool = True,
 ) -> tuple[list[float], float | None, str | None]:
-    """Resolve echo times / TRT / PED from either BIDS metadata or direct args.
+    """Resolve acquisition parameters from either BIDS sidecars or direct arguments.
 
-    Mirrors the either-or / mutex logic in the CLI scripts. Set
-    ``require_trt_pe=False`` for callers that only need echo times (e.g.
-    ``unwrap_phase``); the error message then matches that script's wording.
+    Exactly one source must be used: either ``metadata``, or all of the
+    direct arguments (``tes``, plus ``total_readout_time`` and
+    ``phase_encoding_direction`` when ``require_trt_pe`` is True). Error
+    messages name the corresponding CLI flags (``--metadata``, ``--TEs``,
+    ``--total-readout-time``, ``--phase-encoding-direction``).
 
-    Error messages reference the dash-form CLI flags (``--metadata``,
-    ``--TEs``, ...) so CLI tests continue to match; nipype/library callers
-    will see the same text via ``ValueError``.
+    Parameters
+    ----------
+    metadata : Sequence[os.PathLike[str] or str] or None
+        Paths to BIDS-style JSON sidecars, one per echo, read with
+        :func:`load_acquisition_from_metadata`; or None to use the direct
+        arguments.
+    tes : Sequence[float] or None
+        Echo times in milliseconds, or None when ``metadata`` is given.
+    total_readout_time : float or None, optional
+        Total readout time in seconds, or None when ``metadata`` is given.
+        Not checked when ``require_trt_pe`` is False.
+    phase_encoding_direction : str or None, optional
+        Phase-encoding direction, or None when ``metadata`` is given. Not
+        checked when ``require_trt_pe`` is False.
+    require_trt_pe : bool, default True
+        Whether the total readout time and phase-encoding direction are
+        required. Set to False when only echo times are needed.
+
+    Returns
+    -------
+    tes : list[float]
+        Echo times in milliseconds.
+    total_readout_time : float or None
+        Total readout time in seconds. When ``metadata`` is given and
+        ``require_trt_pe`` is False this is None; when the direct arguments
+        are used it is the ``total_readout_time`` argument unchanged.
+    phase_encoding_direction : str or None
+        Phase-encoding direction. When ``metadata`` is given and
+        ``require_trt_pe`` is False this is None; when the direct arguments
+        are used it is the ``phase_encoding_direction`` argument unchanged.
+
+    Raises
+    ------
+    ValueError
+        If ``metadata`` is given together with any of the checked direct
+        arguments, if ``metadata`` is None and any checked direct argument is
+        missing, or if a sidecar lacks a required key.
     """
+    # Error messages use the dash-form CLI flags so CLI tests match; library
+    # callers (e.g. nipype) see the same text via ``ValueError``.
     flag_map = {
         "tes": "--TEs",
         "total_readout_time": "--total-readout-time",
@@ -133,14 +224,32 @@ def resolve_acquisition(
 
 
 def trim_noise_frames(images: list[nib.Nifti1Image], n: int) -> list[nib.Nifti1Image]:
-    """Trim the last ``n`` frames from each 4D image. Returns the input list
-    unchanged when ``n == 0``.
+    """Drop the last ``n`` frames from each 4D image.
 
-    When ``n > 0`` each image must be 4D with strictly more than ``n`` frames;
-    otherwise ``[..., :-n]`` would either chop the Z dimension of a 3D volume
-    or yield an empty 4D series that crashes downstream consumers. Both raise
-    :class:`ValueError`.
+    Parameters
+    ----------
+    images : list[nibabel.Nifti1Image]
+        Images to trim. When ``n`` is greater than 0, each must be 4D with
+        more than ``n`` frames.
+    n : int
+        Number of trailing frames to drop (for example noise frames). Must be
+        non-negative.
+
+    Returns
+    -------
+    list[nibabel.Nifti1Image]
+        The input list itself when ``n`` is 0; otherwise new images holding
+        all but the last ``n`` frames, with the original affines and headers.
+
+    Raises
+    ------
+    ValueError
+        If ``n`` is negative, or if ``n`` is greater than 0 and any image is
+        not 4D or has ``n`` or fewer frames.
     """
+    # The 4D / frame-count checks guard ``[..., :-n]``, which would otherwise
+    # chop the Z axis of a 3D volume or yield an empty series that crashes
+    # downstream consumers.
     if n == 0:
         return images
     if n < 0:

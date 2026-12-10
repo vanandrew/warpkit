@@ -1,10 +1,9 @@
-"""``wk-convert-fieldmap`` — convert between mm displacement maps/fields and
-Hz B0 field maps.
+"""Implement the ``wk-convert-fieldmap`` command (displacements to and from field maps).
 
-Public surface:
-
-* :func:`convert_fieldmap` — typed Python entry point.
-* :func:`main` — argparse CLI shim.
+``wk-convert-fieldmap`` converts displacement maps or fields (mm) to B0 field
+maps (Hz) and back, using the total readout time and the phase-encoding
+direction. :func:`convert_fieldmap` is the Python entry point; :func:`main` is
+the command-line interface.
 """
 
 from __future__ import annotations
@@ -34,6 +33,20 @@ from ._warp_io import read_input_frames, write_output
 
 @dataclass(frozen=True, slots=True)
 class ConvertFieldmapResult:
+    """Output paths written by :func:`convert_fieldmap`.
+
+    Parameters
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs.
+
+    Attributes
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs, in the order given to
+        :func:`convert_fieldmap`.
+    """
+
     output: list[Path]
 
 
@@ -50,12 +63,66 @@ def convert_fieldmap(
     flip_sign: bool = False,
     frame: int | None = None,
 ) -> ConvertFieldmapResult:
-    """Convert between mm displacement maps/fields and Hz B0 field maps.
+    """Convert between displacement maps or fields (mm) and B0 field maps (Hz).
 
-    Exactly one of ``from_type`` / ``to_type`` must be ``"fieldmap"`` (the Hz
-    side); the other side is ``"map"`` (1-channel mm) or ``"field"``
-    (3-channel mm). Use :func:`convert_warp` for representation/format
-    conversions on the mm side.
+    Exactly one of ``from_type`` and ``to_type`` must be ``"fieldmap"``.
+    Every input is split into single frames and all frames form one flat
+    series; each frame is converted with
+    ``displacement = fieldmap * total_readout_time * voxel_size``, where
+    ``voxel_size`` is the signed voxel size along the phase-encoding
+    direction.
+
+    Parameters
+    ----------
+    input : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Input images, as file paths or loaded images. Displacement maps (mm)
+        and field maps (Hz) may be 3D or 4D with frames along the last axis;
+        displacement fields (mm) may be 4D ``(X, Y, Z, 3)`` or 5D
+        ``(X, Y, Z, T, 3)``.
+    output : Sequence[PathLike[str] or str]
+        Output paths. Give one path to write all frames to a single file (4D
+        for maps and field maps, 5D for fields), or one path per frame.
+    from_type : str
+        Input type: ``"map"`` (1-channel, mm), ``"field"`` (3-channel, mm) or
+        ``"fieldmap"`` (1-channel, Hz).
+    to_type : str
+        Output type: ``"map"``, ``"field"`` or ``"fieldmap"``.
+    total_readout_time : float
+        Total readout time in s.
+    phase_encoding_direction : str
+        Phase-encoding direction with sign: one of ``i``, ``j``, ``k``,
+        ``x``, ``y``, ``z``, optionally followed by ``-``. Maps and fields
+        are taken along this axis.
+    from_format : str, default "itk"
+        Convention of input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``. Used only when ``from_type`` is ``"field"``.
+    to_format : str, default "itk"
+        Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``. Used only when ``to_type`` is ``"field"``.
+    flip_sign : bool, default False
+        Negate the output field maps. Used only when ``to_type`` is
+        ``"fieldmap"``.
+    frame : int or None, optional
+        0-based index of a single frame to convert. Defaults to all frames.
+
+    Returns
+    -------
+    ConvertFieldmapResult
+        Absolute paths of the written files.
+
+    Raises
+    ------
+    ValueError
+        If ``from_type``, ``to_type``, ``phase_encoding_direction``,
+        ``from_format`` or ``to_format`` is not an accepted value; if neither
+        or both of ``from_type`` and ``to_type`` are ``"fieldmap"``; if
+        ``frame`` is out of range; if an input has an unsupported shape; or
+        if the number of output paths is neither 1 nor the number of frames.
+
+    See Also
+    --------
+    warpkit.scripts.convert_warp.convert_warp : Convert between maps and
+        fields or between field conventions without changing units.
     """
     if from_type not in ("map", "field", "fieldmap"):
         raise ValueError(
@@ -154,6 +221,13 @@ def convert_fieldmap(
 
 
 def main():
+    """Run the ``wk-convert-fieldmap`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`convert_fieldmap`
+    with them. Missing ``--total-readout-time`` or
+    ``--phase-encoding-direction`` and other invalid arguments are reported
+    as an argparse usage error (exit status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Convert between mm displacement maps/fields and Hz B0 field "

@@ -1,11 +1,10 @@
-"""``wk-compute-fieldmap`` — post-unwrap stage of MEDIC: compute B0 field maps
-and EPI distortion-correction displacement maps from previously unwrapped
-multi-echo phase.
+"""Implement the ``wk-compute-fieldmap`` command (field maps from unwrapped phase).
 
-Public surface:
-
-* :func:`compute_fieldmap` — typed Python entry point.
-* :func:`main` — argparse CLI shim.
+``wk-compute-fieldmap`` runs the post-unwrap stage of MEDIC on the outputs of
+``wk-unwrap-phase`` and writes the same three NIfTIs as ``wk-medic``:
+native-space field maps (Hz), displacement maps (mm) and undistorted-space
+field maps (Hz). :func:`compute_fieldmap` is the Python entry point;
+:func:`main` is the command-line interface.
 """
 
 from __future__ import annotations
@@ -45,11 +44,73 @@ def compute_fieldmap(
     svd_filt: int = 10,
     n_cpus: int = 4,
 ) -> ComputeFieldmapResult:
-    """Compute native-space field map, displacement map, and undistorted-space
-    field map from already-unwrapped multi-echo phase + masks.
+    """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
-    ``unwrapped`` and ``masks`` are typically the outputs of
-    :func:`warpkit.scripts.unwrap_phase.unwrap_phase`.
+    Acquisition parameters come either from ``metadata`` (one BIDS sidecar per
+    echo) or from all three of ``tes``, ``total_readout_time`` and
+    ``phase_encoding_direction``; the two options are mutually exclusive.
+
+    Parameters
+    ----------
+    unwrapped : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Unwrapped phase images in radians, one per echo, each 4D
+        ``(x, y, z, n_frames)``, as file paths or loaded images. Usually the
+        ``unwrapped`` output of
+        :func:`~warpkit.scripts.unwrap_phase.unwrap_phase`.
+    magnitude : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Magnitude images, one per echo, in the same order as ``unwrapped``.
+        They are used as regression weights.
+    masks : PathLike[str] or str or nib.Nifti1Image
+        Per-frame mask image ``(x, y, z, n_frames)`` with values 0 (outside),
+        1 (brain core) and 2 (dilated border). Usually the ``masks`` output of
+        :func:`~warpkit.scripts.unwrap_phase.unwrap_phase`.
+    out_prefix : PathLike[str] or str
+        Output path prefix. ``_fieldmaps_native.nii``,
+        ``_displacementmaps.nii`` and ``_fieldmaps.nii`` are appended to it.
+    tes : Sequence[float] or None, optional
+        Echo times in ms, one per echo, in the same order as ``unwrapped``.
+        Required unless ``metadata`` is given.
+    total_readout_time : float or None, optional
+        Total readout time in s. Required unless ``metadata`` is given.
+    phase_encoding_direction : str or None, optional
+        Phase-encoding direction: one of ``i``, ``j``, ``k``, ``x``, ``y``,
+        ``z``, optionally followed by ``-`` (for example ``j-``). Required
+        unless ``metadata`` is given.
+    metadata : Sequence[PathLike[str] or str] or None, optional
+        BIDS-style JSON sidecars, one per echo. ``EchoTime`` (s) is read from
+        each file; ``TotalReadoutTime`` (s) and ``PhaseEncodingDirection``
+        are read from the first file.
+    border_filt : Sequence[int], default (1, 5)
+        Number of SVD components for the two passes of the border filter.
+        Must have exactly two elements.
+    svd_filt : int, default 10
+        Number of SVD components for global denoising of the field maps.
+    n_cpus : int, default 4
+        Number of CPUs to use.
+
+    Returns
+    -------
+    ComputeFieldmapResult
+        Absolute paths of the written files: the native-space (distorted)
+        field maps in Hz (``<out_prefix>_fieldmaps_native.nii``), the
+        displacement maps in mm (``<out_prefix>_displacementmaps.nii``) and
+        the undistorted-space field maps in Hz (``<out_prefix>_fieldmaps.nii``).
+        ``ComputeFieldmapResult`` is the same type that
+        :func:`~warpkit.scripts.medic.medic` returns.
+
+    Raises
+    ------
+    ValueError
+        If the numbers of echo times, unwrapped images and magnitude images
+        differ; if ``border_filt`` does not have exactly two elements; if
+        ``metadata`` is combined with any of ``tes``, ``total_readout_time``
+        or ``phase_encoding_direction``, or neither source is complete; or if
+        a sidecar lacks a required key.
+
+    See Also
+    --------
+    warpkit.unwrap.compute_field_maps : Compute field maps from in-memory
+        images.
     """
     tes_ms, trt, ped = resolve_acquisition(
         metadata=metadata,
@@ -97,6 +158,12 @@ def compute_fieldmap(
 
 
 def main():
+    """Run the ``wk-compute-fieldmap`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`compute_fieldmap`
+    with them. Invalid arguments are reported as an argparse usage error
+    (exit status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Compute B0 field maps and EPI distortion-correction displacement "

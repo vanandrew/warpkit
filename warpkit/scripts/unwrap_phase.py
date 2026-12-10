@@ -1,12 +1,9 @@
-"""``wk-unwrap-phase`` — ROMEO multi-echo phase unwrapping (the unwrap stage of
-MEDIC).
+"""Implement the ``wk-unwrap-phase`` command (ROMEO multi-echo phase unwrapping).
 
-Public surface:
-
-* :func:`unwrap_phase` — typed Python entry point. Returns an
-  :class:`UnwrapPhaseResult` with the per-echo unwrapped-phase paths and the
-  per-frame masks path.
-* :func:`main` — argparse CLI shim.
+``wk-unwrap-phase`` runs the phase-unwrapping stage of MEDIC and writes one
+unwrapped-phase NIfTI per echo plus a per-frame mask NIfTI. Pass its outputs to
+``wk-compute-fieldmap`` to get B0 field maps. :func:`unwrap_phase` is the
+Python entry point; :func:`main` is the command-line interface.
 """
 
 from __future__ import annotations
@@ -29,6 +26,25 @@ from ._metadata import ensure_images, resolve_acquisition, trim_noise_frames
 
 @dataclass(frozen=True, slots=True)
 class UnwrapPhaseResult:
+    """Output paths written by :func:`unwrap_phase`.
+
+    Parameters
+    ----------
+    unwrapped : list[Path]
+        Absolute paths of the unwrapped-phase NIfTIs, one per echo.
+    masks : Path
+        Absolute path of the per-frame mask NIfTI.
+
+    Attributes
+    ----------
+    unwrapped : list[Path]
+        Absolute paths of the unwrapped-phase NIfTIs, one per echo in input
+        order (``<out_prefix>_unwrapped_echo-01.nii``, ``..._echo-02.nii``,
+        ...).
+    masks : Path
+        Absolute path of the per-frame mask NIfTI (``<out_prefix>_masks.nii``).
+    """
+
     unwrapped: list[Path]
     masks: Path
 
@@ -44,14 +60,59 @@ def unwrap_phase(
     n_cpus: int = 4,
     debug: bool = False,
 ) -> UnwrapPhaseResult:
-    """Run ROMEO multi-echo phase unwrapping.
+    """Unwrap multi-echo phase with ROMEO and write the results.
 
-    Either pass ``metadata`` (one BIDS sidecar per echo) or ``tes`` directly
-    (echo times in ms). The two are mutually exclusive.
+    Echo times come either from ``metadata`` (one BIDS sidecar per echo) or
+    from ``tes``; the two options are mutually exclusive.
 
-    Returns absolute paths of one unwrapped-phase NIfTI per echo
-    (``<prefix>_unwrapped_echo-NN.nii``) plus the per-frame masks NIfTI
-    (``<prefix>_masks.nii``).
+    Parameters
+    ----------
+    phase : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Phase images, one per echo, as file paths or loaded images. Each image
+        may be 3D (one frame) or 4D with frames along the last axis. All
+        images must share the same affine and shape.
+    magnitude : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Magnitude images, one per echo, in the same order and with the same
+        shape as ``phase``.
+    out_prefix : PathLike[str] or str
+        Output path prefix. ``_unwrapped_echo-NN.nii`` (``NN`` is the 1-based,
+        zero-padded echo number) and ``_masks.nii`` are appended to it.
+    tes : Sequence[float] or None, optional
+        Echo times in ms, one per echo, in the same order as ``phase``.
+        Required unless ``metadata`` is given.
+    metadata : Sequence[PathLike[str] or str] or None, optional
+        BIDS-style JSON sidecars, one per echo. ``EchoTime`` (s) is read from
+        each file.
+    noise_frames : int, default 0
+        Number of frames to remove from the end of every phase and magnitude
+        image before unwrapping. When greater than 0, every image must be 4D
+        with more than ``noise_frames`` frames.
+    n_cpus : int, default 4
+        Number of CPUs to use.
+    debug : bool, default False
+        Skip the temporal-consistency pass and write intermediate files.
+
+    Returns
+    -------
+    UnwrapPhaseResult
+        Absolute paths of the written files. Each unwrapped-phase image is 4D
+        ``(x, y, z, n_frames)`` in radians. The mask image has the same shape;
+        0 marks voxels outside the mask, 1 the brain core and 2 the dilated
+        border.
+
+    Raises
+    ------
+    ValueError
+        If the numbers of phase images, magnitude images, sidecars or echo
+        times differ; if both or neither of ``metadata`` and ``tes`` are
+        given; if a sidecar lacks ``EchoTime``; or if ``noise_frames`` is
+        negative or incompatible with the image shapes.
+
+    See Also
+    --------
+    warpkit.unwrap.unwrap_phases : Unwrap in-memory images.
+    warpkit.scripts.compute_fieldmap.compute_fieldmap : Compute field maps
+        from these outputs.
     """
     if len(magnitude) != len(phase):
         raise ValueError(
@@ -102,6 +163,12 @@ def unwrap_phase(
 
 
 def main():
+    """Run the ``wk-unwrap-phase`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`unwrap_phase` with
+    them. Invalid arguments are reported as an argparse usage error (exit
+    status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "ROMEO multi-echo phase unwrapping (the unwrap stage of MEDIC). "

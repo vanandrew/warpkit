@@ -1,10 +1,8 @@
-"""``wk-compute-jacobian`` — compute the Jacobian determinant of a
-displacement warp.
+"""Implement the ``wk-compute-jacobian`` command (Jacobian determinant of a warp).
 
-Public surface:
-
-* :func:`compute_jacobian` — typed Python entry point.
-* :func:`main` — argparse CLI shim.
+``wk-compute-jacobian`` computes the Jacobian determinant of displacement maps
+or fields, one scalar volume per frame. :func:`compute_jacobian` is the Python
+entry point; :func:`main` is the command-line interface.
 """
 
 from __future__ import annotations
@@ -34,6 +32,20 @@ from ._warp_io import read_input_frames, write_output
 
 @dataclass(frozen=True, slots=True)
 class ComputeJacobianResult:
+    """Output paths written by :func:`compute_jacobian`.
+
+    Parameters
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs.
+
+    Attributes
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs, in the order given to
+        :func:`compute_jacobian`.
+    """
+
     output: list[Path]
 
 
@@ -43,7 +55,27 @@ def _frame_to_itk_field(
     in_format: str,
     axis: str | None,
 ) -> nib.Nifti1Image:
-    """Coerce a single map or field frame into an itk-format 3-channel field."""
+    """Convert a single displacement frame to an ITK-format displacement field.
+
+    Parameters
+    ----------
+    img : nib.Nifti1Image
+        Single-frame displacement map (3D) or field (4D ``(X, Y, Z, 3)``).
+    in_type : str
+        Type of ``img``: ``"map"`` or ``"field"``.
+    in_format : str
+        Convention of ``img`` when it is a field: ``"itk"``, ``"fsl"``,
+        ``"ants"`` or ``"afni"``.
+    axis : str or None
+        Axis the map is along (a key of :data:`warpkit.utilities.AXIS_MAP`).
+        Required when ``in_type`` is ``"map"``.
+
+    Returns
+    -------
+    nib.Nifti1Image
+        ITK-format 3-channel displacement field. An ITK-format field input is
+        returned unchanged.
+    """
     if in_type == "map":
         assert axis is not None
         return displacement_map_to_field(img, axis=axis, format="itk", frame=0)
@@ -61,10 +93,47 @@ def compute_jacobian(
     axis: str | None = None,
     frame: int | None = None,
 ) -> ComputeJacobianResult:
-    """Compute the per-frame Jacobian determinant of a displacement warp.
+    """Compute the Jacobian determinant of each frame of a displacement warp.
 
-    Output is one 3D scalar volume per input frame (bundled into a 4D series
-    if a single ``output`` path is given, or one per frame if N paths).
+    Every input is split into single frames and all frames form one flat
+    series. Each output frame is a 3D scalar volume: 1 means no local volume
+    change, values below 1 mean compression and values above 1 mean
+    expansion.
+
+    Parameters
+    ----------
+    input : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Input warps, as file paths or loaded images. Displacement maps (mm)
+        may be 3D or 4D with frames along the last axis; displacement fields
+        (mm) may be 4D ``(X, Y, Z, 3)`` or 5D ``(X, Y, Z, T, 3)``.
+    output : Sequence[PathLike[str] or str]
+        Output paths. Give one path to write all frames to a single 4D file,
+        or one path per frame.
+    from_type : str
+        Input type: ``"map"`` (1-channel along ``axis``) or ``"field"``
+        (3-channel).
+    from_format : str, default "itk"
+        Convention of input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``. Used only when ``from_type`` is ``"field"``.
+    axis : str or None, optional
+        Axis the maps are along: one of ``i``, ``j``, ``k``, ``x``, ``y``,
+        ``z``, optionally followed by ``-``. Required when ``from_type`` is
+        ``"map"``.
+    frame : int or None, optional
+        0-based index of a single frame to process. Defaults to all frames.
+
+    Returns
+    -------
+    ComputeJacobianResult
+        Absolute paths of the written files.
+
+    Raises
+    ------
+    ValueError
+        If ``from_type``, ``from_format`` or ``axis`` is not an accepted
+        value; if ``frame`` is out of range; if ``axis`` is missing for a map
+        input; if an input has an unsupported shape; or if the number of
+        output paths is neither 1 nor the number of frames.
     """
     if from_type not in ("map", "field"):
         raise ValueError(f"from_type must be 'map' or 'field'; got {from_type!r}")
@@ -105,6 +174,12 @@ def compute_jacobian(
 
 
 def main():
+    """Run the ``wk-compute-jacobian`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`compute_jacobian`
+    with them. Invalid arguments are reported as an argparse usage error
+    (exit status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Compute the Jacobian determinant of a displacement warp. The "

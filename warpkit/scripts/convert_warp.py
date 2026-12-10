@@ -1,12 +1,9 @@
-"""``wk-convert-warp`` — interconvert displacement maps and displacement
-fields, convert between ITK / FSL / ANTs / AFNI format conventions, and
-optionally invert the warp along the way.
+"""Implement the ``wk-convert-warp`` command (convert or invert displacement warps).
 
-Public surface:
-
-* :func:`convert_warp` — typed Python entry point. Returns a
-  :class:`ConvertWarpResult` with the absolute paths of the written NIfTIs.
-* :func:`main` — argparse CLI shim.
+``wk-convert-warp`` converts between 1-channel displacement maps and 3-channel
+displacement fields, converts fields between the ITK, FSL, ANTs and AFNI
+conventions, and can invert the warp. :func:`convert_warp` is the Python entry
+point; :func:`main` is the command-line interface.
 """
 
 from __future__ import annotations
@@ -40,6 +37,20 @@ from ._warp_io import read_input_frames, write_output
 
 @dataclass(frozen=True, slots=True)
 class ConvertWarpResult:
+    """Output paths written by :func:`convert_warp`.
+
+    Parameters
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs.
+
+    Attributes
+    ----------
+    output : list[Path]
+        Absolute paths of the written NIfTIs, in the order given to
+        :func:`convert_warp`.
+    """
+
     output: list[Path]
 
 
@@ -50,10 +61,39 @@ def _invert_frames(
     axis: str | None,
     verbose: bool,
 ) -> tuple[list[nib.Nifti1Image], str, str]:
-    """Invert each frame and return ``(frames, post_type, post_format)``.
+    """Invert displacement frames.
 
-    See module-level commentary in the original script for the routing
-    rationale (single-frame vs. multi-frame, map promotion to field, etc.).
+    A single frame is converted to an ITK-format displacement field (a map is
+    expanded along ``axis``) and inverted in 3D. Several frames are converted
+    to 1-channel maps along ``axis`` (dropping the off-axis components of
+    fields) and inverted together.
+
+    Parameters
+    ----------
+    frames : list[nib.Nifti1Image]
+        Single-frame displacement maps (3D) or fields (4D ``(X, Y, Z, 3)``).
+    in_type : str
+        Type of ``frames``: ``"map"`` or ``"field"``.
+    in_format : str
+        Convention of the input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
+    axis : str or None
+        Axis the maps are along (a key of
+        :data:`warpkit.utilities.AXIS_MAP`). Required for a map input and
+        for more than one frame.
+    verbose : bool
+        Print diagnostic output from the inverter.
+
+    Returns
+    -------
+    frames : list[nib.Nifti1Image]
+        Inverted frames, in input order.
+    post_type : str
+        Type of the inverted frames: ``"field"`` for a single frame, ``"map"``
+        for several.
+    post_format : str
+        Convention of the inverted frames: ``"itk"`` for a single frame,
+        otherwise ``in_format``.
     """
     n = len(frames)
     if n == 1:
@@ -97,6 +137,33 @@ def _convert_frames(
     out_format: str,
     axis: str | None,
 ) -> list[nib.Nifti1Image]:
+    """Convert displacement frames to another type or field convention.
+
+    Parameters
+    ----------
+    frames : list[nib.Nifti1Image]
+        Single-frame displacement maps (3D) or fields (4D ``(X, Y, Z, 3)``).
+    in_type : str
+        Type of ``frames``: ``"map"`` or ``"field"``.
+    out_type : str
+        Output type: ``"map"`` or ``"field"``.
+    in_format : str
+        Convention of input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
+    out_format : str
+        Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
+    axis : str or None
+        Axis the maps are along (a key of
+        :data:`warpkit.utilities.AXIS_MAP`). Required when converting between
+        maps and fields.
+
+    Returns
+    -------
+    list[nib.Nifti1Image]
+        Converted frames, in input order. Frames that need no conversion are
+        returned unchanged.
+    """
     converted: list[nib.Nifti1Image] = []
     for img in frames:
         if in_type == "map" and out_type == "map":
@@ -134,11 +201,61 @@ def convert_warp(
     invert: bool = False,
     verbose: bool = False,
 ) -> ConvertWarpResult:
-    """Convert displacement transforms between map/field representations,
-    between field-format conventions, and optionally invert.
+    """Convert displacement warps between types and conventions, optionally inverting.
 
-    See ``wk-convert-warp --help`` for the full parameter description; the
-    Python kwargs are the snake_case equivalents of the CLI flags.
+    Every input is split into single frames and all frames form one flat
+    series. With ``invert``, each frame is inverted before the type and
+    format conversion: a single frame is inverted as a full 3D field (a map
+    is first expanded along ``axis``), while several frames are inverted as
+    1-channel maps along ``axis``, so only the ``axis`` component of
+    multi-frame fields is kept.
+
+    Parameters
+    ----------
+    input : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Input warps, as file paths or loaded images. Displacement maps (mm)
+        may be 3D or 4D with frames along the last axis; displacement fields
+        (mm) may be 4D ``(X, Y, Z, 3)`` or 5D ``(X, Y, Z, T, 3)``.
+    output : Sequence[PathLike[str] or str]
+        Output paths. Give one path to write all frames to a single file (4D
+        for maps, 5D for fields), or one path per frame.
+    from_type : str
+        Input type: ``"map"`` (1-channel along ``axis``) or ``"field"``
+        (3-channel).
+    to_type : str or None, optional
+        Output type: ``"map"`` or ``"field"``. Defaults to ``from_type``.
+    from_format : str, default "itk"
+        Convention of input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``. Used only when ``from_type`` is ``"field"``.
+    to_format : str, default "itk"
+        Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``. Used only when the output type is ``"field"``.
+    axis : str or None, optional
+        Axis the maps are along: one of ``i``, ``j``, ``k``, ``x``, ``y``,
+        ``z``, optionally followed by ``-``. Required when converting between
+        maps and fields, when inverting a map, and when inverting more than
+        one frame.
+    frame : int or None, optional
+        0-based index of a single frame to convert. Defaults to all frames.
+    invert : bool, default False
+        Invert each frame before the type and format conversion.
+    verbose : bool, default False
+        Print diagnostic output from the inverter. Has no effect without
+        ``invert``.
+
+    Returns
+    -------
+    ConvertWarpResult
+        Absolute paths of the written files.
+
+    Raises
+    ------
+    ValueError
+        If ``from_type``, ``to_type``, ``from_format``, ``to_format`` or
+        ``axis`` is not an accepted value; if ``frame`` is out of range; if
+        ``axis`` is required but missing; if an input has an unsupported
+        shape; or if the number of output paths is neither 1 nor the number
+        of frames.
     """
     if from_type not in ("map", "field"):
         raise ValueError(f"from_type must be 'map' or 'field'; got {from_type!r}")
@@ -213,6 +330,12 @@ def convert_warp(
 
 
 def main():
+    """Run the ``wk-convert-warp`` command-line interface.
+
+    Read the arguments from ``sys.argv`` and run :func:`convert_warp` with
+    them. Invalid arguments are reported as an argparse usage error (exit
+    status 2).
+    """
     parser = argparse.ArgumentParser(
         description=(
             "Interconvert displacement maps and displacement fields, convert "

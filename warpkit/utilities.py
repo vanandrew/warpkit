@@ -1,3 +1,12 @@
+"""Provide utilities for field maps, displacement maps and warps.
+
+This module holds the helpers shared by the MEDIC pipeline and the ``wk-*``
+command-line tools: conversion between field maps (Hz) and displacement maps
+(mm), conversion between displacement maps, displacement fields and the
+ITK/FSL/ANTs/AFNI warp conventions, warp inversion and resampling, Jacobian
+determinants, brain masking, phase rescaling, filtering and logging setup.
+"""
+
 import logging
 import sys
 from collections.abc import Sequence
@@ -59,12 +68,19 @@ WARP_ITK_FLIPS = {
 
 
 def setup_logging(log_file: str | None = None) -> None:
-    """Sets up logging output.
+    """Configure the root logger to write INFO-level messages.
+
+    Messages are formatted as ``[time] LEVEL: message`` and always written to
+    standard output. The configuration is applied with
+    :func:`logging.basicConfig`, so it has no effect if the root logger
+    already has handlers.
 
     Parameters
     ----------
-    log_file: str
-        Setup path to log file.
+    log_file : str or None, optional
+        Path to a log file that also receives the messages. Parent directories
+        are created as needed and an existing file is overwritten. If None, log
+        only to standard output.
     """
     # create handlers list
     handlers = list()
@@ -94,35 +110,40 @@ def setup_logging(log_file: str | None = None) -> None:
 
 
 def normalize(data: npt.NDArray) -> npt.NDArray:
-    """Normalize data to [0, 1]
+    """Min-max normalize an array to the range [0, 1].
 
     Parameters
     ----------
-    data : npt.NDArray
-        data to be normalized
+    data : numpy.ndarray
+        Array to normalize. It should not be constant, because the range
+        ``max - min`` is used as the divisor.
 
     Returns
     -------
-    npt.NDArray
-        normalized data
+    numpy.ndarray
+        Array of the same shape with its minimum mapped to 0 and its maximum
+        mapped to 1.
     """
     return (data - np.min(data)) / (np.max(data) - np.min(data))
 
 
 def corr2_coeff(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
-    """Efficiently calculates correlation coefficient between the columns of two 2D arrays
+    """Compute Pearson correlation coefficients between the columns of two arrays.
 
     Parameters
     ----------
-    a : npt.NDArray
-        1st array to correlate
-    b : npt.NDArray
-        2nd array to correlate
+    a : numpy.ndarray
+        First 2D array, shape ``(n, p)``. Each column is one variable with
+        ``n`` observations.
+    b : numpy.ndarray
+        Second 2D array, shape ``(n, q)``, with the same number of rows as
+        ``a``.
 
     Returns
     -------
-    npt.NDArray
-        array of correlation coefficients
+    numpy.ndarray
+        Array of shape ``(p, q)`` whose element ``[i, j]`` is the correlation
+        between column ``i`` of ``a`` and column ``j`` of ``b``.
     """
     # Transpose A and B
     a = a.T
@@ -143,23 +164,23 @@ def corr2_coeff(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
 def rescale_phase(
     data: npt.NDArray[Any], min: float = -4096, max: float = 4096
 ) -> npt.NDArray[Any]:
-    """Rescale phase data to [-pi, pi]
-
-    Rescales data to [-pi, pi] using the specified min and max inputs.
+    """Linearly rescale phase data to radians in the range [-pi, pi].
 
     Parameters
     ----------
-    data : npt.NDArray[Any]
-        phase data to be rescaled
-    min : float, optional
-        min value that should be mapped to -pi, by default -4096
-    max : float, optional
-        max value that should be mapped to pi, by default 4096
+    data : numpy.ndarray
+        Phase data in scanner units (for example, integer values from a
+        DICOM-converted phase image).
+    min : float, default -4096
+        Input value that is mapped to -pi.
+    max : float, default 4096
+        Input value that is mapped to pi.
 
     Returns
     -------
-    npt.NDArray[Any]
-        rescaled phase data
+    numpy.ndarray
+        Phase data in radians, same shape as ``data``. Values outside
+        ``[min, max]`` map outside ``[-pi, pi]``.
     """
     return (data - min) / (max - min) * 2 * np.pi - np.pi
 
@@ -167,17 +188,18 @@ def rescale_phase(
 def get_largest_connected_component(
     mask_data: npt.NDArray[np.bool_],
 ) -> npt.NDArray[np.bool_]:
-    """Get the largest connected component of a mask
+    """Keep only the largest connected component of a binary mask.
 
     Parameters
     ----------
-    mask_data : npt.NDArray[np.bool_]
-        Mask to get the largest connected component of
+    mask_data : numpy.ndarray of bool
+        Binary mask. It must contain at least one nonzero voxel.
 
     Returns
     -------
-    npt.NDArray[np.bool_]
-        Mask with only the largest connected component
+    numpy.ndarray of bool
+        Mask of the same shape that is True only in the largest connected
+        component (by voxel count) of ``mask_data``.
     """
     # get the largest connected component
     labelled_mask = label(mask_data)
@@ -194,17 +216,23 @@ def create_brain_mask(
 ) -> npt.NDArray[np.bool_]:
     """Create a quick brain mask for a single frame.
 
+    The magnitude image is thresholded with Otsu's method, holes are filled,
+    the mask is eroded twice, reduced to its largest connected component and
+    dilated twice. ``extra_dilation`` is then applied. If the resulting mask is
+    empty, a mask of all True is returned instead.
+
     Parameters
     ----------
-    mag_shortest : npt.NDArray[np.float32]
-        Magnitude data with the shortest echo time
-    extra_dilation : int
-        Number of extra dilations (or erosions if negative) to perform, by default 0
+    mag_shortest : numpy.ndarray of float32
+        3D magnitude image from the shortest echo time.
+    extra_dilation : int, default 0
+        Number of additional dilation iterations to apply at the end. A
+        negative value applies that many erosion iterations instead.
 
     Returns
     -------
-    npt.NDArray[np.bool_]
-        Mask of voxels to use for unwrapping
+    numpy.ndarray of bool
+        Brain mask with the same shape as ``mag_shortest``.
     """
     # create structuring element
     strel = generate_binary_structure(3, 2)
@@ -247,19 +275,31 @@ def create_brain_mask(
 
 
 def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -> float:
-    """Voxel size (mm) along the phase-encoding axis, signed by the PE polarity.
+    """Return the voxel size along the phase-encoding axis, signed by polarity.
 
-    A trailing ``-`` in the phase-encoding direction flips the displacement
-    direction. This is a pure data-space quantity: the displacement magnitude
-    is ``fieldmap * total_readout_time * |voxel|`` along the PE *voxel* axis,
-    with no dependence on the image's orientation.
+    Parameters
+    ----------
+    img : nibabel.Nifti1Image
+        Image whose header zooms give the voxel size.
+    phase_encoding_direction : str
+        Phase-encoding direction as a voxel axis, one of the keys of
+        ``AXIS_MAP`` (``"i"``, ``"j"``, ``"k"``, ``"x"``, ``"y"``, ``"z"``,
+        optionally with a trailing ``"-"``).
 
-    The NIfTI-RAS -> ITK-LPS x/y flip is deliberately *not* applied here. That
-    is an ITK-frame concept, and baking it in against the raw ``axis_code`` only
-    holds when the data is stored RAS. It is applied later, at the ITK boundary
-    (``invert_displacement_maps`` / ``displacement_map_to_field``), after the
-    data has been reoriented to RAS where "axis 0 = x, axis 1 = y" is true.
+    Returns
+    -------
+    float
+        Voxel size in mm along the phase-encoding voxel axis, negated when
+        ``phase_encoding_direction`` ends with ``"-"``. The value depends only
+        on the voxel grid, not on the image orientation.
     """
+    # This is a pure data-space quantity: the displacement magnitude is
+    # fieldmap * total_readout_time * |voxel| along the PE voxel axis. The
+    # NIfTI-RAS -> ITK-LPS x/y flip is deliberately not applied here, because
+    # it is only valid once the data is in RAS ("axis 0 = x, axis 1 = y"). It
+    # is applied at the ITK boundary instead (invert_displacement_maps /
+    # displacement_map_to_field / displacement_field_to_map), after reorienting
+    # to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
     voxel_size = img.header.get_zooms()[axis_code]  # type: ignore
     if "-" in phase_encoding_direction:
@@ -272,21 +312,27 @@ def field_maps_to_displacement_maps(
     total_readout_time: float,
     phase_encoding_direction: str,
 ) -> nib.Nifti1Image:
-    """Convert field maps (Hz) to displacement maps (mm)
+    """Convert field maps (Hz) to displacement maps (mm).
+
+    Each value is computed as ``field_map * total_readout_time * voxel_size``,
+    where ``voxel_size`` is the voxel size along the phase-encoding voxel axis,
+    negated if ``phase_encoding_direction`` ends with ``"-"``.
 
     Parameters
     ----------
-    field_maps : nib.Nifti1Image
-        Field map data in Hz
+    field_maps : nibabel.Nifti1Image
+        Field maps in Hz, 3D or 4D (one frame per volume).
     total_readout_time : float
-        Total readout time (in seconds)
+        Total readout time in seconds.
     phase_encoding_direction : str
-        Phase encoding direction
+        Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
+        (for example ``"j"`` or ``"j-"``).
 
     Returns
     -------
-    nib.Nifti1Image
-        Displacement maps in mm
+    nibabel.Nifti1Image
+        Displacement maps in mm along the phase-encoding voxel axis, with the
+        same shape, affine and header as ``field_maps``.
     """
     voxel_size = _signed_pe_voxel_size(field_maps, phase_encoding_direction)
 
@@ -304,24 +350,28 @@ def displacement_maps_to_field_maps(
     phase_encoding_direction: str,
     flip_sign: bool = False,
 ) -> nib.Nifti1Image:
-    """Convert displacement maps (mm) to field maps (Hz)
+    """Convert displacement maps (mm) to field maps (Hz).
+
+    This is the inverse of :func:`field_maps_to_displacement_maps`: each value
+    is computed as ``displacement / (total_readout_time * voxel_size)``.
 
     Parameters
     ----------
-    displacement_maps : nib.Nifti1Image
-        Displacement map data in mm
+    displacement_maps : nibabel.Nifti1Image
+        Displacement maps in mm along the phase-encoding voxel axis, 3D or 4D.
     total_readout_time : float
-        Total readout time (in seconds)
+        Total readout time in seconds.
     phase_encoding_direction : str
-        Phase encoding direction
-    flip_sign : bool, optional
-        Flips the sign of the field maps. This is needed depending on how the reference frame was defined.
-        By default False
+        Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
+        (for example ``"j"`` or ``"j-"``).
+    flip_sign : bool, default False
+        If True, negate the resulting field maps.
 
     Returns
     -------
-    nib.Nifti1Image
-        Field maps in Hz
+    nibabel.Nifti1Image
+        Field maps in Hz, with the same shape, affine and header as
+        ``displacement_maps``.
     """
     voxel_size = _signed_pe_voxel_size(displacement_maps, phase_encoding_direction)
 
@@ -339,30 +389,45 @@ def reconstruct_displacement_and_field_maps(
     total_readout_time: float,
     phase_encoding_direction: str,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image]:
-    """Reconstruct correction maps from a native-space field map.
+    """Compute distortion-correction displacement maps and undistorted field maps.
 
-    Converts native-space field maps (Hz) to displacement maps in distorted
-    space, inverts them to get distorted -> undistorted correction maps, and
-    re-derives an undistorted-space field map. This is the shared reconstruction
-    tail used by both :func:`warpkit.distortion.medic` and
-    :func:`warpkit.scripts.compute_fieldmap.compute_fieldmap`.
+    The native-space field maps are converted to displacement maps, which are
+    inverted frame by frame in the voxel grid to give the correction maps.
+    The correction maps are then converted back to field maps in undistorted
+    space. The sign of these field maps is set so that their first frame
+    correlates positively with the first frame of ``field_maps_native``.
 
     Parameters
     ----------
-    field_maps_native : nib.Nifti1Image
-        Field maps in Hz (distorted/native space).
+    field_maps_native : nibabel.Nifti1Image
+        4D field maps in Hz, shape ``(X, Y, Z, frames)``, in native
+        (distorted) space.
     total_readout_time : float
-        Total readout time (in seconds).
+        Total readout time in seconds.
     phase_encoding_direction : str
-        Phase encoding direction.
+        Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
+        (for example ``"j"`` or ``"j-"``).
 
     Returns
     -------
-    nib.Nifti1Image
-        Displacement maps (distorted -> undistorted) in mm.
-    nib.Nifti1Image
-        Field maps in Hz (undistorted space).
+    displacement_maps : nibabel.Nifti1Image
+        Distortion-correction displacement maps in mm along the
+        phase-encoding voxel axis, same shape as ``field_maps_native``.
+    field_maps : nibabel.Nifti1Image
+        Field maps in Hz in undistorted space, same shape as
+        ``field_maps_native``.
+
+    Raises
+    ------
+    ValueError
+        If ``field_maps_native`` is not 4D.
+
+    See Also
+    --------
+    warpkit.distortion.medic : Full MEDIC pipeline that returns these maps.
     """
+    # Shared reconstruction tail of warpkit.distortion.medic and
+    # warpkit.scripts.compute_fieldmap.compute_fieldmap.
     # Require a 4D (x, y, z, frame) series: invert_displacement_maps() iterates
     # over the trailing axis as frames, so a 3D input would be silently treated
     # as a stack of 2D slices and fed to the C++ inverter as such.
@@ -415,23 +480,37 @@ def displacement_map_to_field(
     format: str = "itk",
     frame: int = 0,
 ) -> nib.Nifti1Image:
-    """Convert a displacement map to a displacement field
+    """Convert a 1-channel displacement map to a 3-channel displacement field.
+
+    The scalar displacement along the voxel axis ``axis`` is written into the
+    world-space vector channel that axis corresponds to, so the result is
+    correct for any image orientation. The other two channels are zero.
 
     Parameters
     ----------
-    displacement_map : nib.Nifti1Image
-        Displacement map data in mm
-    axis : str, optional
-        Axis displacement maps are along, by default "y"
-    format : str, optional
-        Format of the displacement field, by default "itk"
-    frame : int, optional
-        If the displacement map has multiple frames, this specifies which frame to convert, by default 0
+    displacement_map : nibabel.Nifti1Image
+        Displacement map in mm along the voxel axis ``axis``, 3D or 4D
+        (``(X, Y, Z)`` or ``(X, Y, Z, frames)``).
+    axis : str, default "y"
+        Voxel axis the displacement map is along, one of the keys of
+        ``AXIS_MAP``. Only the axis is used; a trailing ``"-"`` has no effect.
+    format : str, default "itk"
+        Warp convention of the output field: ``"itk"``, ``"fsl"``, ``"ants"``
+        or ``"afni"``.
+    frame : int, default 0
+        Frame to convert when ``displacement_map`` is 4D. Ignored for 3D maps.
 
     Returns
     -------
-    nib.Nifti1Image
-        Displacement field in mm
+    nibabel.Nifti1Image
+        Displacement field in mm with the vector intent, on the same grid as
+        ``displacement_map``. Its shape is ``(X, Y, Z, 3)`` for ``"itk"`` and
+        ``"fsl"`` and ``(X, Y, Z, 1, 3)`` for ``"ants"`` and ``"afni"``.
+
+    See Also
+    --------
+    displacement_field_to_map : Inverse operation.
+    convert_warp : Conversion between warp conventions.
     """
     # the (data-space) axis the scalar map is composed along
     axis_code = AXIS_MAP[axis]
@@ -487,27 +566,41 @@ def displacement_field_to_map(
     axis: str = "y",
     format: str = "itk",
 ) -> nib.Nifti1Image:
-    """Extract a 1-channel displacement map (along ``axis``) from a 3-channel
-    displacement field. Inverse of :func:`displacement_map_to_field`.
+    """Extract a 1-channel displacement map from a 3-channel displacement field.
 
-    The off-axis channels are dropped — for an EPI distortion-correction warp
-    this is exact because all displacement is along the phase-encoding axis.
+    This is the inverse of :func:`displacement_map_to_field`. The world-space
+    vector channel that corresponds to the voxel axis ``axis`` is returned as
+    a scalar map along that axis; the other channels are discarded. The result
+    is exact for EPI distortion-correction warps, whose displacement lies
+    entirely along the phase-encoding axis.
 
     Parameters
     ----------
-    displacement_field : nib.Nifti1Image
-        Displacement field, in ``format`` convention. 4D (X, Y, Z, 3) or 5D
-        (X, Y, Z, 1, 3) with a singleton 4th axis (ANTs/AFNI single-field).
-    axis : str, optional
-        Axis to extract along, by default "y".
-    format : str, optional
-        Format of the input field (one of ``itk``, ``fsl``, ``ants``,
-        ``afni``), by default ``itk``.
+    displacement_field : nibabel.Nifti1Image
+        Displacement field in mm, in the ``format`` convention. Either 4D
+        ``(X, Y, Z, 3)`` or 5D ``(X, Y, Z, 1, 3)``.
+    axis : str, default "y"
+        Voxel axis to extract along, one of the keys of ``AXIS_MAP``. Only the
+        axis is used; a trailing ``"-"`` has no effect.
+    format : str, default "itk"
+        Warp convention of ``displacement_field``: ``"itk"``, ``"fsl"``,
+        ``"ants"`` or ``"afni"``.
 
     Returns
     -------
-    nib.Nifti1Image
-        1-channel displacement map, shape ``(X, Y, Z)``.
+    nibabel.Nifti1Image
+        Displacement map in mm along ``axis``, shape ``(X, Y, Z)``, on the same
+        grid as ``displacement_field`` and with no NIfTI intent set.
+
+    Raises
+    ------
+    ValueError
+        If the field is not 3-channel ``(X, Y, Z, 3)`` after conversion to the
+        ITK convention.
+
+    See Also
+    --------
+    displacement_map_to_field : Inverse operation.
     """
     axis_code = AXIS_MAP[axis]
     # Round-trip through itk so we can index the channel axis directly.
@@ -544,20 +637,24 @@ def displacement_field_to_map(
 def get_x_orient_transform(
     img: nib.Nifti1Image, x: str
 ) -> tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]:
-    """Get the transform to x orientation and back
+    """Compute the reorientation to a target axis orientation and back.
 
     Parameters
     ----------
-    img : nib.Nifti1Image
-        Image to convert to X orientation
+    img : nibabel.Nifti1Image
+        Image whose affine defines the current orientation.
     x : str
-        X orientation to convert to
+        Target orientation as nibabel axis codes, for example ``"RAS"`` or
+        ``"LPS"``.
 
     Returns
     -------
-    Tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]
-        X transform and inverse x transform, in the form accepted by
-        ``nib.Nifti1Image.as_reoriented`` (returned as ``np.ndarray`` at runtime).
+    to_canonical : Sequence[Sequence[int]]
+        Orientation transform from the image orientation to ``x``, in the form
+        accepted by :meth:`nibabel.Nifti1Image.as_reoriented` (an
+        ``(N, 2)`` array at runtime).
+    from_canonical : Sequence[Sequence[int]]
+        Orientation transform from ``x`` back to the image orientation.
     """
     img_orientation = nib.orientations.io_orientation(img.affine)
     x_orientation = nib.orientations.axcodes2ornt(x)
@@ -572,26 +669,29 @@ def get_x_orient_transform(
 def get_ras_orient_transform(
     img: nib.Nifti1Image,
 ) -> tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]:
-    """Get the transform to RAS orientation and back
-
-    RAS orientation ensures no zooms are negative, which is necessary for
-    passing orientation information into ITK. Since ITK internally uses
-    LPS orientation, transforms passed into ITK may need to be flipped in x/y
-    based on the software package. To prevent user confusion, this handled via
-    the WARP_ITK_FLIPS global variable. Users should not need to worry about
-    the conversions as long as the `convert_warp` function is used to convert
-    the transform to the itk form.
+    """Compute the reorientation to RAS and back.
 
     Parameters
     ----------
-    img : nib.Nifti1Image
-        Image to convert to RAS orientation
+    img : nibabel.Nifti1Image
+        Image whose affine defines the current orientation.
 
     Returns
     -------
-    Tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]
-        RAS transform and inverse RAS transform.
+    to_canonical : Sequence[Sequence[int]]
+        Orientation transform from the image orientation to RAS, in the form
+        accepted by :meth:`nibabel.Nifti1Image.as_reoriented`.
+    from_canonical : Sequence[Sequence[int]]
+        Orientation transform from RAS back to the image orientation.
+
+    See Also
+    --------
+    get_x_orient_transform : Same computation for any target orientation.
     """
+    # Data is reoriented to RAS before it is handed to ITK so that no zooms are
+    # negative. ITK works in LPS, so x/y vector components may additionally
+    # need flipping depending on the warp convention; that is handled by
+    # WARP_ITK_FLIPS in convert_warp.
     return get_x_orient_transform(img, "RAS")
 
 
@@ -601,28 +701,33 @@ def invert_displacement_maps(
     verbose: bool = False,
     ignore_rotation: bool = False,
 ) -> nib.Nifti1Image:
-    """Invert displacement maps
+    """Invert a series of 1-channel displacement maps frame by frame.
+
+    Each frame is inverted iteratively with ITK. The volume is padded by one
+    voxel on every side during inversion and cropped back afterwards. Progress
+    is logged at INFO level.
 
     Parameters
     ----------
-    displacement_maps : nib.Nifti1Image
-        Displacement map data in mm
-    axis : str, optional
-        Axis displacement maps are along, by default "y"
-    verbose : bool, optional
-        Print debugging information, by default False
-    ignore_rotation : bool, optional
-        Invert in data (voxel) space rather than physical space by passing an
-        identity rotation to the inverter instead of the affine's rotation, by
-        default False. The displacement map is composed along a voxel axis, so
-        for oblique acquisitions the affine's rotation makes ITK invert in a
-        physical frame that does not align with that axis; setting this keeps
-        the inversion in the grid frame the map is actually defined in.
+    displacement_maps : nibabel.Nifti1Image
+        4D displacement maps in mm along the voxel axis ``axis``, shape
+        ``(X, Y, Z, frames)``.
+    axis : str, default "y"
+        Voxel axis the displacement maps are along, one of the keys of
+        ``AXIS_MAP``. Only the axis is used; a trailing ``"-"`` has no effect.
+    verbose : bool, default False
+        If True, print per-iteration output from the ITK inverter.
+    ignore_rotation : bool, default False
+        If True, invert in voxel (data) space by passing an identity rotation
+        to the inverter instead of the rotation from the affine. Use this for
+        maps defined along a voxel axis of an oblique acquisition, so the
+        inversion is done in the grid frame the maps are defined in.
 
     Returns
     -------
-    nib.Nifti1Image
-        Inverted displacement maps in mm
+    nibabel.Nifti1Image
+        Inverted displacement maps in mm along ``axis``, float32, on the same
+        grid as ``displacement_maps``.
     """
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
@@ -699,23 +804,31 @@ def invert_displacement_field(
     verbose: bool = False,
     ignore_rotation: bool = False,
 ) -> nib.Nifti1Image:
-    """Invert displacement field
+    """Invert a 3-channel displacement field.
+
+    The field is inverted iteratively with ITK. The spatial axes are padded by
+    one voxel on every side during inversion and cropped back afterwards.
 
     Parameters
     ----------
-    displacement_field : nib.Nifti1Image
-        Displacement field data in mm
-    verbose : bool, optional
-        Print debugging information, by default False
-    ignore_rotation : bool, optional
-        Invert in data (voxel) space rather than physical space by passing an
-        identity rotation to the inverter instead of the affine's rotation, by
-        default False. See :func:`invert_displacement_maps` for details.
+    displacement_field : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape
+        ``(X, Y, Z, 3)``.
+    verbose : bool, default False
+        If True, print per-iteration output from the ITK inverter.
+    ignore_rotation : bool, default False
+        If True, invert in voxel (data) space by passing an identity rotation
+        to the inverter instead of the rotation from the affine.
 
     Returns
     -------
-    nib.Nifti1Image
-        Inverted displacement field in mm
+    nibabel.Nifti1Image
+        Inverted displacement field in mm, shape ``(X, Y, Z, 3)``, on the same
+        grid as ``displacement_field``.
+
+    See Also
+    --------
+    invert_displacement_maps : Inversion of 1-channel displacement maps.
     """
     # we convert the data to RAS, for passing into ITK
     # but then return to original coordinate system after
@@ -760,21 +873,32 @@ def resample_image(
     input_image: nib.Nifti1Image,
     transform: nib.Nifti1Image,
 ) -> nib.Nifti1Image:
-    """Resample an image in a reference image space with a given transform.
+    """Warp an image onto a reference grid with a displacement field.
+
+    Resampling uses ITK's warp filter with a Lanczos windowed-sinc
+    interpolator (radius 5).
 
     Parameters
     ----------
-    reference_image : nib.Nifti1Image
-        Reference image grid to use.
-    input_image : nib.Nifti1Image
-        Input image to resample.
-    transform : nib.Nifti1Image
-        Transform to apply to input image (must be itk format).
+    reference_image : nibabel.Nifti1Image
+        Image that defines the output grid (shape and affine). Its data is
+        not used.
+    input_image : nibabel.Nifti1Image
+        3D image to resample.
+    transform : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``
+        or ``(X, Y, Z, 1, 3)``. Use :func:`convert_warp` to convert fields from
+        other conventions.
 
     Returns
     -------
-    nib.Nifti1Image
-        Transformed input image in reference space.
+    nibabel.Nifti1Image
+        Resampled image on the grid of ``reference_image``.
+
+    Raises
+    ------
+    ValueError
+        If the last axis of ``transform`` does not have size 3.
     """
     # get all data in RAS orientation
     ref_to_canonical, ref_from_canonical = get_ras_orient_transform(reference_image)
@@ -832,21 +956,38 @@ def resample_image(
 def convert_warp(
     in_warp: nib.Nifti1Image, in_type: str, out_type: str
 ) -> nib.Nifti1Image:
-    """Converts warp from one type to another.
+    """Convert a displacement field between warp conventions.
+
+    The conventions differ in the signs of the x and y vector components, as
+    listed in ``WARP_ITK_FLIPS``, and in shape: ``"ants"`` and ``"afni"``
+    fields are 5D with a singleton fourth axis.
 
     Parameters
     ----------
-    in_warp : nib.Nifti1Image
-        Input warp to convert.
+    in_warp : nibabel.Nifti1Image
+        Displacement field in mm, either 4D ``(X, Y, Z, 3)`` or 5D
+        ``(X, Y, Z, 1, 3)``.
     in_type : str
-        Type of the input warp. Can be "fsl", "ants", "itk", or "afni"
+        Convention of ``in_warp``: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
     out_type : str
-        Type of warp to output. Can be "fsl", "ants", "itk", or "afni"
+        Convention of the output: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        ``"afni"``.
 
     Returns
     -------
-    nib.Nifti1Image
-        Output warp in desired format.
+    nibabel.Nifti1Image
+        Displacement field in the ``out_type`` convention, on the same grid as
+        ``in_warp`` and with the vector intent set. Its shape is
+        ``(X, Y, Z, 1, 3)`` for ``"ants"`` and ``"afni"`` and ``(X, Y, Z, 3)``
+        otherwise.
+
+    Raises
+    ------
+    ValueError
+        If ``in_warp`` is not 4D or 5D, its last axis does not have size 3, a
+        5D warp does not have a singleton fourth axis, or ``in_type`` or
+        ``out_type`` is not recognized.
     """
     # check data shape: 4D (X,Y,Z,3) or 5D (X,Y,Z,1,3) (ANTs/AFNI single warp).
     if in_warp.ndim == 4:
@@ -909,21 +1050,24 @@ def build_low_pass_filter(
     critical_freq: float = 0.01,
     filter_order: int = 6,
 ) -> tuple[npt.NDArray, npt.NDArray]:
-    """Function for calculating filter parameters for low pass filter
+    """Design a Butterworth low-pass IIR filter for a time series.
 
     Parameters
     ----------
     tr_in_sec : float
-        TR in seconds
-    critical_freq : float, optional
-        Critical frequency for low pass filter, by default 0.01
-    filter_order : int, optional
-        Filter order, by default 6
+        Repetition time (sampling interval) in seconds.
+    critical_freq : float, default 0.01
+        Cutoff frequency in Hz. Must be below the Nyquist frequency
+        ``1 / (2 * tr_in_sec)``.
+    filter_order : int, default 6
+        Order of the filter.
 
     Returns
     -------
-    Tuple[npt.NDArray, npt.NDArray]
-        Filter coefficients for IIR filter
+    b : numpy.ndarray
+        Numerator coefficients of the filter transfer function.
+    a : numpy.ndarray
+        Denominator coefficients of the filter transfer function.
     """
 
     fs = 1.0 / tr_in_sec  # Sampling frequency (Hz)
@@ -941,19 +1085,23 @@ def build_low_pass_filter(
 def compute_hausdorff_distance(
     image1: nib.Nifti1Image, image2: nib.Nifti1Image
 ) -> float:
-    """Compute the Hausdorff distance between two images
+    """Compute the average Hausdorff distance between two 3D images.
+
+    The distance is computed with ITK's Hausdorff distance filter using image
+    spacing, so it is in mm. Both images are reoriented with the RAS
+    transform computed from ``image1``.
 
     Parameters
     ----------
-    image1 : nib.Nifti1Image
-        First image
-    image2 : nib.Nifti1Image
-        Second image
+    image1 : nibabel.Nifti1Image
+        First 3D image, typically a binary mask.
+    image2 : nibabel.Nifti1Image
+        Second 3D image, typically a binary mask.
 
     Returns
     -------
     float
-        Hausdorff distance
+        Average Hausdorff distance in mm.
     """
     # get all data in RAS orientation
     to_canonical, _ = get_ras_orient_transform(image1)
@@ -989,17 +1137,18 @@ def compute_hausdorff_distance(
 def compute_jacobian_determinant(
     displacement_field: nib.Nifti1Image,
 ) -> nib.Nifti1Image:
-    """Compute the Jacobian determinant of a displacement field
+    """Compute the voxelwise Jacobian determinant of a displacement field.
 
     Parameters
     ----------
-    displacement_field : nib.Nifti1Image
-        Displacement field data in mm
+    displacement_field : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``.
 
     Returns
     -------
-    nib.Nifti1Image
-        Jacobian determinant of the displacement field
+    nibabel.Nifti1Image
+        3D image of the Jacobian determinant, shape ``(X, Y, Z)``, on the same
+        grid as ``displacement_field``.
     """
     # get data in RAS orientation
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
