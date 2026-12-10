@@ -562,6 +562,43 @@ def test_reconstruct_field_maps_sign_without_frame0_correlation(first_frame):
     assert np.corrcoef(undistorted.ravel(), data[..., 1].ravel())[0, 1] > 0.9
 
 
+def _reference_same_sign(a, b):
+    """Straightforward (full float64 copy) version of _same_sign."""
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    for x, y in ((a[..., 0], b[..., 0]), (a, b)):
+        ok = np.isfinite(x) & np.isfinite(y)
+        x, y = x[ok], y[ok]
+        if x.size > 1 and np.std(x) > 0 and np.std(y) > 0:
+            return bool(np.corrcoef(x, y)[0, 1] >= 0)
+    ok = np.isfinite(a) & np.isfinite(b)
+    return bool(np.sum(a[ok] * b[ok]) >= 0)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_same_sign_matches_reference(seed, tmp_path):
+    """The frame-by-frame statistics give the same answer as computing the
+    correlation on full float64 copies, including the fallback paths, and
+    work on a file-backed (lazily loaded) series."""
+    from warpkit.utilities import _same_sign
+
+    rng = np.random.default_rng(seed)
+    shape = (5, 4, 3, 4)
+    a = rng.normal(size=shape).astype(np.float32)
+    b = (rng.choice([-1, 1]) * a + rng.normal(scale=2.0, size=shape)).astype(np.float32)
+    case = seed % 4
+    if case >= 1:  # frame 0 undefined -> all-frame fallback
+        a[..., 0] = 3.0
+    if case >= 2:  # NaNs ignored
+        a[0, 0, 0, 1] = np.nan
+    if case == 3:  # everything constant -> product-sign fallback
+        a[...] = rng.choice([-2.0, 2.0])
+        b[...] = rng.choice([-5.0, 5.0])
+    assert _same_sign(a, b) == _reference_same_sign(a, b)
+    nib.Nifti1Image(b, np.eye(4)).to_filename(tmp_path / "b.nii")
+    lazy = cast(nib.Nifti1Image, nib.load(tmp_path / "b.nii")).dataobj
+    assert _same_sign(a, lazy) == _reference_same_sign(a, b)
+
+
 def test_reconstruct_field_maps_sign_constant_field():
     """A constant field keeps its sign (correlation is undefined everywhere)."""
     native = nib.Nifti1Image(

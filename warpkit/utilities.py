@@ -430,7 +430,7 @@ def displacement_maps_to_field_maps(
     return nib.Nifti1Image(new_data, displacement_maps.affine, displacement_maps.header)
 
 
-def _same_sign(undistorted: npt.NDArray, native: npt.NDArray) -> bool:
+def _same_sign(undistorted: Any, native: Any) -> bool:
     """Return whether undistorted and native field maps have the same sign.
 
     Uses the correlation of the first frames. If that is undefined (a frame
@@ -438,25 +438,77 @@ def _same_sign(undistorted: npt.NDArray, native: npt.NDArray) -> bool:
     all frames is used, and if that is undefined too, the sign of the sum of
     their voxelwise product. Non-finite voxels are ignored.
 
+    Statistics are accumulated one frame at a time in float64 (with the
+    pairwise update of Chan et al.), so no full-series copy is made.
+
     Parameters
     ----------
-    undistorted, native : numpy.ndarray
-        4D field maps ``(X, Y, Z, frames)`` of the same shape.
+    undistorted, native : numpy.ndarray or nibabel.arrayproxy.ArrayProxy
+        4D field maps ``(X, Y, Z, frames)`` of the same shape; anything that
+        supports ``[..., t]`` indexing and ``.shape``, such as an image's
+        ``dataobj``.
 
     Returns
     -------
     bool
         False if the maps are anti-correlated, True otherwise.
     """
-    a = np.asarray(undistorted, dtype=np.float64)
-    b = np.asarray(native, dtype=np.float64)
-    for x, y in ((a[..., 0], b[..., 0]), (a, b)):
+
+    def frame_stats(t: int) -> tuple[float, float, float, float, float, float]:
+        # count, means, centered sums of squares and cross-products of frame t
+        x = np.asarray(undistorted[..., t], dtype=np.float64)
+        y = np.asarray(native[..., t], dtype=np.float64)
         finite = np.isfinite(x) & np.isfinite(y)
         x, y = x[finite], y[finite]
-        if x.size > 1 and np.std(x) > 0 and np.std(y) > 0:
-            return bool(np.corrcoef(x, y)[0, 1] >= 0)
-    finite = np.isfinite(a) & np.isfinite(b)
-    return bool(np.sum(a[finite] * b[finite]) >= 0)
+        if x.size == 0:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        mx, my = x.mean(), y.mean()
+        dx, dy = x - mx, y - my
+        return (
+            float(x.size),
+            mx,
+            my,
+            float(dx @ dx),
+            float(dy @ dy),
+            float(dx @ dy),
+        )
+
+    def merge(s1, s2):
+        n1, mx1, my1, sxx1, syy1, sxy1 = s1
+        n2, mx2, my2, sxx2, syy2, sxy2 = s2
+        n = n1 + n2
+        if n2 == 0:
+            return s1
+        if n1 == 0:
+            return s2
+        dx, dy, w = mx2 - mx1, my2 - my1, n1 * n2 / n
+        return (
+            n,
+            mx1 + dx * n2 / n,
+            my1 + dy * n2 / n,
+            sxx1 + sxx2 + dx * dx * w,
+            syy1 + syy2 + dy * dy * w,
+            sxy1 + sxy2 + dx * dy * w,
+        )
+
+    def correlation_sign(s) -> bool | None:
+        n, _, _, sxx, syy, sxy = s
+        if n < 2 or sxx <= 0 or syy <= 0:
+            return None  # correlation undefined
+        return sxy >= 0
+
+    stats = frame_stats(0)
+    sign = correlation_sign(stats)
+    if sign is not None:
+        return sign
+    for t in range(1, undistorted.shape[-1]):
+        stats = merge(stats, frame_stats(t))
+    sign = correlation_sign(stats)
+    if sign is not None:
+        return sign
+    # constant maps: sign of sum(x * y) = sxy + n * mean_x * mean_y
+    n, mx, my, _, _, sxy = stats
+    return sxy + n * mx * my >= 0
 
 
 def reconstruct_displacement_and_field_maps(
@@ -541,9 +593,9 @@ def reconstruct_displacement_and_field_maps(
 
     # flip sign of the field maps if needed, determined by the sign of the
     # correlation between the native and undistorted field maps.
-    if not _same_sign(
-        np.asarray(field_maps.dataobj), np.asarray(field_maps_native.dataobj)
-    ):
+    # pass the data objects: _same_sign reads one frame at a time, so a
+    # file-backed series is never loaded whole just for this check
+    if not _same_sign(field_maps.dataobj, field_maps_native.dataobj):
         field_map_data = field_maps.get_fdata() * -1
         field_maps = nib.Nifti1Image(
             field_map_data, field_maps.affine, field_maps.header

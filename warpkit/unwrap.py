@@ -1208,18 +1208,19 @@ def unwrap_phases(
             post_fn=post_temporal_consistency_check,
         )
 
-    # return the echoes to the caller's order, and label the outputs with the
-    # caller's first phase/magnitude image as documented
-    unwrapped = unwrapped[..., np.argsort(echo_order), :]
-    phase = [phase[i] for i in np.argsort(echo_order)]
-    mag = [mag[i] for i in np.argsort(echo_order)]
+    # Map each echo in the caller's order to its slot in the sorted buffer.
+    # Outputs are views into that slot (no copy of the 5D buffer), labelled
+    # with the caller's first phase/magnitude image as documented.
+    sorted_slot = np.argsort(echo_order)
+    phase = [phase[i] for i in sorted_slot]
+    mag = [mag[i] for i in sorted_slot]
 
     # Save out unwrapped phase for debugging
     if debug:
         logging.info("Saving unwrapped phase images...")
-        for i_vol in range(unwrapped.shape[-2]):
+        for i_vol, slot in enumerate(sorted_slot):
             nib.Nifti1Image(
-                unwrapped[:, :, :, i_vol, :],
+                unwrapped[:, :, :, slot, :],
                 phase[0].affine,
                 phase[0].header,
             ).to_filename(f"phase{i_vol}.nii")
@@ -1231,8 +1232,8 @@ def unwrap_phases(
 
     # split the (x, y, z, echo, frame) array into a list of 4D Niftis (one per echo)
     unwrapped_imgs = [
-        nib.Nifti1Image(unwrapped[:, :, :, i_echo, :], phase[0].affine, phase[0].header)
-        for i_echo in range(unwrapped.shape[-2])
+        nib.Nifti1Image(unwrapped[:, :, :, slot, :], phase[0].affine, phase[0].header)
+        for slot in sorted_slot
     ]
     masks_img = nib.Nifti1Image(new_masks, mag[0].affine, mag[0].header)
     return unwrapped_imgs, masks_img
