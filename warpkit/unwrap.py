@@ -979,7 +979,9 @@ def unwrap_phases(
         shape and affine as ``phase``.
     tes : list[float] or tuple[float] or numpy.ndarray
         Echo times in milliseconds, one per echo. A warning is logged if any
-        echo time is below 0.1.
+        echo time is below 0.1. Echoes may be given in any order: they are
+        processed in ascending echo-time order and the outputs are returned
+        in the order given.
     mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
         Unwrapping mask with a trailing frame axis, ``(x, y, z, n_frames)``,
         indexed by the values in ``frames``; any object with a ``dataobj``
@@ -1080,6 +1082,15 @@ def unwrap_phases(
         raise ValueError(
             "Number of echo times must equal number of mag and phase images."
         )
+
+    # Process echoes in ascending echo-time order: MCPC-3D-S, the ROMEO
+    # template echo and the temporal-consistency fit all treat the first
+    # echoes as the shortest. The unwrapped output is returned in the
+    # caller's echo order.
+    echo_order = np.argsort(tes, kind="stable")
+    tes = tes[echo_order]
+    phase = [phase[i] for i in echo_order]
+    mag = [mag[i] for i in echo_order]
 
     # allocate space for unwrapped phases and per-frame masks
     unwrapped = np.zeros((*phase[0].shape[:3], len(tes), len(frames)), dtype=np.float32)
@@ -1196,6 +1207,12 @@ def unwrap_phases(
             ),
             post_fn=post_temporal_consistency_check,
         )
+
+    # return the echoes to the caller's order, and label the outputs with the
+    # caller's first phase/magnitude image as documented
+    unwrapped = unwrapped[..., np.argsort(echo_order), :]
+    phase = [phase[i] for i in np.argsort(echo_order)]
+    mag = [mag[i] for i in np.argsort(echo_order)]
 
     # Save out unwrapped phase for debugging
     if debug:
@@ -1404,7 +1421,7 @@ def unwrap_and_compute_field_maps(
         shape and affine as ``phase``. The magnitude frames selected by
         ``frames`` weight the field-map fit for the matching phase frames.
     tes : list[float] or tuple[float] or numpy.ndarray
-        Echo times in milliseconds, one per echo.
+        Echo times in milliseconds, one per echo, in any order.
     mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
         Unwrapping mask of shape ``(x, y, z, n_frames)``. Ignored when
         ``automask`` is True. See :func:`unwrap_phases`.

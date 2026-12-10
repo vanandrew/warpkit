@@ -1,4 +1,5 @@
 import logging
+from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -48,6 +49,19 @@ def test_rescale_phase_default_range():
     assert rescale_phase(np.array([4096.0])) == pytest.approx(np.pi)
 
 
+def test_rescale_phase_wide_int16_range_does_not_overflow():
+    """int16 phase spanning more than 32767 must be rescaled in float, not in
+    the input dtype (where data - min and max - min overflow)."""
+    data = np.array([-32000, -16000, 0, 16000, 32000], dtype=np.int16)
+    out = rescale_phase(data, min=data.min(), max=data.max())
+    assert_allclose(out, [-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi], atol=1e-12)
+
+
+def test_rescale_phase_rejects_empty_range():
+    with pytest.raises(ValueError, match="phase range is empty"):
+        rescale_phase(np.zeros(3), min=5, max=5)
+
+
 # ---------------------------------------------------------------------------
 # corr2_coeff
 # ---------------------------------------------------------------------------
@@ -88,6 +102,24 @@ def test_get_largest_connected_component():
     assert out.sum() == 8
     assert not out[5, 5, 5]
     assert out[1, 1, 1]
+
+
+def test_get_largest_connected_component_empty_mask():
+    out = get_largest_connected_component(np.zeros((4, 4, 4), dtype=bool))
+    assert out.shape == (4, 4, 4)
+    assert not out.any()
+
+
+@pytest.mark.parametrize("speck", [False, True])
+def test_create_brain_mask_falls_back_to_all_true(speck):
+    """When nothing survives thresholding and erosion, the documented all-True
+    fallback is returned instead of raising."""
+    mag = np.zeros((12, 12, 12), dtype=np.float32)
+    if speck:
+        mag[5:7, 5:7, 5:7] = 1.0  # eroded away entirely
+    mask = create_brain_mask(mag)
+    assert mask.dtype == np.bool_
+    assert mask.all()
 
 
 def test_create_brain_mask_basic():
@@ -400,6 +432,24 @@ def test_convert_warp_keeps_single_slice(in_type, shape, out_type, expected):
     )
 
 
+@pytest.mark.parametrize("file_backed", [False, True])
+def test_convert_warp_does_not_modify_input(file_backed, tmp_path):
+    """convert_warp must not flip the caller's array (or nibabel's cache of a
+    file-backed image) in place, so repeated calls agree."""
+    data = np.zeros((3, 3, 3, 3), dtype=np.float64)
+    data[..., 0], data[..., 1], data[..., 2] = 1.0, 2.0, 3.0
+    warp = nib.Nifti1Image(data.copy(), np.eye(4))
+    if file_backed:
+        warp.to_filename(tmp_path / "warp.nii")
+        warp = cast(nib.Nifti1Image, nib.load(tmp_path / "warp.nii"))
+        warp.get_fdata()  # populate nibabel's cache
+    first = convert_warp(warp, in_type="fsl", out_type="itk").get_fdata().copy()
+    assert_allclose(warp.get_fdata(), data)  # input untouched after one call
+    second = convert_warp(warp, in_type="fsl", out_type="itk").get_fdata().copy()
+    assert_allclose(first, second)
+    assert_allclose(first[..., 0], -1.0)  # fsl -> itk flips x
+
+
 def test_convert_warp_rejects_bad_5d_shape():
     """A 5D warp without the (X,Y,Z,1,3) layout (e.g. multi-frame 5D series)
     must be rejected — the per-frame split should have happened upstream."""
@@ -479,6 +529,46 @@ def test_reconstruct_displacement_and_field_maps_rejects_3d():
     fmap_3d = nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
     with pytest.raises(ValueError, match="must be 4D"):
         reconstruct_displacement_and_field_maps(fmap_3d, 0.05, "j")
+
+
+@pytest.mark.parametrize(
+    ("ped", "trt", "match"),
+    [("AP", 0.05, "phase encoding direction"), ("j", 0.0, "total readout time")],
+)
+def test_reconstruct_displacement_and_field_maps_validates_acquisition(ped, trt, match):
+    fmap = nib.Nifti1Image(np.zeros((4, 4, 4, 1), dtype=np.float32), np.eye(4))
+    with pytest.raises(ValueError, match=match):
+        reconstruct_displacement_and_field_maps(fmap, trt, ped)
+
+
+@pytest.mark.parametrize("first_frame", ["constant", "zeros", "nan"])
+def test_reconstruct_field_maps_sign_without_frame0_correlation(first_frame):
+    """When frame 0's correlation is undefined, the sign still follows the
+    native field maps (it used to stay inverted because NaN < 0 is False)."""
+    rng = np.random.default_rng(0)
+    g = np.indices((12, 12, 12)).astype(np.float32)
+    smooth = 10.0 * np.exp(-(((g - 6) / 4) ** 2).sum(axis=0))
+    data = np.stack([smooth, smooth + rng.normal(0, 0.1, smooth.shape)], axis=-1)
+    if first_frame == "constant":
+        data[..., 0] = 20.0
+    elif first_frame == "zeros":
+        data[..., 0] = 0.0
+    else:
+        data[0, 0, 0, 0] = np.nan
+        data[..., 0] = np.where(np.isnan(data[..., 0]), np.nan, 20.0)
+    native = nib.Nifti1Image(data.astype(np.float32), np.diag([2.0, 2.0, 2.0, 1.0]))
+    _, field_maps = reconstruct_displacement_and_field_maps(native, 0.05, "j")
+    undistorted = field_maps.get_fdata()[..., 1]
+    assert np.corrcoef(undistorted.ravel(), data[..., 1].ravel())[0, 1] > 0.9
+
+
+def test_reconstruct_field_maps_sign_constant_field():
+    """A constant field keeps its sign (correlation is undefined everywhere)."""
+    native = nib.Nifti1Image(
+        np.full((10, 10, 10, 2), 20.0, dtype=np.float32), np.diag([2.0, 2.0, 2.0, 1.0])
+    )
+    _, field_maps = reconstruct_displacement_and_field_maps(native, 0.05, "j")
+    assert np.median(field_maps.get_fdata()) > 0
 
 
 @pytest.mark.parametrize("axis", ["i", "j", "k"])

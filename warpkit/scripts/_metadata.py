@@ -26,6 +26,8 @@ from typing import cast
 
 import nibabel as nib
 
+from warpkit.utilities import _validate_acquisition
+
 
 def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
     """Return an in-memory image, loading it from disk if given a path.
@@ -102,7 +104,7 @@ def load_acquisition_from_metadata(
     ValueError
         If any sidecar lacks ``EchoTime``, or if ``require_trt_pe`` is True
         and the first sidecar lacks ``TotalReadoutTime`` or
-        ``PhaseEncodingDirection``.
+        ``PhaseEncodingDirection`` or has an invalid value for either.
     """
     metadatas = []
     for j in metadata_paths:
@@ -128,6 +130,10 @@ def load_acquisition_from_metadata(
         )
     trt = float(metadatas[0]["TotalReadoutTime"])
     ped = str(metadatas[0]["PhaseEncodingDirection"])
+    try:
+        _validate_acquisition(ped, trt)
+    except ValueError as e:
+        raise ValueError(f"invalid metadata sidecar {metadata_paths[0]}: {e}") from None
     return tes_ms, trt, ped
 
 

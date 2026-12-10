@@ -242,6 +242,11 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.11
+      # Build the sdist from a clean checkout, before the test and Codecov
+      # steps drop files (coverage data, the downloaded codecov CLI) into the
+      # workspace that the sdist would otherwise pick up.
+      - name: Build sdist
+        run: uv build --sdist
       - name: Install in dev mode and test with coverage
         run: |
           uv sync --group dev -v
@@ -254,8 +259,6 @@ jobs:
           files: ./coverage.xml
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-      - name: Build sdist
-        run: uv build --sdist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: sdist

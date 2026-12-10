@@ -45,6 +45,30 @@ def _img(affine, shape=(4, 4, 4, 2)):
     return nib.Nifti1Image(np.zeros(shape, dtype=np.float32), affine)
 
 
+@pytest.mark.parametrize(
+    ("ped", "trt", "match"),
+    [
+        ("AP", 0.05, "phase encoding direction"),
+        ("j", 0.0, "total readout time"),
+        ("j", -0.05, "total readout time"),
+    ],
+)
+def test_medic_rejects_bad_acquisition_before_unwrapping(monkeypatch, ped, trt, match):
+    """Bad acquisition parameters fail with a ValueError up front, not with a
+    KeyError (or NaN maps) after the whole unwrap has run."""
+    import warpkit.distortion as distortion
+
+    def _unwrap_called(*args, **kwargs):
+        raise AssertionError("unwrapping started before validation")
+
+    monkeypatch.setattr(distortion, "unwrap_and_compute_field_maps", _unwrap_called)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    phase = [_img(affine), _img(affine)]
+    mag = [_img(affine), _img(affine)]
+    with pytest.raises(ValueError, match=match):
+        medic(phase, mag, [14.0, 38.0], trt, ped)
+
+
 def test_medic_rejects_mismatched_affines():
     affine_a = np.diag([2.0, 2.0, 2.0, 1.0])
     affine_b = np.diag([3.0, 2.0, 2.0, 1.0])

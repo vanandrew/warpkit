@@ -58,6 +58,35 @@ AXIS_MAP = {
 PE_DIRECTIONS = tuple(AXIS_MAP)
 
 
+def _validate_acquisition(
+    phase_encoding_direction: str, total_readout_time: float
+) -> None:
+    """Raise ValueError for an unknown PE direction or non-positive readout time.
+
+    Parameters
+    ----------
+    phase_encoding_direction : str
+        Phase-encoding direction; must be one of ``PE_DIRECTIONS``.
+    total_readout_time : float
+        Total readout time in seconds; must be finite and positive.
+
+    Raises
+    ------
+    ValueError
+        If either value is invalid.
+    """
+    if phase_encoding_direction not in PE_DIRECTIONS:
+        raise ValueError(
+            f"phase encoding direction must be one of {', '.join(PE_DIRECTIONS)}; "
+            f"got {phase_encoding_direction!r}"
+        )
+    if not (np.isfinite(total_readout_time) and total_readout_time > 0):
+        raise ValueError(
+            "total readout time must be a positive number of seconds; "
+            f"got {total_readout_time!r}"
+        )
+
+
 # warp_itk_flips
 WARP_ITK_FLIPS = {
     "itk": np.array([1, 1, 1]),
@@ -179,10 +208,24 @@ def rescale_phase(
     Returns
     -------
     numpy.ndarray
-        Phase data in radians, same shape as ``data``. Values outside
-        ``[min, max]`` map outside ``[-pi, pi]``.
+        Phase data in radians, float64, same shape as ``data``. Values
+        outside ``[min, max]`` map outside ``[-pi, pi]``.
+
+    Raises
+    ------
+    ValueError
+        If ``min`` equals ``max``.
     """
-    return (data - min) / (max - min) * 2 * np.pi - np.pi
+    # compute in float64: integer phase (e.g. int16 with a wide value range)
+    # would otherwise overflow in the subtractions
+    data = np.asarray(data, dtype=np.float64)
+    span = float(max) - float(min)
+    if span == 0:
+        raise ValueError(
+            f"cannot rescale phase: min and max are both {min}, so the phase "
+            "range is empty (is the first frame constant?)"
+        )
+    return (data - float(min)) / span * 2 * np.pi - np.pi
 
 
 def get_largest_connected_component(
@@ -193,17 +236,20 @@ def get_largest_connected_component(
     Parameters
     ----------
     mask_data : numpy.ndarray of bool
-        Binary mask. It must contain at least one nonzero voxel.
+        Binary mask.
 
     Returns
     -------
     numpy.ndarray of bool
         Mask of the same shape that is True only in the largest connected
-        component (by voxel count) of ``mask_data``.
+        component (by voxel count) of ``mask_data``. All False if
+        ``mask_data`` has no nonzero voxels.
     """
     # get the largest connected component
     labelled_mask = label(mask_data)
     props = regionprops(labelled_mask)
+    if not props:
+        return np.zeros(np.shape(mask_data), dtype=np.bool_)
     sorted_props = sorted(props, key=lambda x: x.area, reverse=True)
     mask_data = labelled_mask == sorted_props[0].label
 
@@ -384,6 +430,35 @@ def displacement_maps_to_field_maps(
     return nib.Nifti1Image(new_data, displacement_maps.affine, displacement_maps.header)
 
 
+def _same_sign(undistorted: npt.NDArray, native: npt.NDArray) -> bool:
+    """Return whether undistorted and native field maps have the same sign.
+
+    Uses the correlation of the first frames. If that is undefined (a frame
+    is constant or has fewer than two finite voxels), the correlation over
+    all frames is used, and if that is undefined too, the sign of the sum of
+    their voxelwise product. Non-finite voxels are ignored.
+
+    Parameters
+    ----------
+    undistorted, native : numpy.ndarray
+        4D field maps ``(X, Y, Z, frames)`` of the same shape.
+
+    Returns
+    -------
+    bool
+        False if the maps are anti-correlated, True otherwise.
+    """
+    a = np.asarray(undistorted, dtype=np.float64)
+    b = np.asarray(native, dtype=np.float64)
+    for x, y in ((a[..., 0], b[..., 0]), (a, b)):
+        finite = np.isfinite(x) & np.isfinite(y)
+        x, y = x[finite], y[finite]
+        if x.size > 1 and np.std(x) > 0 and np.std(y) > 0:
+            return bool(np.corrcoef(x, y)[0, 1] >= 0)
+    finite = np.isfinite(a) & np.isfinite(b)
+    return bool(np.sum(a[finite] * b[finite]) >= 0)
+
+
 def reconstruct_displacement_and_field_maps(
     field_maps_native: nib.Nifti1Image,
     total_readout_time: float,
@@ -396,6 +471,9 @@ def reconstruct_displacement_and_field_maps(
     The correction maps are then converted back to field maps in undistorted
     space. The sign of these field maps is set so that their first frame
     correlates positively with the first frame of ``field_maps_native``.
+    When that correlation is undefined (for example a constant or empty first
+    frame), all frames are compared instead, and for constant maps the sign
+    of their product is used.
 
     Parameters
     ----------
@@ -420,7 +498,9 @@ def reconstruct_displacement_and_field_maps(
     Raises
     ------
     ValueError
-        If ``field_maps_native`` is not 4D.
+        If ``field_maps_native`` is not 4D, ``phase_encoding_direction`` is
+        not one of ``PE_DIRECTIONS``, or ``total_readout_time`` is not
+        positive.
 
     See Also
     --------
@@ -436,6 +516,8 @@ def reconstruct_displacement_and_field_maps(
             "field_maps_native must be 4D (x, y, z, frames); got "
             f"{field_maps_native.ndim}D with shape {field_maps_native.shape}."
         )
+
+    _validate_acquisition(phase_encoding_direction, total_readout_time)
 
     # convert to displacement maps (these are in distorted space)
     inv_displacement_maps = field_maps_to_displacement_maps(
@@ -459,12 +541,8 @@ def reconstruct_displacement_and_field_maps(
 
     # flip sign of the field maps if needed, determined by the sign of the
     # correlation between the native and undistorted field maps.
-    if (
-        np.corrcoef(
-            field_maps.dataobj[..., 0].ravel(),
-            field_maps_native.dataobj[..., 0].ravel(),
-        )[0, 1]
-        < 0
+    if not _same_sign(
+        np.asarray(field_maps.dataobj), np.asarray(field_maps_native.dataobj)
     ):
         field_map_data = field_maps.get_fdata() * -1
         field_maps = nib.Nifti1Image(
@@ -1027,7 +1105,9 @@ def convert_warp(
 
     # get data in itk form: drop only the singleton frame axis of a 5D warp,
     # so a spatial axis of size 1 (a single-slice image) is kept
-    warp_data = in_warp_ras.get_fdata()
+    # copy: get_fdata() can return the caller's own array (or nibabel's cache
+    # of it), and the flips below modify warp_data in place
+    warp_data = np.array(in_warp_ras.get_fdata(), dtype=np.float64)
     if warp_data.ndim == 5:
         warp_data = warp_data[..., 0, :]
 

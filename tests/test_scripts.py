@@ -187,6 +187,48 @@ def test_medic_metadata_te_count_must_match_phase_count(argv, capsys, tmp_path):
     assert "must match" in err
 
 
+@pytest.mark.parametrize(
+    ("sidecar", "match"),
+    [
+        (
+            {
+                "EchoTime": 0.014,
+                "TotalReadoutTime": 0.05,
+                "PhaseEncodingDirection": "AP",
+            },
+            "phase encoding direction",
+        ),
+        (
+            {"EchoTime": 0.014, "TotalReadoutTime": 0, "PhaseEncodingDirection": "j"},
+            "total readout time",
+        ),
+    ],
+)
+def test_medic_rejects_invalid_sidecar_values(argv, capsys, tmp_path, sidecar, match):
+    """Invalid sidecar values are a usage error before any image is read,
+    matching how the CLI flags reject them."""
+    path = tmp_path / "m1.json"
+    path.write_text(json.dumps(sidecar))
+    argv(
+        [
+            "wk-medic",
+            "--magnitude",
+            "m.nii",
+            "--phase",
+            "p1.nii",
+            "--metadata",
+            str(path),
+            "--out-prefix",
+            str(tmp_path / "out"),
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert match in err
+
+
 def test_medic_phase_encoding_direction_choices_enforced(argv, capsys):
     argv(
         [
