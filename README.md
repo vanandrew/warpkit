@@ -8,6 +8,18 @@ A Python library for neuroimaging transforms, focused on the Multi-Echo DIstorti
 
 The phase-unwrapping core is a self-contained C++17 port of [ROMEO](https://github.com/korbinian90/ROMEO).
 
+## 📣 MEDIC is now part of fMRIPrep and SDCFlows
+
+MEDIC is available in [fMRIPrep](https://github.com/nipreps/fmriprep) **26.0.0** and later.
+
+It is also available as of [SDCFlows](https://github.com/nipreps/sdcflows) **2.18.0** as a field map estimation method in the NiPreps ecosystem, powered by warpkit. If your pipeline already uses SDCFlows, you can get MEDIC distortion correction without calling warpkit directly:
+
+```bash
+pip install "sdcflows>=2.18.0"
+```
+
+Use warpkit directly if you want the standalone `wk-*` CLIs or the lower-level Python API described below.
+
 ## Installation
 
 ### From PyPI (recommended)
