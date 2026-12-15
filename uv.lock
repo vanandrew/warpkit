@@ -1034,7 +1034,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "indexed-gzip", specifier = ">=1.8.7" },
-    { name = "nibabel", specifier = ">=4.0.2" },
+    { name = "nibabel", specifier = ">=5.0.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "scikit-image", specifier = ">=0.22.0" },
     { name = "scipy", specifier = ">=1.11.2" },
