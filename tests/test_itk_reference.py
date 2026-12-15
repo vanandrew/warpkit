@@ -172,10 +172,14 @@ def test_results_do_not_depend_on_thread_count(tmp_path):
     for threads in ("1", "3", "8"):
         out = tmp_path / f"threads{threads}.npz"
         env = {**os.environ, "WARPKIT_NUM_THREADS": threads}
+        # `python -c` puts the working directory first on sys.path; run from
+        # tmp_path so a source checkout's warpkit/ (no compiled extension, as
+        # in the wheel and Docker test jobs) can't shadow the installed package
         subprocess.run(
             [sys.executable, "-c", _SUBPROCESS_SCRIPT, str(REFERENCE), str(out)],
             check=True,
             env=env,
+            cwd=tmp_path,
         )
         with np.load(out) as data:
             results.append(dict(data))
