@@ -8,6 +8,7 @@ from nibabel.arrayproxy import ArrayProxy
 from numpy.testing import assert_allclose
 
 from warpkit import unwrap as unwrap_mod
+from warpkit._core import wrap_phase
 from warpkit.unwrap import (
     _branch_intercept_step,
     _select_branch,
@@ -247,6 +248,48 @@ def _sel(te0: float = 12.0, te1: float = 28.97):
 
 
 # ---------------------------------------------------------------------------
+# wrap_phase: the platform-independent np.angle(np.exp(1j * x))
+# ---------------------------------------------------------------------------
+
+
+def _wrap_reference(x):
+    """wrap_phase's definition in numpy's correctly rounded float64 arithmetic."""
+    x64 = np.asarray(x, dtype=np.float32).astype(np.float64)
+    turns = np.round(x64 / (2 * np.pi))  # half to even
+    return np.where(turns == 0, x64, x64 - 2 * np.pi * turns).astype(np.float32)
+
+
+def test_wrap_phase_is_plain_arithmetic():
+    """Bit for bit x - 2*pi*round(x / 2*pi) in float64, rounded once."""
+    rng = np.random.default_rng(0)
+    x = rng.uniform(-200, 200, (9, 7, 5)).astype(np.float32)
+    out = wrap_phase(x)
+    assert out.shape == x.shape and out.dtype == np.float32
+    np.testing.assert_array_equal(
+        out.view(np.uint32), _wrap_reference(x).view(np.uint32)
+    )
+
+
+def test_wrap_phase_matches_numpy_angle_exp():
+    """It stands in for np.angle(np.exp(1j * x)), up to the last bits."""
+    rng = np.random.default_rng(1)
+    x = rng.uniform(-60, 60, 100_000).astype(np.float32)
+    out = wrap_phase(x)
+    assert np.abs(out.astype(np.float64) - np.angle(np.exp(1j * x))).max() < 5e-7
+    assert np.abs(out).max() <= np.float32(np.pi)
+
+
+def test_wrap_phase_keeps_phase_in_range():
+    x = np.array([0.0, -0.0, 1.0, -3.0, 3.1415925, -3.1415925], dtype=np.float32)
+    assert wrap_phase(x).tobytes() == x.tobytes()
+
+
+def test_wrap_phase_non_finite_gives_nan():
+    out = wrap_phase(np.array([np.nan, np.inf, -np.inf, 7.0], dtype=np.float32))
+    assert np.isnan(out[:3]).all() and np.isfinite(out[3])
+
+
+# ---------------------------------------------------------------------------
 # _branch_intercept_step: how far apart candidate branches sit, from TEs alone
 # ---------------------------------------------------------------------------
 
@@ -378,11 +421,10 @@ def test_branch_selector_recovers_injected_wrap(test_data):
     mask = create_brain_mask(mag0, 3)
     score_mask = create_brain_mask(mag0, -2)
 
-    signal_diff = mag0 * mag1 * np.exp(1j * (phase1 - phase0))
     unwrapped_diff = romeo_unwrap3d(
-        phase=np.angle(signal_diff).astype(np.float32),
+        phase=wrap_phase(phase1 - phase0),
         weights="romeo",
-        mag=np.abs(signal_diff).astype(np.float32),
+        mag=mag0 * mag1,
         mask=mask,
         correct_global=True,
     )
@@ -419,11 +461,10 @@ def _branch_flip_frame(branch_flip_data, index):
     phase0, phase1 = ph[..., 0], ph[..., 1]
     mask = create_brain_mask(mag0, 3)
     score_mask = create_brain_mask(mag0, -2)
-    signal_diff = mag0 * mag1 * np.exp(1j * (phase1 - phase0))
     unwrapped_diff = romeo_unwrap3d(
-        phase=np.angle(signal_diff).astype(np.float32),
+        phase=wrap_phase(phase1 - phase0),
         weights="romeo",
-        mag=np.abs(signal_diff).astype(np.float32),
+        mag=mag0 * mag1,
         mask=mask,
         correct_global=True,
     )
@@ -503,9 +544,7 @@ def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
     public_offset, public_diff = mcpc_3d_s(*args, voxel_mask=score_mask)
     assert offset.tobytes() == public_offset.tobytes()
     assert unwrapped_diff.tobytes() == public_diff.tobytes()
-    expected_offset = np.angle(
-        np.exp(1j * (phase0 - ((te0 * unwrapped_diff) / (te1 - te0))))
-    )
+    expected_offset = wrap_phase(phase0 - ((te0 * unwrapped_diff) / (te1 - te0)))
     assert offset.tobytes() == expected_offset.tobytes()
 
     phases = np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]

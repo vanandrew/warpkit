@@ -35,6 +35,7 @@ from ._core import (
     romeo_voxelquality,
     sum_frames,
     temporal_consistency,
+    wrap_phase,
 )
 from .concurrency import run_executor
 from .model import weighted_regression
@@ -200,7 +201,7 @@ def _evaluate_branch(
     # score_mask is used because the error is a single global constant, not a
     # per-voxel effect.
     shifted = unwrapped_diff + 2 * np.pi * n_wraps
-    offset = np.angle(np.exp(1j * (phase0 - ((te0 * shifted) / (te1 - te0)))))
+    offset = wrap_phase(phase0 - ((te0 * shifted) / (te1 - te0)))
     proposed_phases = (
         np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
     ).astype(np.float32)
@@ -278,7 +279,10 @@ def _branch_intercept_step(te0: np.float32 | float, te1: np.float32 | float) -> 
     dte = float(te1) - float(te0)
     if dte <= 0:
         return 0.0
-    return float(abs(np.angle(np.exp(1j * 2 * np.pi * float(te0) / dte))))
+    # wrapped with plain float arithmetic (as wrap_phase does), which gives
+    # the same bits on every platform, unlike numpy's complex exp and angle
+    step = 2 * np.pi * float(te0) / dte
+    return abs(step - 2 * np.pi * round(step / (2 * np.pi)))
 
 
 def _select_branch(
@@ -501,9 +505,13 @@ def _mcpc_3d_s(
         Branch selection computed it for every candidate; it is what
         unwrapping the first two offset-corrected echoes would give.
     """
-    signal_diff = mag0 * mag1 * np.exp(1j * (phase1 - phase0))
-    mag_diff = np.abs(signal_diff)
-    phase_diff = np.angle(signal_diff)
+    # the phase and magnitude of mag0 * mag1 * exp(1j * (phase1 - phase0)),
+    # without complex numbers: numpy's complex exp and angle come from the
+    # platform's maths library, so their last bits (and MEDIC's output with
+    # them) differed between platforms. Where mag0 * mag1 is 0 the angle of
+    # the complex product was 0 or pi; the phase difference is kept instead
+    mag_diff = mag0 * mag1
+    phase_diff = wrap_phase(phase1 - phase0)
     unwrapped_diff = romeo_unwrap3d(
         phase=phase_diff,
         weights="romeo",

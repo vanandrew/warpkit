@@ -37,6 +37,7 @@ __all__: list[str] = [
     "romeo_voxelquality",
     "sum_frames",
     "temporal_consistency",
+    "wrap_phase",
 ]
 
 def binary_dilation(
@@ -843,4 +844,28 @@ def temporal_consistency(
     ------
     ValueError
         If the shapes do not match, `tes` is empty or `t` is out of range.
+    """
+
+def wrap_phase(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Wrap phase into [-pi, pi] with plain arithmetic.
+
+    Gives ``x - 2*pi*round(x / (2*pi))`` (rounding half to even) for every
+    value, computed in float64 and rounded once to float32. It replaces
+    ``np.angle(np.exp(1j * x))``, which it matches up to the last bits, and
+    unlike it gives the same result on every platform: numpy hands complex
+    ``exp`` and ``arctan2`` to the platform's maths library. Phase already in
+    [-pi, pi] comes back unchanged; a non-finite value gives NaN.
+
+    Parameters
+    ----------
+    phase : array_like of float32
+        Phase in radians, any shape.
+
+    Returns
+    -------
+    numpy.ndarray of float32
+        Wrapped phase, same shape as `phase`, Fortran-ordered.
     """

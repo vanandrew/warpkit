@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 
 use super::{as_farray, data, optional_farray, to_farray};
 use crate::fieldmap::{self, Precision, TemporalFrame};
+use crate::phase;
 
 fn require_ndim(shape: &[usize], ndim: usize, name: &str) -> PyResult<()> {
     if shape.len() != ndim {
@@ -234,4 +235,34 @@ pub fn sum_frames<'py>(
     let values = data(&echo_1)?;
     let total = py.detach(|| fieldmap::sum_frames(values, n_voxels));
     to_farray(py, total, &shape)
+}
+
+/// Wrap phase into [-pi, pi] with plain arithmetic.
+///
+/// Gives ``x - 2*pi*round(x / (2*pi))`` (rounding half to even) for every
+/// value, computed in float64 and rounded once to float32. It replaces
+/// ``np.angle(np.exp(1j * x))``, which it matches up to the last bits, and
+/// unlike it gives the same result on every platform: numpy hands complex
+/// ``exp`` and ``arctan2`` to the platform's maths library. Phase already in
+/// [-pi, pi] comes back unchanged; a non-finite value gives NaN.
+///
+/// Parameters
+/// ----------
+/// phase : array_like of float32
+///     Phase in radians, any shape.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float32
+///     Wrapped phase, same shape as `phase`, Fortran-ordered.
+#[pyfunction]
+pub fn wrap_phase<'py>(
+    py: Python<'py>,
+    phase: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let phase = as_farray::<f32>(phase)?;
+    let shape = phase.shape().to_vec();
+    let mut wrapped = data(&phase)?.to_vec();
+    py.detach(|| phase::wrap_phase(&mut wrapped));
+    to_farray(py, wrapped, &shape)
 }

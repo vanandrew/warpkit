@@ -16,6 +16,7 @@ mod fieldmap;
 mod geometry;
 mod morphology;
 mod parallel;
+mod phase;
 mod romeo;
 mod warps;
 
@@ -50,6 +51,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::sum_frames, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::temporal_consistency, m)?)?;
+    m.add_function(wrap_pyfunction!(fieldmap::wrap_phase, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_erosion, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_dilation, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_fill_holes, m)?)?;

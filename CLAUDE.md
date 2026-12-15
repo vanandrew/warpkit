@@ -88,6 +88,14 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   bit for bit at any echo count; the inter-frame correlation is float64
   (the float32 BLAS dot it replaced varied by platform) and only compared
   with a float32 threshold. Keep that order when editing.
+- `src/phase.rs` — `wrap_phase`, which MCPC-3D-S and branch selection use
+  in place of `np.angle(np.exp(1j * x))`. numpy takes complex `exp` and
+  `arctan2` from the platform's maths library, so their last bits differ
+  between macOS and Linux; `wrap_phase` uses only correctly rounded
+  arithmetic, which makes MEDIC bit-identical across platforms up to the
+  SVD filtering (whose BLAS/LAPACK still differ, by ~1e-5 Hz). Keep libm
+  calls (`sin`, `exp`, `atan2`, ...) out of it and out of the Python
+  around it.
 - `src/romeo/` — the ROMEO port (`LICENSE` and `README.md` there carry the
   upstream attribution). The weight loop is the hot path of voxel quality;
   its helpers (`gamma_fold`, `max0`) are written so they compile to selects
