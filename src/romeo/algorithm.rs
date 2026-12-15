@@ -26,29 +26,6 @@ pub struct GrowRegion<'a> {
 }
 
 impl GrowRegion<'_> {
-    #[inline]
-    fn not_visited(&self, vox: Option<usize>) -> bool {
-        vox.is_some_and(|v| v < self.visited.len() && self.visited[v] == 0)
-    }
-
-    /// `getnewedge`: the edge to the neighbour in direction i (0 = -x,
-    /// 1 = +x, 2 = -y, 3 = +y, 4 = -z, 5 = +z), if that neighbour is in the
-    /// buffer and unvisited. Steps across a row's end land on edges whose
-    /// weight is 0, which the caller drops.
-    #[inline]
-    fn new_edge(&self, vox: usize, i: usize) -> Option<usize> {
-        let dim = i / 2;
-        let step = self.strides[dim];
-        if i & 1 == 1 {
-            self.not_visited(vox.checked_add(step))
-                .then(|| edge_index(vox, dim))
-        } else {
-            let prev = vox.checked_sub(step);
-            self.not_visited(prev)
-                .then(|| edge_index(prev.unwrap(), dim))
-        }
-    }
-
     /// `getvoxelsfromedge`: (old, new), where old is the visited endpoint.
     #[inline]
     fn voxels_from_edge(&self, edge: usize) -> (usize, usize) {
@@ -65,33 +42,54 @@ impl GrowRegion<'_> {
     /// `unwrapedge!`: unwrap `new` against `old`. If the voxel on the far
     /// side of `old` is visited, the old-to-far phase step, clipped to
     /// ±wrap_addition, biases the prediction.
+    ///
+    /// Branch-free, like `enqueue_edges`: whether the far voxel is visited is
+    /// close to random. A missing far voxel reads `old` instead and its step
+    /// is discarded.
+    #[inline]
     fn unwrap_edge(&mut self, old: usize, new: usize) {
-        let mut d = 0.0f32;
-        let far = (2 * old)
-            .checked_sub(new)
-            .filter(|&oo| oo < self.wrapped.len() && self.visited[oo] != 0);
-        if let Some(oo) = far {
-            let v = self.wrapped[old] - self.wrapped[oo];
-            let wa = self.wrap_addition;
-            d = if v < -wa {
-                -wa
-            } else if v > wa {
-                wa
-            } else {
-                v
-            };
-        }
+        let far = (2 * old).wrapping_sub(new);
+        let in_range = far < self.wrapped.len();
+        let far = if in_range { far } else { old };
+        let use_far = in_range & (self.visited[far] != 0);
+        let v = self.wrapped[old] - self.wrapped[far];
+        let wa = self.wrap_addition;
+        // Two selects rather than an if/else-if chain (same values, NaN kept
+        // and zeros' signs included); the sign of v is close to random too.
+        let low = if v < -wa { -wa } else { v };
+        let clipped = if v > wa { wa } else { low };
+        let d = if use_far { clipped } else { 0.0 };
         self.wrapped[new] = unwrap_voxel(self.wrapped[new], self.wrapped[old] + d);
     }
 
+    /// Enqueue the edges from `vox` to its unvisited neighbours that are in
+    /// the buffer and have a nonzero weight: `getnewedge` for each direction,
+    /// in its order (-x, +x, -y, +y, -z, +z), which ties within a queue bin
+    /// depend on. Steps across a row's end land on edges whose weight is 0,
+    /// so they are dropped like any zero-weight edge.
+    ///
+    /// Branch-free: which neighbours qualify is close to random, so testing
+    /// each with a branch mispredicted constantly. A neighbour outside the
+    /// buffer reads a clamped (valid) slot and is masked out.
+    #[inline]
     fn enqueue_edges(&self, vox: usize, pqueue: &mut BucketQueue) {
-        for i in 0..6 {
-            if let Some(e) = self.new_edge(vox, i) {
-                let w = self.weights[e];
-                if w > 0 {
-                    pqueue.enqueue(e, usize::from(w));
-                }
-            }
+        let n = self.visited.len();
+        for dim in 0..3 {
+            let step = self.strides[dim];
+
+            let has_prev = vox >= step;
+            let prev = if has_prev { vox - step } else { 0 };
+            let e = edge_index(prev, dim);
+            let w = self.weights[e];
+            let cond = has_prev & (self.visited[prev] == 0) & (w > 0);
+            pqueue.enqueue_if(cond, e, usize::from(w));
+
+            let has_next = vox + step < n;
+            let next = if has_next { vox + step } else { vox };
+            let e = edge_index(vox, dim);
+            let w = self.weights[e];
+            let cond = has_next & (self.visited[next] == 0) & (w > 0);
+            pqueue.enqueue_if(cond, e, usize::from(w));
         }
     }
 
