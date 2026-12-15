@@ -34,6 +34,7 @@ __all__: list[str] = [
     "romeo_unwrap3d",
     "romeo_unwrap4d",
     "romeo_voxelquality",
+    "sum_frames",
     "temporal_consistency",
 ]
 
@@ -710,6 +711,32 @@ def romeo_voxelquality(
     calculate_weights, romeo_unwrap4d
     """
 
+def sum_frames(
+    echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Sum the frames of a 4D array in float32, in frame order.
+
+    Adds the frames one at a time starting from frame 0, which is the sum
+    :func:`temporal_consistency` forms when every frame joins the group, so
+    passing the result as its `frame_sum` leaves its output unchanged.
+
+    Parameters
+    ----------
+    echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+        Frames to add. Pass a Fortran-ordered array to avoid a copy.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz)
+        The sum over frames.
+
+    Raises
+    ------
+    ValueError
+        If `echo_1` is not 4D or has no frames.
+    """
+
 def temporal_consistency(
     frame: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
@@ -721,6 +748,7 @@ def temporal_consistency(
     threshold: float = 0.98,
     wx_float32: bool = False,
     wy_float32: bool = False,
+    frame_sum: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Make one frame's unwrapped phase temporally consistent.
@@ -759,6 +787,11 @@ def temporal_consistency(
         As in :func:`phase_slopes`.
     wy_float32 : bool, default False
         As in :func:`phase_slopes`.
+    frame_sum : array_like of float32, shape (nx, ny, nz), optional
+        The sum of every frame of `echo_1`, from :func:`sum_frames`. When
+        every frame joins the group, the average is taken from it instead of
+        adding the frames up again, with the same result. Compute it once
+        when correcting many frames.
 
     Returns
     -------

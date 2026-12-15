@@ -47,6 +47,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(warps::resample, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_hausdorff_distance, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;
+    m.add_function(wrap_pyfunction!(fieldmap::sum_frames, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::temporal_consistency, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_erosion, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_dilation, m)?)?;

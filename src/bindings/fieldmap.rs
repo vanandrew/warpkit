@@ -4,7 +4,7 @@ use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use super::{as_farray, data, to_farray};
+use super::{as_farray, data, optional_farray, to_farray};
 use crate::fieldmap::{self, Precision, TemporalFrame};
 
 fn require_ndim(shape: &[usize], ndim: usize, name: &str) -> PyResult<()> {
@@ -118,6 +118,11 @@ pub fn phase_slopes<'py>(
 ///     As in :func:`phase_slopes`.
 /// wy_float32 : bool, default False
 ///     As in :func:`phase_slopes`.
+/// frame_sum : array_like of float32, shape (nx, ny, nz), optional
+///     The sum of every frame of `echo_1`, from :func:`sum_frames`. When
+///     every frame joins the group, the average is taken from it instead of
+///     adding the frames up again, with the same result. Compute it once
+///     when correcting many frames.
 ///
 /// Returns
 /// -------
@@ -131,7 +136,7 @@ pub fn phase_slopes<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     frame, echo_1, t, brain_mask, mask, weights, tes,
-    threshold=0.98, wx_float32=false, wy_float32=false
+    threshold=0.98, wx_float32=false, wy_float32=false, frame_sum=None
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn temporal_consistency<'py>(
@@ -146,8 +151,10 @@ pub fn temporal_consistency<'py>(
     threshold: f64,
     wx_float32: bool,
     wy_float32: bool,
+    frame_sum: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
     let frame = as_farray::<f32>(frame)?;
+    let frame_sum = optional_farray::<f32>(frame_sum)?;
     let echo_1 = as_farray::<f32>(echo_1)?;
     let brain_mask = as_farray::<bool>(brain_mask)?;
     let mask = as_farray::<bool>(mask)?;
@@ -160,10 +167,11 @@ pub fn temporal_consistency<'py>(
         || brain_mask.shape() != spatial
         || mask.shape() != spatial
         || weights.shape() != frame.shape()
+        || frame_sum.as_ref().is_some_and(|s| s.shape() != spatial)
     {
         return Err(PyValueError::new_err(
-            "frame, echo_1, brain_mask, mask and weights must have the same spatial shape, \
-             and weights the same shape as frame",
+            "frame, echo_1, brain_mask, mask, weights and frame_sum must have the same spatial \
+             shape, and weights the same shape as frame",
         ));
     }
     if tes.len() != frame.shape()[3] {
@@ -185,7 +193,45 @@ pub fn temporal_consistency<'py>(
             wx_f32: wx_float32,
             wy_f32: wy_float32,
         },
+        frame_sum: frame_sum.as_ref().map(data).transpose()?,
     };
     py.detach(|| fieldmap::temporal_consistency(&mut corrected, &inputs))?;
     to_farray(py, corrected, &shape)
+}
+
+/// Sum the frames of a 4D array in float32, in frame order.
+///
+/// Adds the frames one at a time starting from frame 0, which is the sum
+/// :func:`temporal_consistency` forms when every frame joins the group, so
+/// passing the result as its `frame_sum` leaves its output unchanged.
+///
+/// Parameters
+/// ----------
+/// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+///     Frames to add. Pass a Fortran-ordered array to avoid a copy.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float32, shape (nx, ny, nz)
+///     The sum over frames.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `echo_1` is not 4D or has no frames.
+#[pyfunction]
+pub fn sum_frames<'py>(
+    py: Python<'py>,
+    echo_1: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let echo_1 = as_farray::<f32>(echo_1)?;
+    require_ndim(echo_1.shape(), 4, "echo_1")?;
+    if echo_1.shape()[3] == 0 {
+        return Err(PyValueError::new_err("echo_1 must have at least one frame"));
+    }
+    let shape = echo_1.shape()[..3].to_vec();
+    let n_voxels = shape.iter().product();
+    let values = data(&echo_1)?;
+    let total = py.detach(|| fieldmap::sum_frames(values, n_voxels));
+    to_farray(py, total, &shape)
 }

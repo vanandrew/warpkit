@@ -32,6 +32,7 @@ from ._core import (
     romeo_unwrap3d,
     romeo_unwrap4d,
     romeo_voxelquality,
+    sum_frames,
     temporal_consistency,
 )
 from .concurrency import run_executor
@@ -675,6 +676,7 @@ def check_temporal_consistency_corr(
     masks: npt.NDArray,
     threshold: float = 0.98,
     echo_1_frames: npt.NDArray | None = None,
+    echo_1_sum: npt.NDArray | None = None,
 ):
     """Make one frame's unwrapping solution temporally consistent.
 
@@ -718,6 +720,12 @@ def check_temporal_consistency_corr(
     echo_1_frames : numpy.ndarray or None, default None
         Ignored. Accepted for backwards compatibility: it was a frame-major
         copy of ``unwrapped_echo_1`` that sped up the voxelwise average.
+    echo_1_sum : numpy.ndarray or None, default None
+        ``warpkit._core.sum_frames(unwrapped_echo_1)``, shape ``(x, y, z)``.
+        Optional: when every frame correlates with frame ``t``, the voxelwise
+        average is taken from it instead of adding up every frame again,
+        with the same result. Compute it once when calling this for many
+        frames.
     """
     del echo_1_frames  # accepted for backwards compatibility; no longer needed
     logging.info(f"Computing temporal consistency check for frame: {t}")
@@ -740,6 +748,7 @@ def check_temporal_consistency_corr(
         weights,
         tes,
         threshold=threshold,
+        frame_sum=echo_1_sum,
         **_regression_precision(weights, tes, frame),
     )
 
@@ -1254,11 +1263,18 @@ def unwrap_phases(
         # while others still read it. Fortran order keeps each frame
         # contiguous and is what the compiled check reads without a copy.
         unwrapped_echo_1 = np.asfortranarray(unwrapped[..., 0, :])
+        # When a frame correlates with every frame (the usual case in a
+        # quiescent run), its average is this sum over all frames: add it up
+        # once rather than once per frame.
+        echo_1_sum = sum_frames(unwrapped_echo_1)
+
+        def check_frame(*args):
+            return check_temporal_consistency_corr(*args, echo_1_sum=echo_1_sum)
 
         run_executor(
             ncpus=n_cpus,
             type="thread",
-            fn=check_temporal_consistency_corr,
+            fn=check_frame,
             iterator=temporal_consistency_iterator(
                 unwrapped, unwrapped_echo_1, tes, mag, frames, new_masks
             ),

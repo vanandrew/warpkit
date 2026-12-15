@@ -146,6 +146,26 @@ pub struct TemporalFrame<'a> {
     /// Minimum correlation for a frame to join the average.
     pub threshold: f32,
     pub precision: Precision,
+    /// Optionally, the sum of every frame of `echo_1`, `(n_voxels,)`, added
+    /// in float32 in frame order starting from frame 0 (see
+    /// [`sum_frames`]). Used in place of the group sum when every frame
+    /// joins the group, which gives the same bits without adding the frames
+    /// again for each frame.
+    pub frame_sum: Option<&'a [f32]>,
+}
+
+/// The sum of every frame of `echo_1` (`(n_voxels, n_frames)`), added in
+/// float32 in frame order starting from frame 0: the group sum
+/// [`temporal_consistency`] forms when every frame joins the group.
+pub fn sum_frames(echo_1: &[f32], n_voxels: usize) -> Vec<f32> {
+    let mut frames = echo_1.chunks_exact(n_voxels.max(1));
+    let mut total = frames.next().map(<[f32]>::to_vec).unwrap_or_default();
+    for frame in frames {
+        for (sum, &value) in total.iter_mut().zip(frame) {
+            *sum += value;
+        }
+    }
+    total
 }
 
 /// Pearson correlation of frame `t` with every frame over `voxels`.
@@ -211,8 +231,12 @@ pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Re
             "echo_1 does not match the other arrays' shape".into(),
         ));
     }
-    if inputs.t >= inputs.echo_1.len() / n_voxels {
+    let n_frames = inputs.echo_1.len() / n_voxels;
+    if inputs.t >= n_frames {
         return Err(Error::Value("t is out of range".into()));
+    }
+    if let Some(all) = inputs.frame_sum {
+        check_volumes(all.len(), n_voxels, 1, "frame_sum")?;
     }
     check_volumes(inputs.brain_mask.len(), n_voxels, 1, "brain_mask")?;
     check_volumes(frame.len(), n_voxels, n_echoes, "frame")?;
@@ -230,13 +254,20 @@ pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Re
         .collect();
     if let Some((&first, rest)) = selected.split_first() {
         let volume = |f: usize| &inputs.echo_1[f * n_voxels..(f + 1) * n_voxels];
-        let mut total: Vec<f32> = masked.iter().map(|&v| volume(first)[v]).collect();
-        for &f in rest {
-            let data = volume(f);
-            for (sum, &v) in total.iter_mut().zip(&masked) {
-                *sum += data[v];
+        let total: Vec<f32> = match inputs.frame_sum {
+            // every frame is in the group: the same sum, already added up
+            Some(all) if selected.len() == n_frames => masked.iter().map(|&v| all[v]).collect(),
+            _ => {
+                let mut total: Vec<f32> = masked.iter().map(|&v| volume(first)[v]).collect();
+                for &f in rest {
+                    let data = volume(f);
+                    for (sum, &v) in total.iter_mut().zip(&masked) {
+                        *sum += data[v];
+                    }
+                }
+                total
             }
-        }
+        };
         let count = selected.len() as f64;
         let step = TWO_PI as f32;
         for (&sum, &v) in total.iter().zip(&masked) {
@@ -307,8 +338,17 @@ mod tests {
             tes: &[1.0, 2.0],
             threshold: -2.0,
             precision: F64,
+            frame_sum: None,
         };
+        let mut with_sum = frame.clone();
+        let all = sum_frames(&echo_1, 4);
+        let summed = TemporalFrame {
+            frame_sum: Some(&all),
+            ..inputs
+        };
+        temporal_consistency(&mut with_sum, &summed).unwrap();
         temporal_consistency(&mut frame, &inputs).unwrap();
+        assert_eq!(frame, with_sum);
         let expected = [1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0];
         for (got, want) in frame.iter().zip(expected) {
             assert!((got - want).abs() < 1e-5, "{frame:?}");

@@ -572,21 +572,53 @@ def _temporal_data(n_echoes, mag_dtype, seed=0):
 
 @pytest.mark.parametrize("n_echoes", [2, 3, 5])
 @pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
-def test_temporal_consistency_matches_numpy_reference(n_echoes, mag_dtype):
+@pytest.mark.parametrize("threshold", [0.98, -1.0])
+@pytest.mark.parametrize("with_sum", [False, True])
+def test_temporal_consistency_matches_numpy_reference(
+    n_echoes, mag_dtype, threshold, with_sum
+):
     """The compiled check makes the same corrections as the numpy code it
-    replaced, bit for bit, for integer and float magnitudes."""
+    replaced, bit for bit, for integer and float magnitudes, whether frames
+    are grouped partly (0.98) or all together (-1, where a precomputed sum
+    over every frame stands in for the group sum)."""
+    from warpkit._core import sum_frames
     from warpkit.unwrap import check_temporal_consistency_corr
 
     unwrapped, tes, mag, masks = _temporal_data(n_echoes, mag_dtype)
     expected = unwrapped.copy()
     echo_1 = unwrapped[..., 0, :].copy()
+    echo_1_f = np.asfortranarray(echo_1)
+    echo_1_sum = sum_frames(echo_1_f) if with_sum else None
     for t in range(unwrapped.shape[-1]):
-        _temporal_reference(expected, echo_1, tes, mag, t, masks, 0.98)
+        _temporal_reference(expected, echo_1, tes, mag, t, masks, threshold)
         check_temporal_consistency_corr(
-            unwrapped, np.asfortranarray(echo_1), tes, mag, t, t, masks
+            unwrapped,
+            echo_1_f,
+            tes,
+            mag,
+            t,
+            t,
+            masks,
+            threshold=threshold,
+            echo_1_sum=echo_1_sum,
         )
     assert not np.array_equal(expected, _temporal_data(n_echoes, mag_dtype)[0])
     np.testing.assert_array_equal(unwrapped, expected)
+
+
+def test_sum_frames_adds_frames_in_order():
+    from warpkit._core import sum_frames
+
+    rng = np.random.default_rng(4)
+    data = rng.normal(0.0, 50.0, (4, 3, 2, 9)).astype(np.float32)
+    expected = data[..., 0].copy()
+    for f in range(1, data.shape[-1]):
+        expected += data[..., f]
+    np.testing.assert_array_equal(sum_frames(data), expected)
+    with pytest.raises(ValueError, match="must be 4D"):
+        sum_frames(data[..., 0])
+    with pytest.raises(ValueError, match="at least one frame"):
+        sum_frames(data[..., :0])
 
 
 @pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7])
@@ -662,6 +694,10 @@ def test_temporal_consistency_rejects_bad_arguments():
         temporal_consistency(frame, echo_1, 0, mask[:1], mask, weights, np.ones(3))
     with pytest.raises(ValueError, match="one entry per echo"):
         temporal_consistency(frame, echo_1, 0, mask, mask, weights, np.ones(2))
+    with pytest.raises(ValueError, match="same spatial"):
+        temporal_consistency(
+            frame, echo_1, 0, mask, mask, weights, np.ones(3), frame_sum=np.ones(2)
+        )
 
 
 def test_rank_k_reconstruction_matches_svd():
