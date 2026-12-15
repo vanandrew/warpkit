@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 from nibabel.orientations import axcodes2ornt, io_orientation, ornt_transform
 from numpy.testing import assert_allclose
+
 from warpkit.utilities import (
     AXIS_MAP,
     displacement_map_to_field,
@@ -119,7 +120,7 @@ def _corrected(
     fmap: nib.Nifti1Image, moving: nib.Nifti1Image, ped: str
 ) -> nib.Nifti1Image:
     """Full correction pipeline: reconstruct the displacement map (with the
-    C++ inversion) then apply it to ``moving`` — exactly what medic + apply-warp
+    Rust inversion) then apply it to ``moving`` — exactly what medic + apply-warp
     do, minus the ROMEO unwrap (which is per-voxel and orientation-agnostic)."""
     dmaps, _ = reconstruct_displacement_and_field_maps(fmap, _TRT, ped)
     field = displacement_map_to_field(dmaps, axis=ped, format="itk", frame=0)

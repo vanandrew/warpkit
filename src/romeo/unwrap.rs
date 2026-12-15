@@ -1,0 +1,140 @@
+use std::f32::consts::TAU;
+
+use super::Dims;
+use super::algorithm::GrowRegion;
+use super::utility::unwrap_voxel;
+use super::weights::{WeightInputs, calculate_weights_romeo};
+use crate::error::{Error, Result};
+
+/// Julia Statistics.median: for an even count, the mean of the two middle
+/// values. Selection rather than a full sort.
+fn median_in_place(xs: &mut [f32]) -> f32 {
+    let len = xs.len();
+    let mid = len / 2;
+    let (left, &mut upper, _) = xs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if len % 2 == 1 {
+        return upper;
+    }
+    // the left partition's max is the other middle value
+    let lower = left.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (upper + lower) / 2.0
+}
+
+/// Subtract 2π * median(round(wrapped[mask & finite] / 2π)) from every
+/// voxel: the `correctglobal` branch of `unwrap!` in ROMEO.jl
+/// src/unwrapping.jl.
+fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
+    let mut rounded: Vec<f32> = wrapped
+        .iter()
+        .enumerate()
+        .filter(|&(i, w)| mask.is_none_or(|m| m[i]) && w.is_finite())
+        .map(|(_, w)| (w / TAU).round())
+        .collect();
+    if rounded.is_empty() {
+        return;
+    }
+    let shift = TAU * median_in_place(&mut rounded);
+    for w in wrapped.iter_mut() {
+        *w -= shift;
+    }
+}
+
+/// Options for [`unwrap_3d`].
+#[derive(Clone, Copy)]
+pub struct Unwrap3dOptions<'a> {
+    pub mag: Option<&'a [f32]>,
+    pub mask: Option<&'a [bool]>,
+    /// Apply the global 2π shift after growing.
+    pub correct_global: bool,
+    pub maxseeds: i64,
+    pub wrap_addition: f32,
+    /// Second echo and the echo times (of the volume, then `phase2`). Feeds
+    /// the phase-gradient-coherence weight and the multi-echo seed
+    /// correction; only the 4D path sets it.
+    pub phase2: Option<(&'a [f32], f32, f32)>,
+}
+
+/// 3D ROMEO unwrap of `wrapped`, in place: a port of
+/// `unwrap!(::AbstractArray{T,3}; ...)` in ROMEO.jl src/unwrapping.jl with
+/// the `:romeo` weights.
+pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Result<()> {
+    let inputs = WeightInputs {
+        mag: opts.mag,
+        phase2: opts.phase2.map(|(p2, te1, te2)| (p2, [te1, te2])),
+        mask: opts.mask,
+    };
+    let weights = calculate_weights_romeo(wrapped, dims, inputs);
+
+    // Julia: @assert sum(weights) != 0 "Unwrap-weights are all zero!"
+    if weights.iter().all(|&w| w == 0) {
+        return Err(Error::Runtime(
+            "unwrap_3d: all edge weights are zero".into(),
+        ));
+    }
+
+    let mut visited = vec![0u8; dims.len()];
+    GrowRegion {
+        wrapped: &mut *wrapped,
+        strides: [1, dims.nx, dims.nx * dims.ny],
+        weights: &weights,
+        visited: &mut visited,
+        wrap_addition: opts.wrap_addition,
+        phase2: opts.phase2,
+    }
+    .run(opts.maxseeds);
+
+    if opts.correct_global {
+        apply_correct_global(wrapped, opts.mask);
+    }
+    Ok(())
+}
+
+/// Multi-echo ROMEO unwrap of `wrapped` (nx, ny, nz, ne), in place: a port
+/// of `unwrap!(::AbstractArray{T,4}; TEs, ...)` in ROMEO.jl
+/// src/unwrapping.jl with the default template (the first echo), minus the
+/// `individual` and `temporal_uncertain_unwrapping` branches.
+///
+/// 1. Unwrap the first echo spatially, with the second echo as `phase2`.
+/// 2. Unwrap each later echo e voxel by voxel against echo e - 1, scaled by
+///    tes[e] / tes[e - 1].
+///
+/// Only the first echo of `mag4d` is used.
+#[allow(clippy::too_many_arguments)]
+pub fn unwrap_4d(
+    wrapped: &mut [f32],
+    dims: Dims,
+    ne: usize,
+    tes: &[f32],
+    mag4d: Option<&[f32]>,
+    mask: Option<&[bool]>,
+    correct_global: bool,
+    maxseeds: i64,
+) -> Result<()> {
+    if ne < 2 {
+        return Err(Error::Value("unwrap_4d: need at least 2 echoes".into()));
+    }
+    let vol = dims.len();
+
+    {
+        let (first, rest) = wrapped.split_at_mut(vol);
+        let opts = Unwrap3dOptions {
+            mag: mag4d.map(|m| &m[..vol]),
+            mask,
+            correct_global,
+            maxseeds,
+            wrap_addition: 0.0,
+            phase2: Some((&rest[..vol], tes[0], tes[1])),
+        };
+        unwrap_3d(first, dims, opts)?;
+    }
+
+    for e in 1..ne {
+        let ratio = tes[e] / tes[e - 1];
+        let (done, rest) = wrapped.split_at_mut(e * vol);
+        let reference = &done[(e - 1) * vol..];
+        for (value, &r) in rest[..vol].iter_mut().zip(reference) {
+            *value = unwrap_voxel(*value, r * ratio);
+        }
+    }
+    Ok(())
+}

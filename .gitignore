@@ -154,3 +154,6 @@ warpkit/share/
 
 # macOS
 .DS_Store
+
+# Rust build output
+/target/

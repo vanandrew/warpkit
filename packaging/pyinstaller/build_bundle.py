@@ -105,13 +105,13 @@ def write_readme(bundle: Path, version: str, target: str) -> None:
 def write_licenses(bundle: Path) -> None:
     # Bundle warpkit's own LICENSE plus the upstream ROMEO MIT notice. The
     # ROMEO notice is required: the wk-* binaries link in compiled code derived
-    # from include/romeo/, which the MIT terms require we ship the notice with.
+    # from src/romeo/, which the MIT terms require we ship the notice with.
     repo_root = Path(__file__).resolve().parents[2]
     licenses_dir = bundle / "LICENSES"
     licenses_dir.mkdir(exist_ok=True)
     shutil.copy2(repo_root / "LICENSE", licenses_dir / "warpkit.LICENSE")
     shutil.copy2(
-        repo_root / "include" / "romeo" / "LICENSE",
+        repo_root / "src" / "romeo" / "LICENSE",
         licenses_dir / "ROMEO.LICENSE",
     )
 

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from scipy.ndimage import binary_fill_holes, generate_binary_structure
+
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -261,7 +262,7 @@ def test_displacement_map_to_field_inserts_along_axis():
 
 
 # ---------------------------------------------------------------------------
-# displacement field / map inversion (exercises the C++ path)
+# displacement field / map inversion (exercises the Rust path)
 # ---------------------------------------------------------------------------
 
 
@@ -311,7 +312,7 @@ def test_invert_displacement_maps_parallel_matches_serial():
 
 
 def test_cpp_inverters_leave_input_unchanged():
-    """The C++ inverters return a new array instead of writing into the input."""
+    """The Rust inverters return a new array instead of writing into the input."""
     from warpkit import invert_displacement_field as invert_field_cpp
     from warpkit import invert_displacement_map as invert_map_cpp
 
@@ -885,7 +886,7 @@ def _linear_field_image(
 def test_compute_jacobian_determinant_cpp_uses_voxel_size():
     """Regression: derivatives must be per mm, not per voxel. On a 2 mm grid,
     u_x = 0.1 * x (mm) has Jacobian 1.1; per-voxel differencing gave 1.2."""
-    from warpkit.warpkit_cpp import (
+    from warpkit._core import (
         compute_jacobian_determinant as compute_jacobian_determinant_cpp,
     )
 

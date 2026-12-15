@@ -2,6 +2,7 @@ import threading
 
 import numpy as np
 import pytest
+
 from warpkit.concurrency import DummyExecutor, run_executor
 
 

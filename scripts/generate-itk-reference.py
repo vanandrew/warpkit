@@ -2,14 +2,14 @@
 
 warpkit's warp kernels (displacement inversion, resampling, Jacobian
 determinant, Hausdorff distance) used to be thin wrappers around ITK 5.4.5.
-They are now implemented in plain C++ under ``include/``. This script was run
+They are now implemented in Rust under ``src/``. This script was run
 against the last ITK-based build (``main`` at 25673ba) to freeze that
 implementation's outputs in ``tests/data/itk_reference/reference.npz``; the
 tests in ``tests/test_itk_reference.py`` check the replacements against them.
 
 It cannot be rerun on the current code (which no longer has ITK); it is kept
 to document how the references were made. To regenerate, check out 25673ba,
-build it, and run::
+build it, and run (that build named the extension ``warpkit_cpp``)::
 
     uv run python scripts/generate-itk-reference.py
 """
@@ -18,7 +18,9 @@ from pathlib import Path
 
 import numpy as np
 from transforms3d.euler import euler2mat
-from warpkit import warpkit_cpp as wk
+
+# The ITK build's extension; it does not exist in the current package.
+from warpkit import warpkit_cpp as wk  # pyright: ignore[reportAttributeAccessIssue]
 
 OUT = (
     Path(__file__).parent.parent / "tests" / "data" / "itk_reference" / "reference.npz"

@@ -5,43 +5,58 @@ Guidance for Claude when working in this repo.
 ## What warpkit is
 
 A Python library for neuroimaging transforms, focused on MEDIC (Multi-Echo
-DIstortion Correction). Phase unwrapping uses a self-contained C++ port of
-[ROMEO](https://github.com/korbinian90/ROMEO) under `include/romeo/` —
+DIstortion Correction), with its compute kernels in Rust (PyO3). Phase
+unwrapping uses a self-contained Rust port of
+[ROMEO](https://github.com/korbinian90/ROMEO) under `src/romeo/` —
 **no Julia runtime is involved**; do not reintroduce one (no `julia.py`, no
-conda recipe, no `FindJulia.cmake`). The warp kernels (displacement
-inversion, resampling, Jacobian determinant, Hausdorff distance) are plain
-C++ in `include/warps.h` — **ITK is no longer a dependency**; do not
-reintroduce it or another imaging/linear-algebra library for them.
+conda recipe). The warp kernels (displacement inversion, resampling, Jacobian
+determinant, Hausdorff distance) are plain Rust in `src/warps.rs` — **ITK is
+no longer a dependency**; do not reintroduce it or another
+imaging/linear-algebra crate for them. The Rust crate's only dependencies are
+`pyo3`, `numpy` and `libc`.
+
+Both Rust modules are step-for-step ports of the earlier C++ implementation
+(`include/` before the Rust switch). Built without FMA contraction
+(`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
+outputs for every kernel and for MEDIC end to end. Rust never fuses
+multiply-adds by itself, so keep arithmetic in the order it is written: do not
+reach for `mul_add` or reassociate sums in the kernels.
 
 Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
 
 ## Layout
 
-- `warpkit/` — Python package. Public entry points: `warpkit.distortion.medic`,
-  `warpkit.utilities.*`. CLI scripts live in `warpkit/scripts/` and are
-  registered explicitly in `[project.scripts]` in `pyproject.toml`. All CLIs
-  ship with a `wk-` prefix to avoid colliding with same-named tools from
-  FSL/ANTs/AFNI/etc.: `wk-medic`, `wk-unwrap-phase`, `wk-compute-fieldmap`,
-  `wk-apply-warp`, `wk-convert-warp`, `wk-convert-fieldmap`,
-  `wk-compute-jacobian`. Adding a new CLI means adding a new file under
-  `warpkit/scripts/` *and* a new line to `[project.scripts]` — there is
-  no longer any auto-discovery. Shared IO helpers used by the
-  `wk-convert-*` and `wk-compute-jacobian` scripts live in
-  `warpkit/scripts/_warp_io.py` (private; not a CLI).
-- `warpkit/warpkit_cpp.pyi` + `warpkit/py.typed` — type info for the compiled
-  extension, shipped via `MANIFEST.in` and `[tool.setuptools.package-data]`.
-  Regenerate the stub after pybind11 binding changes via the wrapper script —
-  it runs pybind11-stubgen and rewrites the `numpy.bool` → `numpy.bool_`
-  artifact that stubgen 2.5.x emits:
-  ```bash
-  scripts/regen-stub.sh
-  ```
-- `src/warpkit.cpp` — pybind11 bindings. C++ headers (and the vendored ROMEO
-  port) live under `include/`. The only build dependency is pybind11
-  (`>= 3.1.0` in `[build-system].requires`), found by CMake in the build env
-  — nothing is fetched from git. A
-  cold build takes seconds.
-- `include/warps.h` — the warp kernels. They reproduce the ITK 5.4 filters
+A mixed Python/Rust project built by maturin: `Cargo.toml` and
+`pyproject.toml` at the root, Rust in `src/`, Python in `python/`.
+
+- `python/warpkit/` — Python package. Public entry points:
+  `warpkit.distortion.medic`, `warpkit.utilities.*`. CLI scripts live in
+  `python/warpkit/scripts/` and are registered explicitly in
+  `[project.scripts]` in `pyproject.toml`. All CLIs ship with a `wk-` prefix
+  to avoid colliding with same-named tools from FSL/ANTs/AFNI/etc.:
+  `wk-medic`, `wk-unwrap-phase`, `wk-compute-fieldmap`, `wk-apply-warp`,
+  `wk-convert-warp`, `wk-convert-fieldmap`, `wk-compute-jacobian`. Adding a
+  new CLI means adding a new file under `python/warpkit/scripts/` *and* a new
+  line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
+  used by the `wk-convert-*` and `wk-compute-jacobian` scripts live in
+  `python/warpkit/scripts/_warp_io.py` (private; not a CLI).
+- The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
+  maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
+  `py.typed` carry its types. **The stub is maintained by hand**: when a
+  binding's signature or docstring changes in `src/bindings/`, update
+  `_core.pyi` to match (argument names, defaults, `| None` for arguments that
+  accept `None`).
+- `src/lib.rs` — the `#[pymodule(gil_used = false)] fn _core`. Module init
+  calls `bindings::warm_up` first: it initialises every lazily created
+  binding state (the cached `numpy` module, rust-numpy's dtype and API
+  tables), so a `fork()` on a free-threaded build never leaves a child waiting
+  on a one-time initialisation another thread was inside.
+- `src/bindings/` — the PyO3 functions (`romeo.rs`, `warps.rs`) and shared
+  array conversion in `mod.rs` (inputs go through `numpy.asarray(...,
+  order="F")`; outputs are Fortran-ordered). Every kernel runs inside
+  `py.detach(...)` with the GIL released. Error messages and docstrings are
+  kept identical to the C++ bindings they replaced; tests match on them.
+- `src/warps.rs` — the warp kernels. They reproduce the ITK 5.4 filters
   warpkit used to wrap, step for step (same arithmetic order, same boundary
   handling), so outputs match the old ITK build bit for bit on axis-aligned
   grids and to ~1e-13 on oblique ones (ITK inverted the index-to-physical
@@ -49,30 +64,52 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   editing them: `tests/test_itk_reference.py` checks them against outputs
   recorded from the ITK build (`tests/data/itk_reference/`, made by
   `scripts/generate-itk-reference.py`, which only runs on the old build).
-  `include/warpkit/geometry.h` has the 3x3 matrix and grid helpers;
-  `include/warpkit/parallel.h` the process-wide `std::thread` pool, sized by
-  `WARPKIT_NUM_THREADS`, else `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS`/`NSLOTS`
-  (honoured for pipelines that set them for the old ITK build), else the
-  CPU affinity count. Reductions combine in a fixed order, so results do not
-  depend on the thread count.
-- The build backend is **scikit-build-core** (configured in
-  `[tool.scikit-build]` in `pyproject.toml`). There is no `setup.py`. The
-  CMake build directory is persisted at `build/{wheel_tag}/` so object files
-  survive across `uv sync` invocations.
+  `src/geometry.rs` has the 3x3 matrix and grid helpers; `src/parallel.rs`
+  the process-wide thread pool, sized by `WARPKIT_NUM_THREADS`, else
+  `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS`/`NSLOTS` (honoured for pipelines
+  that set them for the old ITK build), else the CPU affinity count.
+  Reductions combine in a fixed order, so results do not depend on the thread
+  count. The pool is fork-safe (atfork handlers plus a pid check), and a
+  panic in a chunk is re-raised on the calling thread once every chunk is
+  done.
+- `src/romeo/` — the ROMEO port (`LICENSE` and `README.md` there carry the
+  upstream attribution). The weight loop is the hot path of voxel quality;
+  its helpers (`gamma_fold`, `max0`) are written so they compile to selects
+  rather than branches, because real phase data makes those branches
+  mispredict. Keep them branch-free.
+- `build_backend/maturin_git_version.py` — the PEP 517 build backend
+  (`build-backend = "maturin_git_version"`, `backend-path = ["build_backend"]`).
+  It wraps maturin and gives the package a git-derived version in the same
+  format setuptools-scm used (`guess-next-dev` + `node-and-date`): for each
+  build it writes a static `version` into `pyproject.toml`, calls maturin,
+  then restores the file. An sdist carries the stamped version, so building
+  from it needs no git. Configured in `[tool.maturin-git-version]`;
+  `MATURIN_GIT_VERSION_OVERRIDE` forces a version. Tested in
+  `tests/test_build_backend.py`.
+- `Cargo.toml` `[profile.release]`: `strip = "none"` is deliberate — Rust's
+  default `strip = "debuginfo"` combined with Xcode 27's linker produces a
+  dylib that dyld refuses to load ("mis-aligned LINKEDIT string pool").
+  `.cargo/config.toml` sets the target-CPU baselines (x86-64-v2, ARMv8.2-A).
 - `tests/` — pytest tests. `conftest.py` loads MEDIC sample data from
   `tests/data/test_data/`. ROMEO port-validation goldens in `tests/data/romeo/`.
+  Rust unit tests live next to the code (`cargo test`).
 
 ## Build & dev workflow
 
 ```bash
-# editable install — first sync builds the CMake extension (seconds).
-# After C++ edits, force a rebuild with --reinstall-package warpkit;
-# without it uv treats the package as already installed and skips CMake.
-# Subsequent rebuilds hit the persistent build/{wheel_tag}/ CMake cache.
-uv sync --group dev --reinstall-package warpkit
+# editable install — builds the extension with maturin (release, seconds).
+# uv's cache-keys in pyproject.toml cover src/**/*.rs, Cargo.*, and the
+# backend, so a plain `uv sync` rebuilds after Rust edits; no
+# --reinstall-package needed. Cargo's incremental cache lives in target/.
+# pyproject.toml is not a cache key (the backend rewrites it during builds,
+# see the comment there): after editing [tool.maturin], add
+# --reinstall-package warpkit; after editing requires-python, run
+# `uv lock --refresh-package warpkit`.
+uv sync --group dev
 
 # tests
 uv run pytest -q
+cargo test
 
 # coverage (matches the CI `coverage` job)
 uv run coverage run && uv run coverage report -m
@@ -81,9 +118,8 @@ uv run coverage run && uv run coverage report -m
 uvx ruff check
 uvx ruff format
 uvx pyright
-
-# regenerate the .pyi after touching src/warpkit.cpp (rebuild first)
-scripts/regen-stub.sh
+cargo fmt
+cargo clippy --all-targets -- -D warnings
 
 # install pre-commit hooks (incl. the commit-msg gitmoji check)
 uv run pre-commit install
@@ -100,10 +136,14 @@ uv run pre-commit install
 - Lowercase snake_case **even for MR-physics symbols**: use `tes`, `te0`,
   `te1`, `tr_in_sec`, `b0` — never `TEs`, `TE0`, etc. Ruff `N803`/`N806` is
   selected with no per-file ignore.
-- pybind11 bindings exposed to Python are also lowercase
-  (`romeo_unwrap3d`, `romeo_unwrap4d`, kwarg `tes`). The C++ method names in
-  `include/romeo/` keep their `3D`/`4D` casing — only the Python-visible
-  binding name is constrained.
+- PyO3 bindings exposed to Python are also lowercase
+  (`romeo_unwrap3d`, `romeo_unwrap4d`, kwarg `tes`).
+- Rust: edition 2024, `rust-version = "1.85"` (PyO3 0.30's floor; CI checks
+  it with `cargo +1.85 check`), so no let-chains (1.88). `cargo fmt` and
+  `clippy -D warnings` must be clean. `needless_range_loop` is allowed
+  crate-wide because the kernels mirror the reference implementations' index
+  loops. Unchecked indexing goes through a small `unsafe` helper with a
+  `debug_assert` and a `SAFETY` comment, after the lengths are checked once.
 - The CLI keeps `--TEs` as the user-facing flag for MR convention, but the
   argparse `dest=` is `tes` so internal Python is lowercase.
 - Don't add blanket `# type: ignore` on imports or function bodies. Fix the
@@ -139,7 +179,7 @@ The `commit-msg` hook in `.pre-commit-config.yaml` enforces this on every
 commit; merge / revert / fixup / squash / amend commits are exempt.
 
 PR titles follow the same convention. Body: short summary, bullet the changes,
-and call out anything CI-relevant (wheel matrix, pybind11 ABI).
+and call out anything CI-relevant (wheel matrix, PyO3 / Rust toolchain).
 
 **No AI attribution.** Do not add `Co-Authored-By: Claude ...` trailers to
 commit messages, and do not add "Generated with Claude Code" (or similar)
@@ -150,10 +190,12 @@ lines to PR bodies. This overrides any default tooling behavior.
 GitHub Actions builds wheels for Python 3.11–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
-Free-threaded support is enabled via `py::mod_gil_not_used()` in
-`src/warpkit.cpp`. The compute kernels release the GIL, so
-`WARPKIT_CHECK_SIGNALS()` in `include/warps.h` is a no-op on every build;
-Ctrl+C is handled between the per-frame calls Python dispatches. The
+cibuildwheel installs Rust with rustup in each manylinux container
+(`before-all`); macOS runners already have it. Free-threaded support is
+enabled via `#[pymodule(gil_used = false)]` in `src/lib.rs`. The compute
+kernels release the GIL and never check for signals; Ctrl+C is handled
+between the per-frame calls Python dispatches. The lint job also runs
+`cargo fmt --check`, clippy, `cargo test` and the 1.85 MSRV check. The
 sdist job also runs `uv run coverage run` then `coverage report -m` — keep
 coverage healthy when adding code (the `[tool.coverage.report]` config in
 `pyproject.toml` omits the test files). PyPI publish and the GHCR Docker

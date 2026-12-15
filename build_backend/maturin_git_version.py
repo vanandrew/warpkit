@@ -1,0 +1,273 @@
+"""A PEP 517 build backend: maturin, with the version taken from git tags.
+
+maturin reads the package version from ``[project] version`` in
+pyproject.toml, or from Cargo.toml when ``version`` is listed in
+``[project] dynamic``. It has no hook for computing one. This backend wraps
+maturin's own: before each build it computes a version from ``git describe``,
+writes it into pyproject.toml as a static ``version`` (dropping ``"version"``
+from ``dynamic``), runs maturin, and restores the file. The stamped file is
+what goes into an sdist, so a build from the sdist (where there is no git
+repository) finds a static version and passes straight through to maturin.
+
+Usage, in pyproject.toml::
+
+    [build-system]
+    requires = ["maturin >= 1.16, < 2"]
+    build-backend = "maturin_git_version"
+    backend-path = ["build_backend"]
+
+    [project]
+    dynamic = ["version"]
+
+    [tool.maturin]
+    # ship this module in the sdist so the sdist can build itself
+    include = [{ path = "build_backend/*.py", format = "sdist" }]
+
+    [tool.maturin-git-version]
+    tag-prefix = "v"            # default; tags look like v1.2.3
+    fallback-version = "0.0.0"  # no git, no tags reachable: this
+
+The version scheme is setuptools-scm's default (``guess-next-dev`` with
+``node-and-date``), so tagged releases get the same versions as they did
+under setuptools-scm (dev builds may abbreviate the commit hash differently):
+
+- on a tag, clean tree: the tag (``v1.7.0`` -> ``1.7.0``)
+- N commits past a tag: the tag with its last number bumped, ``.devN``, and
+  the commit: ``1.7.1.dev3+gabc1234``
+- uncommitted changes to tracked files: ``.dYYYYMMDD`` appended to the local
+  part, and the dev form even on the tag: ``1.7.1.dev0+gabc1234.d20261215``
+- no tag reachable: the fallback version, bumped, with ``.devN`` counting all
+  commits
+
+``MATURIN_GIT_VERSION_OVERRIDE`` in the environment replaces the computed
+version outright (e.g. to build from a tarball of the source tree).
+
+Stdlib only, so it adds nothing to the build requirements beyond maturin.
+"""
+
+from __future__ import annotations
+
+import datetime
+import os
+import re
+import subprocess
+import tomllib
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+OVERRIDE_ENV = "MATURIN_GIT_VERSION_OVERRIDE"
+PYPROJECT = Path("pyproject.toml")
+
+# PEP 440 public version, as tags carry it (after the prefix).
+_PUBLIC_VERSION = re.compile(
+    r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$", re.IGNORECASE
+)
+# Output of `git describe --tags --long --dirty --abbrev=...`.
+_DESCRIBE = re.compile(
+    r"^(?P<tag>.+)-(?P<distance>\d+)-g(?P<node>[0-9a-f]+)(?P<dirty>-dirty)?$"
+)
+
+
+# ---------------------------------------------------------------------------
+# Version computation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GitState:
+    """What the version is computed from."""
+
+    tag: str | None  # the tag's version, prefix stripped; None if no tag
+    distance: int  # commits since the tag (or since the root, without a tag)
+    node: str | None  # abbreviated commit hash; None outside a repository
+    dirty: bool  # tracked files modified
+
+
+def bump_last_number(version: str) -> str:
+    """Increment the last number in a version: 1.7.0 -> 1.7.1, 2.0rc1 -> 2.0rc2."""
+    match = re.search(r"(\d+)(?!.*\d)", version)
+    if match is None:
+        raise ValueError(f"version {version!r} has no number to bump")
+    start, end = match.span(1)
+    return f"{version[:start]}{int(match.group(1)) + 1}{version[end:]}"
+
+
+def render_version(
+    state: GitState, fallback: str, today: datetime.date | None = None
+) -> str:
+    """The PEP 440 version for a repository state (see the module docstring)."""
+    if state.node is None:
+        return fallback
+    if state.tag is not None and state.distance == 0 and not state.dirty:
+        return state.tag
+    base = bump_last_number(state.tag if state.tag is not None else fallback)
+    local = f"g{state.node}"
+    if state.dirty:
+        date = today or datetime.datetime.now(datetime.UTC).date()
+        local += f".d{date:%Y%m%d}"
+    return f"{base}.dev{state.distance}+{local}"
+
+
+def _git(root: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:  # git not installed
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def read_git_state(root: Path, tag_prefix: str) -> GitState:
+    """Describe the repository at `root`."""
+    if _git(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return GitState(tag=None, distance=0, node=None, dirty=False)
+    node = _git(root, "rev-parse", "--short", "HEAD")
+    if node is None:  # a repository with no commits yet
+        return GitState(tag=None, distance=0, node=None, dirty=False)
+    # `git status` refreshes the index first, so files that were only touched
+    # do not count as changed.
+    dirty = bool(_git(root, "status", "--porcelain", "--untracked-files=no"))
+    described = _git(
+        root, "describe", "--tags", "--long", "--dirty", "--match", f"{tag_prefix}*"
+    )
+    if described is not None:
+        match = _DESCRIBE.match(described)
+        if match is not None:
+            tag = match["tag"].removeprefix(tag_prefix)
+            if _PUBLIC_VERSION.match(tag):
+                return GitState(
+                    tag=tag,
+                    distance=int(match["distance"]),
+                    node=match["node"],
+                    dirty=dirty,
+                )
+    count = _git(root, "rev-list", "--count", "HEAD")
+    return GitState(tag=None, distance=int(count or 0), node=node, dirty=dirty)
+
+
+# ---------------------------------------------------------------------------
+# Stamping pyproject.toml
+# ---------------------------------------------------------------------------
+
+
+def stamp_version(text: str, version: str) -> str:
+    """Return pyproject.toml text with a static ``version`` in ``[project]``
+    and ``"version"`` removed from ``dynamic``.
+
+    Edits the text in place rather than re-serializing, so comments and
+    formatting survive into the sdist.
+    """
+    header = re.search(r"^\[project\][ \t]*$", text, re.MULTILINE)
+    if header is None:
+        raise ValueError("pyproject.toml has no [project] table")
+    next_table = re.search(r"^\[", text[header.end() :], re.MULTILINE)
+    end = header.end() + next_table.start() if next_table else len(text)
+    table = text[header.end() : end]
+
+    dynamic = re.search(
+        r"^dynamic[ \t]*=[ \t]*\[(?P<items>[^\]]*)\]", table, re.MULTILINE
+    )
+    if dynamic is None or not re.search(r"[\"']version[\"']", dynamic["items"]):
+        raise ValueError('[project] dynamic does not list "version"')
+    items = [
+        item.strip()
+        for item in dynamic["items"].split(",")
+        if item.strip() and item.strip().strip("\"'") != "version"
+    ]
+    new_dynamic = f"dynamic = [{', '.join(items)}]"
+    table = f"{table[: dynamic.start()]}{new_dynamic}{table[dynamic.end() :]}"
+    table = f'\nversion = "{version}"{table}'
+    return f"{text[: header.end()]}{table}{text[end:]}"
+
+
+def _config(pyproject: Mapping[str, Any]) -> tuple[str, str]:
+    config = pyproject.get("tool", {}).get("maturin-git-version", {})
+    return config.get("tag-prefix", "v"), config.get("fallback-version", "0.0.0")
+
+
+def compute_version(root: Path = Path()) -> str | None:
+    """The version to stamp, or None if pyproject.toml already has a static
+    one (as in an sdist)."""
+    pyproject = tomllib.loads((root / PYPROJECT).read_text(encoding="utf-8"))
+    if "version" not in pyproject.get("project", {}).get("dynamic", []):
+        return None
+    override = os.environ.get(OVERRIDE_ENV)
+    if override:
+        return override
+    tag_prefix, fallback = _config(pyproject)
+    return render_version(read_git_state(root, tag_prefix), fallback)
+
+
+@contextmanager
+def stamped_pyproject(root: Path = Path()) -> Iterator[str | None]:
+    """Stamp the version into pyproject.toml for the duration of a build.
+
+    The file gets back its original bytes *and* timestamps: installers decide
+    whether to rebuild from pyproject.toml's modification time (uv's
+    cache-keys do), so a restore that bumped it would make every build
+    trigger the next one.
+    """
+    version = compute_version(root)
+    if version is None:
+        yield None
+        return
+    path = root / PYPROJECT
+    original = path.read_bytes()
+    stat = path.stat()
+    path.write_text(stamp_version(original.decode("utf-8"), version), encoding="utf-8")
+    try:
+        yield version
+    finally:
+        path.write_bytes(original)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
+# ---------------------------------------------------------------------------
+# PEP 517 hooks: maturin's, each run with the version stamped
+# ---------------------------------------------------------------------------
+
+
+def _maturin_hook(name: str, stamp: bool) -> Callable[..., Any]:
+    """maturin's hook `name`, imported on first call (so this module imports
+    without maturin, e.g. for its tests), with the version stamped while it
+    runs if `stamp`."""
+
+    def hook(*args: Any, **kwargs: Any) -> Any:
+        # Present in the build environment only, not in the dev venv.
+        import maturin  # pyright: ignore[reportMissingImports]
+
+        if not stamp:
+            return getattr(maturin, name)(*args, **kwargs)
+        with stamped_pyproject():
+            return getattr(maturin, name)(*args, **kwargs)
+
+    hook.__name__ = name
+    return hook
+
+
+build_wheel = _maturin_hook("build_wheel", stamp=True)
+build_sdist = _maturin_hook("build_sdist", stamp=True)
+build_editable = _maturin_hook("build_editable", stamp=True)
+prepare_metadata_for_build_wheel = _maturin_hook(
+    "prepare_metadata_for_build_wheel", stamp=True
+)
+prepare_metadata_for_build_editable = _maturin_hook(
+    "prepare_metadata_for_build_editable", stamp=True
+)
+get_requires_for_build_wheel = _maturin_hook(
+    "get_requires_for_build_wheel", stamp=False
+)
+get_requires_for_build_sdist = _maturin_hook(
+    "get_requires_for_build_sdist", stamp=False
+)
+get_requires_for_build_editable = _maturin_hook(
+    "get_requires_for_build_editable", stamp=False
+)

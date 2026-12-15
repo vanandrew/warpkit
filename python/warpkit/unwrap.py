@@ -1,7 +1,7 @@
 """Multi-echo phase unwrapping and field map estimation for MEDIC.
 
 This module unwraps multi-echo EPI phase frame by frame with ROMEO (via the
-compiled ``warpkit.warpkit_cpp`` bindings), removes the per-voxel phase offset
+compiled ``warpkit._core`` bindings), removes the per-voxel phase offset
 with MCPC-3D-S, enforces temporal consistency across frames, and fits
 per-frame B0 field maps in Hz from the unwrapped phase. The main entry points
 are :func:`unwrap_phases`, :func:`compute_field_maps` and
@@ -24,6 +24,7 @@ from scipy.ndimage import (
 from scipy.stats import mode
 from skimage.filters import threshold_otsu  # type: ignore
 
+from ._core import romeo_unwrap3d, romeo_unwrap4d, romeo_voxelquality
 from .concurrency import run_executor
 from .model import weighted_regression
 from .utilities import (
@@ -35,7 +36,6 @@ from .utilities import (
     get_largest_connected_component,
     rescale_phase,
 )
-from .warpkit_cpp import romeo_unwrap3d, romeo_unwrap4d, romeo_voxelquality
 
 # Candidate global 2*pi branches scanned by the intercept selector. One wrap is
 # 1/dTE Hz of global field (~59 Hz for a 17 ms echo spacing), and ROMEO's
@@ -1247,7 +1247,7 @@ def unwrap_phases(
         unwrapped[..., idx], new_masks[..., idx] = result
 
     # unwrap the phase of each frame. romeo_unwrap* releases the GIL around the
-    # C++ kernel, so threads parallelize it as well as processes while avoiding
+    # Rust kernel, so threads parallelize it as well as processes while avoiding
     # per-frame array pickling and per-worker memory copies.
     run_executor(
         ncpus=n_cpus,

@@ -1,8 +1,10 @@
 # Keep local build products and environments out of the Docker build context.
 #
-# .git and tracked files are intentionally NOT ignored: setuptools-scm derives
-# the package version from git and marks it dirty if a tracked file is missing.
+# .git and tracked files are intentionally NOT ignored: the build backend
+# derives the package version from git and marks it dirty if a tracked file is
+# missing.
 build/
+target/
 dist/
 .venv/
 .venv-*/

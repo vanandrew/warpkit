@@ -2,6 +2,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+
 from warpkit import unwrap as unwrap_mod
 from warpkit.unwrap import (
     _branch_intercept_step,
@@ -85,7 +86,7 @@ def test_compute_offset_recovers_known_2pi_shift():
 
 
 def test_romeo_lowercase_bindings_exist():
-    import warpkit.warpkit_cpp as cpp
+    import warpkit._core as cpp
 
     # Python-visible names are lowercase free functions on the module;
     # there is no Romeo class wrapper, and the original uppercase names
@@ -357,8 +358,8 @@ def test_branch_selector_noop_when_nothing_fits(monkeypatch):
 def test_branch_selector_recovers_injected_wrap(test_data):
     """End-to-end: shift the unwrapped difference by a known number of wraps and
     confirm the selector undoes it, landing on the same phase offset."""
+    from warpkit._core import romeo_unwrap3d
     from warpkit.utilities import create_brain_mask, rescale_phase
-    from warpkit.warpkit_cpp import romeo_unwrap3d
 
     phase, mag, tes = test_data["phase"], test_data["mag"], test_data["tes"]
     tes = np.asarray(tes, dtype=np.float32)
@@ -399,8 +400,8 @@ def test_branch_selector_recovers_injected_wrap(test_data):
 
 def _branch_flip_frame(branch_flip_data, index):
     """Reconstruct one fixture frame's selector inputs, as mcpc_3d_s would."""
+    from warpkit._core import romeo_unwrap3d
     from warpkit.utilities import create_brain_mask, rescale_phase
-    from warpkit.warpkit_cpp import romeo_unwrap3d
 
     phase, mag = branch_flip_data["phase"], branch_flip_data["mag"]
     tes = np.asarray(branch_flip_data["tes"], dtype=np.float32)
@@ -473,7 +474,7 @@ def test_branch_flip_frame_is_a_genuine_tie(branch_flip_data):
 
 def test_romeo_unwrap3d_rejects_unknown_weight_preset():
     """`weights` is a preset name string; only "romeo" is supported."""
-    from warpkit.warpkit_cpp import romeo_unwrap3d
+    from warpkit._core import romeo_unwrap3d
 
     phase = np.zeros((3, 3, 3), dtype=np.float32)
     mag = np.ones_like(phase)

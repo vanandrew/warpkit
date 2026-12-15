@@ -676,7 +676,7 @@ def reconstruct_displacement_and_field_maps(
     # warpkit.scripts.compute_fieldmap.compute_fieldmap.
     # Require a 4D (x, y, z, frame) series: invert_displacement_maps() iterates
     # over the trailing axis as frames, so a 3D input would be silently treated
-    # as a stack of 2D slices and fed to the C++ inverter as such.
+    # as a stack of 2D slices and fed to the Rust inverter as such.
     if field_maps_native.ndim != 4:
         raise ValueError(
             "field_maps_native must be 4D (x, y, z, frames); got "
@@ -941,7 +941,7 @@ def get_ras_orient_transform(
     --------
     get_x_orient_transform : Same computation for any target orientation.
     """
-    # Data is reoriented to RAS before it is handed to the C++ warp kernels so
+    # Data is reoriented to RAS before it is handed to the Rust warp kernels so
     # that no zooms are negative. The kernels work in LPS (the ITK convention), so x/y vector components may additionally
     # need flipping depending on the warp convention; that is handled by
     # WARP_ITK_FLIPS in convert_warp.
@@ -1000,7 +1000,7 @@ def invert_displacement_maps(
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
 
-    # we convert the data to RAS, for passing to the C++ inverter
+    # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
 
@@ -1016,7 +1016,7 @@ def invert_displacement_maps(
     #     now points the other way, so the values need negating to stay in the
     #     +RAS-axis convention.
     #   * map_field_sign - the content-shift -> sampling-offset sign
-    #     (_MAP_FIELD_SIGN), the same on every axis: the C++ inverter works on
+    #     (_MAP_FIELD_SIGN), the same on every axis: the Rust inverter works on
     #     sampling-offset fields.
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
@@ -1046,7 +1046,7 @@ def invert_displacement_maps(
             yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
 
     def invert_frame(mod_data):
-        # the C++ inverter releases the GIL, so frames run in parallel threads
+        # the Rust inverter releases the GIL, so frames run in parallel threads
         return invert_displacement_map_cpp(
             mod_data,
             translations,
@@ -1114,7 +1114,7 @@ def invert_displacement_field(
     --------
     invert_displacement_maps : Inversion of 1-channel displacement maps.
     """
-    # we convert the data to RAS, for passing to the C++ inverter
+    # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 

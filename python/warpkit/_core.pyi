@@ -32,10 +32,10 @@ __all__: list[str] = [
 
 def calculate_weights(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    phase2: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] = ...,
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    phase2: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None = None,
 ) -> numpy.typing.NDArray[numpy.uint8]:
     """
     Compute ROMEO edge weights for a 3D phase image.
@@ -351,8 +351,8 @@ def resample(
 def romeo_unwrap3d(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     weights: str,
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
     maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
     merge_regions: bool = False,
@@ -371,8 +371,8 @@ def romeo_unwrap3d(
     weights : str
         Edge-weight preset. Only ``"romeo"`` is supported.
     mag : array_like of float32, shape (nx, ny, nz)
-        Magnitude image, used to weight edges. Pass an empty array to unwrap
-        from phase alone.
+        Magnitude image, used to weight edges. Pass ``None`` or an empty array
+        to unwrap from phase alone.
     mask : array_like of bool, shape (nx, ny, nz)
         Voxels to unwrap. Voxels outside the mask are not unwrapped. Pass an empty
         array to unwrap every voxel.
@@ -420,8 +420,8 @@ def romeo_unwrap4d(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     weights: str,
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
     maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
     merge_regions: bool = False,
@@ -492,7 +492,7 @@ def romeo_unwrap4d(
 def romeo_voxelquality(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Compute a per-voxel ROMEO quality map from multi-echo phase.

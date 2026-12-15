@@ -1,0 +1,40 @@
+[package]
+name = "warpkit"
+# The Python package's version comes from git tags (see
+# build_backend/maturin_git_version.py); this one is never published and stays
+# fixed.
+version = "0.0.0"
+edition = "2024"
+# PyO3 0.30's minimum; edition 2024 needs it too.
+rust-version = "1.85"
+publish = false
+license = "LicenseRef-WashU-NonCommercial AND MIT"
+# What the crate (and so maturin's sdist) contains; maturin adds the Python
+# package, pyproject.toml, README and license files itself.
+include = ["/src", "/Cargo.toml", "/Cargo.lock", "/LICENSE"]
+
+[lib]
+# Built as the extension module warpkit._core.
+name = "_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+numpy = "0.30"
+# maturin sets PYO3_BUILD_EXTENSION_MODULE for its builds, so the extension
+# leaves libpython unlinked; a plain `cargo test` links it.
+pyo3 = "0.30"
+
+[profile.release]
+# One codegen unit and thin LTO: the kernels are small, and inlining across
+# modules is worth the slower link.
+codegen-units = 1
+lto = "thin"
+# A panic is caught at the binding boundary and becomes a Python exception;
+# unwinding must stay on for that.
+panic = "unwind"
+# Release builds carry no debug info, so there is nothing to strip; and on
+# macOS, stripping through Xcode 27's toolchain (ld-27106) leaves a dylib
+# that dyld refuses to load ("mis-aligned LINKEDIT string pool").
+strip = "none"

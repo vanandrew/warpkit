@@ -18,6 +18,7 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 import pytest
+
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.compute_jacobian import main as compute_jacobian_main
@@ -2042,6 +2043,7 @@ def test_cli_chain_reproduces_medic_non_native_fieldmap(argv, tmp_path):
     Skips the correlation-based safety negation, which doesn't fire on
     smooth synthetic input."""
     from scipy.ndimage import gaussian_filter
+
     from warpkit.utilities import (
         displacement_maps_to_field_maps,
         field_maps_to_displacement_maps,

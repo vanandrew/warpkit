@@ -31,7 +31,7 @@ def medic(
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
     """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
-    Unwraps the phase of every echo and frame with a C++ port of ROMEO, fits a
+    Unwraps the phase of every echo and frame with a Rust port of ROMEO, fits a
     B0 field map per frame from the unwrapped phase, converts it to a
     displacement map along the phase-encoding axis, and inverts that map to
     obtain framewise correction maps.

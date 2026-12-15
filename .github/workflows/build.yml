@@ -48,7 +48,7 @@ jobs:
           # The PR checkout is a merge commit; its first parent is the base.
           changed=$(git diff --name-only HEAD^1 HEAD)
           echo "$changed"
-          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|packaging/|pyproject\.toml|uv\.lock|CMakeLists\.txt|\.github/workflows/build\.yml)'; then
+          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|packaging/|pyproject\.toml|uv\.lock|Cargo\.(toml|lock)|\.cargo/|build_backend/|\.github/workflows/build\.yml)'; then
             echo "packaging=true" >> "$GITHUB_OUTPUT"
           else
             echo "packaging=false" >> "$GITHUB_OUTPUT"
@@ -71,11 +71,30 @@ jobs:
       - name: Ruff format check
         run: uvx ruff format --check
       - name: Install dev dependencies
-        # Pyright reads the extension's types from warpkit_cpp.pyi, so the
+        # Pyright reads the extension's types from _core.pyi, so the
         # extension doesn't need to be built here.
         run: uv sync --group dev --no-install-project
       - name: Pyright
         run: uvx pyright
+      - name: Install Rust
+        # 1.85 is the crate's declared rust-version; checking against it keeps
+        # that floor honest as dependencies move.
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.85 --profile minimal
+          rustup default stable
+      - name: Cargo fmt check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Cargo test
+        # The test binary links libpython; the runner's system Python has it
+        # in the default library path.
+        env:
+          PYO3_PYTHON: /usr/bin/python3
+        run: cargo test --locked
+      - name: Check minimum supported Rust version
+        run: cargo +1.85 check --all-targets --locked
   wheels-build:
     strategy:
       matrix:
@@ -135,6 +154,10 @@ jobs:
           fetch-depth: 0
       - name: Trust workspace dir for git (container UID mismatch)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Set up Python

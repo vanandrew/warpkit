@@ -6,7 +6,7 @@
 
 A Python library for neuroimaging transforms, focused on the Multi-Echo DIstortion Correction (MEDIC) algorithm. The paper is published in *Imaging Neuroscience* at <https://doi.org/10.1162/IMAG.a.1262>.
 
-The phase-unwrapping core is a self-contained C++ port of [ROMEO](https://github.com/korbinian90/ROMEO).
+The phase-unwrapping core is a self-contained Rust port of [ROMEO](https://github.com/korbinian90/ROMEO).
 
 ## 📣 MEDIC is now part of fMRIPrep and SDCFlows
 
@@ -55,7 +55,7 @@ Other CLIs are available via `--entrypoint`, e.g. `--entrypoint wk-apply-warp`.
 
 ### From source
 
-You need a C++20 compiler and `git`. Everything else (Python, CMake, Ninja, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
+You need a [Rust toolchain](https://rustup.rs/) (1.85 or newer) and `git`. Everything else (Python, [maturin](https://www.maturin.rs/)) is fetched by [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone https://github.com/vanandrew/warpkit.git
@@ -63,11 +63,7 @@ cd warpkit
 uv sync --group dev
 ```
 
-The extension builds in seconds; the CMake build tree is kept in `build/` so later builds are faster still. uv won't rebuild the extension on its own after you edit C++ sources, so force it with:
-
-```bash
-uv sync --group dev --reinstall-package warpkit
-```
+The extension builds in seconds, and Cargo keeps its build tree in `target/` so later builds are faster still. `uv sync` rebuilds the extension by itself after you edit the Rust sources.
 
 Append `-v` to `uv sync` if a build fails and include the full log when reporting the issue.
 

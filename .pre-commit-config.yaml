@@ -13,6 +13,18 @@ repos:
       - id: pyright
   - repo: local
     hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        language: system
+        entry: cargo fmt --check
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        language: system
+        entry: cargo clippy --all-targets -- -D warnings
+        types: [rust]
+        pass_filenames: false
       - id: gitmoji-commit-msg
         name: Commit subject must start with a gitmoji shortcode
         language: script
