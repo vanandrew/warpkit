@@ -65,6 +65,9 @@ PYPROJECT = Path("pyproject.toml")
 _PUBLIC_VERSION = re.compile(
     r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$", re.IGNORECASE
 )
+# How many non-version tags read_git_state looks past before giving up on
+# finding a version tag.
+_MAX_SKIPPED_TAGS = 50
 # Output of `git describe --tags --long --dirty --abbrev=...`.
 _DESCRIBE = re.compile(
     r"^(?P<tag>.+)-(?P<distance>\d+)-g(?P<node>[0-9a-f]+)(?P<dirty>-dirty)?$"
@@ -95,6 +98,16 @@ def bump_last_number(version: str) -> str:
     return f"{version[:start]}{int(match.group(1)) + 1}{version[end:]}"
 
 
+def guess_next_version(version: str) -> str:
+    """The release the commits after tag `version` lead up to, as
+    setuptools-scm's guess-next-dev scheme guesses it: a development tag
+    (1.7.1.dev0) already names it (1.7.1); any other tag has its last number
+    bumped (1.7.0 -> 1.7.1, 2.0rc1 -> 2.0rc2).
+    """
+    release, n = re.subn(r"\.dev\d+$", "", version, flags=re.IGNORECASE)
+    return release if n else bump_last_number(version)
+
+
 def render_version(
     state: GitState, fallback: str, today: datetime.date | None = None
 ) -> str:
@@ -103,7 +116,7 @@ def render_version(
         return fallback
     if state.tag is not None and state.distance == 0 and not state.dirty:
         return state.tag
-    base = bump_last_number(state.tag if state.tag is not None else fallback)
+    base = guess_next_version(state.tag if state.tag is not None else fallback)
     local = f"g{state.node}"
     if state.dirty:
         date = today or datetime.datetime.now(datetime.UTC).date()
@@ -135,20 +148,34 @@ def read_git_state(root: Path, tag_prefix: str) -> GitState:
     # `git status` refreshes the index first, so files that were only touched
     # do not count as changed.
     dirty = bool(_git(root, "status", "--porcelain", "--untracked-files=no"))
-    described = _git(
-        root, "describe", "--tags", "--long", "--dirty", "--match", f"{tag_prefix}*"
-    )
-    if described is not None:
-        match = _DESCRIBE.match(described)
-        if match is not None:
-            tag = match["tag"].removeprefix(tag_prefix)
-            if _PUBLIC_VERSION.match(tag):
-                return GitState(
-                    tag=tag,
-                    distance=int(match["distance"]),
-                    node=match["node"],
-                    dirty=dirty,
-                )
+    # The nearest prefixed tag may not be a version (vnext, v-latest); exclude
+    # each such tag and ask again, so a release tag further back still counts.
+    excluded: list[str] = []
+    for _ in range(_MAX_SKIPPED_TAGS):
+        described = _git(
+            root,
+            "describe",
+            "--tags",
+            "--long",
+            "--dirty",
+            "--match",
+            f"{tag_prefix}*",
+            # ref names cannot contain glob characters, so a tag name is a
+            # pattern that matches only itself
+            *(f"--exclude={t}" for t in excluded),
+        )
+        match = _DESCRIBE.match(described) if described is not None else None
+        if match is None:
+            break
+        tag = match["tag"].removeprefix(tag_prefix)
+        if _PUBLIC_VERSION.match(tag):
+            return GitState(
+                tag=tag,
+                distance=int(match["distance"]),
+                node=match["node"],
+                dirty=dirty,
+            )
+        excluded.append(match["tag"])
     count = _git(root, "rev-list", "--count", "HEAD")
     return GitState(tag=None, distance=int(count or 0), node=node, dirty=dirty)
 

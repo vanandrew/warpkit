@@ -311,6 +311,39 @@ def test_invert_displacement_maps_parallel_matches_serial():
     assert np.any(np.asarray(serial.dataobj) != 0)
 
 
+def _misaligned(values: np.ndarray) -> np.ndarray:
+    """A Fortran-ordered copy of `values` whose data is deliberately misaligned."""
+    buf = bytearray(values.nbytes + 1)
+    out = np.frombuffer(buf, dtype=values.dtype, offset=1).reshape(
+        values.shape, order="F"
+    )
+    out[...] = values
+    assert not out.flags.aligned and out.flags.f_contiguous
+    return out
+
+
+def test_kernels_accept_misaligned_arrays():
+    """Misaligned but Fortran-contiguous input is copied, not rejected, and
+    gives the same result as an aligned array."""
+    from warpkit import invert_displacement_map, romeo_unwrap3d
+
+    rng = np.random.default_rng(2)
+    geometry = (np.zeros(3), np.eye(3), np.ones(3))
+    dmap = np.asfortranarray(rng.normal(0.0, 0.1, (6, 5, 4)))
+    np.testing.assert_array_equal(
+        invert_displacement_map(_misaligned(dmap), *geometry, axis=1),
+        invert_displacement_map(dmap, *geometry, axis=1),
+    )
+
+    phase = np.asfortranarray(rng.uniform(-np.pi, np.pi, (6, 5, 4)).astype(np.float32))
+    mag = np.asfortranarray(rng.uniform(0.5, 1.0, (6, 5, 4)).astype(np.float32))
+    mask = np.ones((6, 5, 4), dtype=bool)
+    np.testing.assert_array_equal(
+        romeo_unwrap3d(_misaligned(phase), "romeo", _misaligned(mag), mask),
+        romeo_unwrap3d(phase, "romeo", mag, mask),
+    )
+
+
 def test_cpp_inverters_leave_input_unchanged():
     """The Rust inverters return a new array instead of writing into the input."""
     from warpkit import invert_displacement_field as invert_field_cpp

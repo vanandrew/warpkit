@@ -582,9 +582,9 @@ pub fn invert_displacement_map(
     field[axis * n..(axis + 1) * n].copy_from_slice(map);
     let mut inverse = vec![0.0; 3 * n];
     invert_field(&field, grid, iterations, verbose, &mut inverse);
-    inverse.truncate((axis + 1) * n);
-    inverse.drain(..axis * n);
-    inverse
+    // A fresh vector, not truncate/drain: those keep the full 3n capacity,
+    // and the returned buffer becomes the NumPy array's storage as it is.
+    inverse[axis * n..(axis + 1) * n].to_vec()
 }
 
 /// Invert a displacement field.
@@ -734,6 +734,25 @@ pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Gr
 #[cfg(test)]
 mod tests {
     use super::fmt_g;
+
+    #[test]
+    fn inverted_map_holds_one_volume() {
+        // The returned vector becomes the NumPy array's storage as it is, so
+        // its capacity must be one component, not the 3-component scratch.
+        let grid = crate::geometry::Grid::new(
+            [4, 5, 6],
+            [0.0; 3],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [1.0; 3],
+        )
+        .unwrap();
+        let map = vec![0.1; 4 * 5 * 6];
+        for axis in 0..3 {
+            let out = super::invert_displacement_map(&map, &grid, axis, 5, false);
+            assert_eq!(out.len(), map.len());
+            assert_eq!(out.capacity(), map.len());
+        }
+    }
 
     #[test]
     fn fmt_g_matches_iostream() {

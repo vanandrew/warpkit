@@ -35,13 +35,23 @@ fn numpy_module(py: Python<'_>) -> PyResult<&Bound<'_, PyModule>> {
         .map(|m| m.bind(py))
 }
 
-/// `numpy.asarray(obj, dtype=T, order="F")`, borrowed read-only.
+/// `numpy.asarray(obj, dtype=T, order="F")`, made aligned, borrowed
+/// read-only.
+///
+/// `asarray` leaves an array that is already Fortran-contiguous alone even
+/// when its data is misaligned (a view into a byte buffer at an odd offset),
+/// and rust-numpy refuses misaligned data; `numpy.require` copies exactly
+/// those arrays and passes every other one through.
 pub fn as_farray<'py, T: Element>(obj: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArrayDyn<'py, T>> {
     let py = obj.py();
+    let numpy = numpy_module(py)?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("dtype", numpy::dtype::<T>(py))?;
     kwargs.set_item("order", "F")?;
-    let array = numpy_module(py)?.call_method("asarray", (obj,), Some(&kwargs))?;
+    let array = numpy.call_method("asarray", (obj,), Some(&kwargs))?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("requirements", "FA")?;
+    let array = numpy.call_method("require", (array,), Some(&kwargs))?;
     Ok(array.cast_into::<PyArrayDyn<T>>()?.readonly())
 }
 

@@ -50,6 +50,19 @@ def test_bump_last_number_needs_a_number():
         (mgv.GitState("1.7.0", 2, "abc1234", True), "1.7.1.dev2+gabc1234.d20261215"),
         # pre-release tag
         (mgv.GitState("2.0.0rc1", 1, "abc1234", False), "2.0.0rc2.dev1+gabc1234"),
+        # development tag: it already names the next release, so no bump and
+        # no second .dev (as setuptools-scm's guess-next-dev)
+        (mgv.GitState("1.7.1.dev0", 0, "abc1234", False), "1.7.1.dev0"),
+        (mgv.GitState("1.7.1.dev0", 3, "abc1234", False), "1.7.1.dev3+gabc1234"),
+        (
+            mgv.GitState("1.7.1.dev0", 0, "abc1234", True),
+            "1.7.1.dev0+gabc1234.d20261215",
+        ),
+        (
+            mgv.GitState("1.7.1.dev2", 3, "abc1234", True),
+            "1.7.1.dev3+gabc1234.d20261215",
+        ),
+        (mgv.GitState("2.0rc1.dev0", 1, "abc1234", False), "2.0rc1.dev1+gabc1234"),
         # no tag: fallback bumped, distance counts every commit
         (mgv.GitState(None, 5, "abc1234", False), "0.0.1.dev5+gabc1234"),
         # not a repository: the fallback as is
@@ -163,6 +176,20 @@ def test_read_git_state_tags_distance_and_dirty(repo):
 def test_read_git_state_ignores_non_version_tags(repo):
     git(repo, "tag", "vnext")
     assert mgv.read_git_state(repo, "v").tag is None
+
+
+@needs_git
+def test_read_git_state_looks_past_a_nearer_non_version_tag(repo):
+    git(repo, "tag", "v1.4.0")
+    (repo / "a.txt").write_text("a")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "two")
+    git(repo, "tag", "vnext")
+    (repo / "a.txt").write_text("b")
+    git(repo, "commit", "-q", "-am", "three")
+    state = mgv.read_git_state(repo, "v")
+    assert (state.tag, state.distance) == ("1.4.0", 2)
+    assert mgv.render_version(state, "0.0.0").startswith("1.4.1.dev2+g")
 
 
 @needs_git
