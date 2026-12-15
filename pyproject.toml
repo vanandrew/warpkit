@@ -65,9 +65,9 @@ dev = [
 ]
 
 [build-system]
-# pybind11 is pinned exactly: it is compiled into the extension, so the pin
-# fixes the extension's pybind11 ABI (CMakeLists.txt finds it in the build env).
-requires = ["scikit-build-core >= 0.11", "setuptools-scm >= 8.0", "pybind11 == 3.1.0"]
+# pybind11 is header-only and compiled into the extension; CMakeLists.txt finds
+# it in the build env.
+requires = ["scikit-build-core >= 0.11", "setuptools-scm >= 8.0", "pybind11 >= 3.1.0"]
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
