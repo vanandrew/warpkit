@@ -71,13 +71,10 @@ requires = ["scikit-build-core >= 0.11", "setuptools-scm >= 8.0", "pybind11 == 3
 build-backend = "scikit_build_core.build"
 
 [tool.scikit-build]
-# Cap CMake at <4 — scikit-build-core picks up the cmake PyPI wheel, and
-# 4.2.3 (latest at time of pin) abort()s with glibc heap corruption
-# (`free(): invalid next size (fast)` / `corrupted size vs. prev_size`)
-# on manylinux during configure teardown. The crash is reproducible on
-# the cibuildwheel matrix across Python 3.11–3.14 and unrelated to our
-# CMakeLists. CMake 3.31.x is the most recent 3.x release and works fine.
-cmake.version = ">=3.24,<4"
+# CMake was capped at <4 while the build fetched ITK and Eigen: CMake 4.2.x
+# abort()ed with glibc heap corruption on manylinux during that configure.
+# The ITK/Eigen configure is gone, so the cap is lifted.
+cmake.version = ">=3.24"
 ninja.version = ">=1.11"
 # Persistent CMake build dir keyed on wheel tag — survives across `uv sync`
 # invocations so object files cache properly. Without this
