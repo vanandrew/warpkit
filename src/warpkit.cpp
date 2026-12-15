@@ -3,10 +3,41 @@
 #include "romeo/romeo.h"
 #include "warps.h"
 
+#if defined(Py_GIL_DISABLED) && !defined(_WIN32)
+#include <pthread.h>
+
+#include <type_traits>
+
+namespace {
+// Workaround for free-threaded builds, needed as of pybind11 3.1.0: every call
+// to a bound function takes pybind11's internals mutex as a critical section
+// (cpp_function::dispatcher -> get_function_record_PyTypeObject). CPython can
+// hand that mutex to a waiting thread while fork() has the world stopped; the
+// child then inherits it locked by a thread it does not have and hangs on its
+// first call. Only a waiter that has not yet run can hold it at fork() (a
+// running holder releases it when the world stops), so the data it guards is
+// intact and the child can start with it unlocked. Drop this once pybind11
+// stops locking on the call path or reinitializes the mutex after fork.
+static_assert(std::is_same_v<decltype(pybind11::detail::internals::mutex), pybind11::detail::pymutex>);
+static_assert(sizeof(pybind11::detail::pymutex) == sizeof(PyMutex));
+PyMutex* internals_mutex = nullptr;
+void unlock_internals_in_child() {
+    if (internals_mutex != nullptr) {
+        *internals_mutex = PyMutex{};
+    }
+}
+}  // namespace
+#endif
+
 namespace py = pybind11;
 
 PYBIND11_MODULE(warpkit_cpp, m, py::mod_gil_not_used()) {
-    m.doc() = R"pbdoc(Compiled core of warpkit: ROMEO phase unwrapping and ITK-based warp operations.
+#if defined(Py_GIL_DISABLED) && !defined(_WIN32)
+    internals_mutex = reinterpret_cast<PyMutex*>(&py::detail::get_internals().mutex);
+    pthread_atfork(nullptr, nullptr, unlock_internals_in_child);
+#endif
+    m.doc() = R"pbdoc(Compiled core of warpkit: ROMEO phase unwrapping and warp operations
+(displacement inversion, resampling, Jacobian determinant, Hausdorff distance).
 
 These are low-level functions that operate on plain NumPy arrays. Most users
 should call the NIfTI-aware wrappers in :mod:`warpkit.unwrap` and
@@ -233,11 +264,11 @@ References
           py::arg("correct_global") = true, py::arg("maxseeds") = 1, py::arg("merge_regions") = false,
           py::arg("correct_regions") = false, py::return_value_policy::move);
 
-    m.def("invert_displacement_map", &invert_displacement_map<double>, R"pbdoc(
+    m.def("invert_displacement_map", &invert_displacement_map, R"pbdoc(
 Invert a displacement map that moves voxels along a single axis.
 
 The map is treated as one component of a displacement field (the other two
-components are zero) and inverted iteratively with ITK, so that composing the
+components are zero) and inverted iteratively, so that composing the
 map with its inverse is approximately the identity.
 
 Parameters
@@ -282,10 +313,10 @@ warpkit.utilities.invert_displacement_maps : NIfTI-aware wrapper.
           py::arg("displacement_map"), py::arg("origin"), py::arg("direction"), py::arg("spacing"), py::arg("axis") = 1,
           py::arg("iterations") = 50, py::arg("verbose") = false, py::return_value_policy::move);
 
-    m.def("invert_displacement_field", &invert_displacement_field<double>, R"pbdoc(
+    m.def("invert_displacement_field", &invert_displacement_field, R"pbdoc(
 Invert a 3D displacement field.
 
-The field is inverted iteratively with ITK, so that composing it with its
+The field is inverted iteratively, so that composing it with its
 inverse is approximately the identity.
 
 Parameters
@@ -321,7 +352,7 @@ warpkit.utilities.invert_displacement_field : NIfTI-aware wrapper.
           py::arg("displacement_field"), py::arg("origin"), py::arg("direction"), py::arg("spacing"),
           py::arg("iterations") = 50, py::arg("verbose") = false, py::return_value_policy::move);
 
-    m.def("compute_jacobian_determinant", &compute_jacobian_determinant<double>, R"pbdoc(
+    m.def("compute_jacobian_determinant", &compute_jacobian_determinant, R"pbdoc(
 Compute the Jacobian determinant of a displacement field.
 
 The determinant measures local volume change: 1 means no change, values below
@@ -360,7 +391,7 @@ repeated.
           py::arg("displacement_field"), py::arg("origin"), py::arg("direction"), py::arg("spacing"),
           py::return_value_policy::move);
 
-    m.def("resample", &resample<double>, R"pbdoc(
+    m.def("resample", &resample, R"pbdoc(
 Resample an image through a displacement field.
 
 Each output voxel at physical point ``p`` takes the value of the input image at
@@ -413,7 +444,7 @@ warpkit.utilities.resample_image : NIfTI-aware wrapper.
           py::arg("transform"), py::arg("transform_origin"), py::arg("transform_direction"),
           py::arg("transform_spacing"), py::return_value_policy::move);
 
-    m.def("compute_hausdorff_distance", &compute_hausdorff_distance<double>, R"pbdoc(
+    m.def("compute_hausdorff_distance", &compute_hausdorff_distance, R"pbdoc(
 Compute the average Hausdorff distance between two images.
 
 Each image is treated as a binary mask of its nonzero voxels. For every
@@ -447,6 +478,12 @@ Returns
 float
     Average Hausdorff distance, in the physical units of the geometry
     (normally mm).
+
+Raises
+------
+RuntimeError
+    If the two images are not on the same grid, or either has no nonzero
+    voxels.
 
 See Also
 --------

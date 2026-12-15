@@ -453,7 +453,7 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
     # This is a pure data-space quantity: the displacement magnitude is
     # fieldmap * total_readout_time * |voxel| along the PE voxel axis, as a
     # content shift. The sign change to ITK's sampling-offset convention
-    # (_MAP_FIELD_SIGN) is applied at the ITK boundary instead
+    # (_MAP_FIELD_SIGN) is applied where maps become fields instead
     # (invert_displacement_maps / displacement_map_to_field /
     # displacement_field_to_map), after reorienting to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
@@ -941,8 +941,8 @@ def get_ras_orient_transform(
     --------
     get_x_orient_transform : Same computation for any target orientation.
     """
-    # Data is reoriented to RAS before it is handed to ITK so that no zooms are
-    # negative. ITK works in LPS, so x/y vector components may additionally
+    # Data is reoriented to RAS before it is handed to the C++ warp kernels so
+    # that no zooms are negative. The kernels work in LPS (the ITK convention), so x/y vector components may additionally
     # need flipping depending on the warp convention; that is handled by
     # WARP_ITK_FLIPS in convert_warp.
     return get_x_orient_transform(img, "RAS")
@@ -957,7 +957,7 @@ def invert_displacement_maps(
 ) -> nib.Nifti1Image:
     """Invert a series of 1-channel displacement maps frame by frame.
 
-    Each frame is inverted iteratively with ITK. The volume is padded by one
+    Each frame is inverted iteratively. The volume is padded by one
     voxel on every side during inversion and cropped back afterwards. Progress
     is logged at INFO level.
 
@@ -970,7 +970,7 @@ def invert_displacement_maps(
         Voxel axis the displacement maps are along, one of the keys of
         ``AXIS_MAP``. Only the axis is used; a trailing ``"-"`` has no effect.
     verbose : bool, default False
-        If True, print per-iteration output from the ITK inverter.
+        If True, print per-iteration output from the inverter.
     ignore_rotation : bool, default False
         If True, invert in voxel (data) space by passing an identity rotation
         to the inverter instead of the rotation from the affine. Use this for
@@ -1000,7 +1000,7 @@ def invert_displacement_maps(
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
 
-    # we convert the data to RAS, for passing into ITK
+    # we convert the data to RAS, for passing to the C++ inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
 
@@ -1030,7 +1030,7 @@ def invert_displacement_maps(
     # split affine into components
     translations, rotations, zooms, _ = decompose44(displacement_maps_ras.affine)
 
-    # invert in data space: drop the affine's rotation so ITK inverts in the
+    # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame the map is composed along, not the physical orientation
     if ignore_rotation:
         rotations = np.eye(3)
@@ -1090,7 +1090,7 @@ def invert_displacement_field(
 ) -> nib.Nifti1Image:
     """Invert a 3-channel displacement field.
 
-    The field is inverted iteratively with ITK. The spatial axes are padded by
+    The field is inverted iteratively. The spatial axes are padded by
     one voxel on every side during inversion and cropped back afterwards.
 
     Parameters
@@ -1099,7 +1099,7 @@ def invert_displacement_field(
         Displacement field in mm in the ITK convention, shape
         ``(X, Y, Z, 3)``.
     verbose : bool, default False
-        If True, print per-iteration output from the ITK inverter.
+        If True, print per-iteration output from the inverter.
     ignore_rotation : bool, default False
         If True, invert in voxel (data) space by passing an identity rotation
         to the inverter instead of the rotation from the affine.
@@ -1114,7 +1114,7 @@ def invert_displacement_field(
     --------
     invert_displacement_maps : Inversion of 1-channel displacement maps.
     """
-    # we convert the data to RAS, for passing into ITK
+    # we convert the data to RAS, for passing to the C++ inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 
@@ -1127,7 +1127,7 @@ def invert_displacement_field(
     # split affine into components
     translations, rotations, zooms, _ = decompose44(displacement_field_ras.affine)
 
-    # invert in data space: drop the affine's rotation so ITK inverts in the
+    # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame rather than the physical orientation
     if ignore_rotation:
         rotations = np.eye(3)
@@ -1159,8 +1159,7 @@ def resample_image(
 ) -> nib.Nifti1Image:
     """Warp an image onto a reference grid with a displacement field.
 
-    Resampling uses ITK's warp filter with a Lanczos windowed-sinc
-    interpolator (radius 5).
+    Resampling uses a Lanczos windowed-sinc interpolator (radius 5).
 
     Parameters
     ----------
@@ -1377,7 +1376,7 @@ def compute_hausdorff_distance(
 ) -> float:
     """Compute the average Hausdorff distance between two 3D images.
 
-    The distance is computed with ITK's Hausdorff distance filter using image
+    The distance is computed from exact Euclidean distance maps using image
     spacing, so it is in mm. Each image is reoriented to RAS before the
     comparison, so the two may store their voxel axes in different orders.
 

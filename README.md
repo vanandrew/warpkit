@@ -6,7 +6,7 @@
 
 A Python library for neuroimaging transforms, focused on the Multi-Echo DIstortion Correction (MEDIC) algorithm. The paper is published in *Imaging Neuroscience* at <https://doi.org/10.1162/IMAG.a.1262>.
 
-The phase-unwrapping core is a self-contained C++17 port of [ROMEO](https://github.com/korbinian90/ROMEO).
+The phase-unwrapping core is a self-contained C++ port of [ROMEO](https://github.com/korbinian90/ROMEO).
 
 ## 📣 MEDIC is now part of fMRIPrep and SDCFlows
 
@@ -32,7 +32,7 @@ Pre-built wheels are published for Linux (x86_64 + aarch64) and macOS (universal
 
 ### Standalone binaries (no Python required)
 
-Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) containing all seven `wk-*` CLIs as standalone binaries — no Python install or system ITK needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
+Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) containing all seven `wk-*` CLIs as standalone binaries — no Python install needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
 
 ### Docker
 
@@ -55,7 +55,7 @@ Other CLIs are available via `--entrypoint`, e.g. `--entrypoint wk-apply-warp`.
 
 ### From source
 
-You need a C++17 compiler and `git`. Everything else (Python, CMake, Ninja, ITK, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
+You need a C++20 compiler and `git`. Everything else (Python, CMake, Ninja, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
 
 ```bash
 git clone https://github.com/vanandrew/warpkit.git
@@ -63,7 +63,7 @@ cd warpkit
 uv sync --group dev
 ```
 
-The first build compiles ITK and takes a few minutes; the CMake build tree is kept in `build/` so later builds are fast. uv won't rebuild the extension on its own after you edit C++ sources, so force it with:
+The extension builds in seconds; the CMake build tree is kept in `build/` so later builds are faster still. uv won't rebuild the extension on its own after you edit C++ sources, so force it with:
 
 ```bash
 uv sync --group dev --reinstall-package warpkit
