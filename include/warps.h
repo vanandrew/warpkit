@@ -676,6 +676,11 @@ inline py::array_t<double, py::array::f_style> resample(
     if (transform.ndim() != 4 || transform.shape(3) != 3) {
         throw std::invalid_argument("transform must have shape (x, y, z, 3)");
     }
+    if (transform.shape(0) == 0 || transform.shape(1) == 0 || transform.shape(2) == 0) {
+        // There would be no displacement to sample: clamping to the field's
+        // edge would index outside it.
+        throw std::invalid_argument("transform must not be empty");
+    }
     if (output_shape.size() != 3) {
         throw std::invalid_argument("output_shape must have 3 elements");
     }

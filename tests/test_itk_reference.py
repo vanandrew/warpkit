@@ -142,6 +142,17 @@ def test_hausdorff_rejects_different_grids(ref):
         )
 
 
+def test_resample_rejects_empty_transform(ref):
+    """With no voxels in the field there is nothing to sample; clamping to its
+    edge used to read outside the buffer."""
+    image = ref["ras/image"]
+    g = geometry(ref, "ras")
+    shape = np.array(image.shape, dtype=np.float64)
+    for empty in [(0, 4, 4, 3), (4, 0, 4, 3), (4, 4, 0, 3)]:
+        with pytest.raises(ValueError, match="transform must not be empty"):
+            wk.resample(image, *g, shape, *g, np.zeros(empty), *g)
+
+
 def test_singular_direction_is_rejected(ref):
     origin, _, spacing = geometry(ref, "ras")
     with pytest.raises(ValueError, match="Singular matrix"):
@@ -186,6 +197,54 @@ def test_results_do_not_depend_on_thread_count(tmp_path):
     for other in results[1:]:
         for key in results[0]:
             assert_array_equal(other[key], results[0][key])
+
+
+_FORK_SCRIPT = """
+import os
+import sys
+import threading
+import numpy as np
+from warpkit import warpkit_cpp as wk
+# A tiny field, so the threads below spend most of their time getting the pool.
+g = (np.zeros(3), np.eye(3), np.ones(3))
+field = np.zeros((2, 2, 2, 3))
+stop = threading.Event()
+
+def hammer():
+    while not stop.is_set():
+        wk.compute_jacobian_determinant(field, *g)
+
+threads = [threading.Thread(target=hammer) for _ in range(4)]
+for t in threads:
+    t.start()
+try:
+    for _ in range(int(sys.argv[1])):
+        pid = os.fork()
+        if pid == 0:
+            # the child's first kernel call creates its own pool
+            wk.compute_jacobian_determinant(field, *g)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        assert status == 0, status
+finally:
+    stop.set()
+    for t in threads:
+        t.join()
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_fork_while_other_threads_call_kernels(tmp_path):
+    """fork() while other threads are inside kernels gives a child whose
+    kernels still run. The pool's fork handlers keep a child from inheriting
+    the pool-creation lock held by a thread it does not have; the race is
+    too narrow to force here, so this checks the handlers do not hang."""
+    subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", _FORK_SCRIPT, "200"],
+        check=True,
+        cwd=tmp_path,
+        timeout=120,
+    )
 
 
 def test_concurrent_calls_share_the_pool(ref):
