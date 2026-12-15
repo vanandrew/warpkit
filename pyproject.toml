@@ -2,7 +2,7 @@
 name = "warpkit"
 description = "A python library for neuroimaging transformations"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 authors = [{ name = "Andrew Van", email = "vanandrew77@gmail.com" }]
 keywords = [
   "neuroimaging",
@@ -19,7 +19,6 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
@@ -39,11 +38,11 @@ license-files = ["LICENSE", "src/romeo/LICENSE"]
 dynamic = ["version"]
 dependencies = [
   "nibabel >= 4.0.2",
-  "numpy >= 1.23.3",
-  "scikit-image >= 0.20.0",
-  "scipy >= 1.9.2",
+  "numpy >= 1.26.0",
+  "scikit-image >= 0.22.0",
+  "scipy >= 1.11.2",
   "transforms3d >= 0.4.1",
-  "indexed-gzip >= 1.7.0",
+  "indexed-gzip >= 1.8.7",
 ]
 
 [project.scripts]
@@ -106,7 +105,7 @@ cache-keys = [
 
 # ── Ruff (linter + formatter) ────────────────────────────────────────
 [tool.ruff]
-target-version = "py311" # minimum supported Python version
+target-version = "py312" # minimum supported Python version
 line-length = 88         # matches Black's default
 src = ["python"]         # treat python/ as the source root for import sorting
 
@@ -138,7 +137,7 @@ extraPaths = ["python", "build_backend"]
 exclude = ["**/__pycache__", "tests/data", ".venv", "**/node_modules", "**/.*"]
 venvPath = "."
 venv = ".venv"
-pythonVersion = "3.11"
+pythonVersion = "3.12"
 # Types for the Rust extension live in python/warpkit/_core.pyi, maintained by
 # hand: update it with any change to the #[pyfunction] signatures in
 # src/bindings/.

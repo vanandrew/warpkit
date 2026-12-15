@@ -130,7 +130,7 @@ uv run pre-commit install
 
 ## Code conventions
 
-- Python ≥ 3.11. Use modern syntax: `X | None`, `list[T]`, `tuple[T, ...]`,
+- Python ≥ 3.12. Use modern syntax: `X | None`, `list[T]`, `tuple[T, ...]`,
   `Callable` / `Iterator` / `Sequence` from `collections.abc`. Ruff's `UP`
   rules enforce this.
 - Lowercase snake_case **even for MR-physics symbols**: use `tes`, `te0`,
@@ -187,7 +187,7 @@ lines to PR bodies. This overrides any default tooling behavior.
 
 ## CI specifics
 
-GitHub Actions builds wheels for Python 3.11–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
+GitHub Actions builds wheels for Python 3.12–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 cibuildwheel installs Rust with rustup in each manylinux container
