@@ -15,7 +15,7 @@ find_package(pybind11 CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
 pybind11_add_module(warpkit_cpp MODULE src/warpkit.cpp)
-target_compile_features(warpkit_cpp PRIVATE cxx_std_17)
+target_compile_features(warpkit_cpp PRIVATE cxx_std_20)
 target_include_directories(warpkit_cpp PRIVATE include)
 target_link_libraries(warpkit_cpp PRIVATE Threads::Threads)
 target_compile_options(warpkit_cpp PRIVATE -Wall)
@@ -28,17 +28,41 @@ target_compile_options(warpkit_cpp PRIVATE -Wall)
 # Linux distro, and it matches the "above baseline" stance taken on aarch64.
 # Consumers needing to override (older CPU, or a higher microarch level) can
 # pass CXXFLAGS at build time.
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
-    set(_warpkit_arch_flags -mcpu=apple-m1)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-    set(_warpkit_arch_flags -march=armv8.2-a)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    set(_warpkit_arch_flags -march=x86-64-v2)
+function(_warpkit_arch_flags arch out)
+    if(arch MATCHES "^(arm64|aarch64)$")
+        if(APPLE)
+            set(flags -mcpu=apple-m1)
+        else()
+            set(flags -march=armv8.2-a)
+        endif()
+    elseif(arch MATCHES "^(x86_64|AMD64)$")
+        set(flags -march=x86-64-v2)
+    else()
+        set(flags "")
+    endif()
+    set(${out} ${flags} PARENT_SCOPE)
+endfunction()
+
+# A macOS universal2 build compiles each source once per architecture in
+# CMAKE_OSX_ARCHITECTURES; -Xarch_<arch> hands each slice only its own flags
+# (a bare -mcpu=apple-m1 would also reach the x86_64 slice, which clang
+# accepts silently, leaving it without -march=x86-64-v2).
+list(LENGTH CMAKE_OSX_ARCHITECTURES _warpkit_num_archs)
+if(APPLE AND _warpkit_num_archs GREATER 1)
+    set(_warpkit_flags "")
+    foreach(_arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        _warpkit_arch_flags(${_arch} _arch_flags)
+        foreach(_flag IN LISTS _arch_flags)
+            list(APPEND _warpkit_flags "SHELL:-Xarch_${_arch} ${_flag}")
+        endforeach()
+    endforeach()
+elseif(APPLE AND _warpkit_num_archs EQUAL 1)
+    _warpkit_arch_flags(${CMAKE_OSX_ARCHITECTURES} _warpkit_flags)
 else()
-    set(_warpkit_arch_flags "")
+    _warpkit_arch_flags(${CMAKE_SYSTEM_PROCESSOR} _warpkit_flags)
 endif()
-message(STATUS "warpkit arch flags for ${CMAKE_SYSTEM_PROCESSOR}: ${_warpkit_arch_flags}")
-target_compile_options(warpkit_cpp PRIVATE ${_warpkit_arch_flags})
+message(STATUS "warpkit arch flags: ${_warpkit_flags}")
+target_compile_options(warpkit_cpp PRIVATE ${_warpkit_flags})
 
 # Install the extension into the warpkit/ Python package within the wheel.
 # scikit-build-core sets CMAKE_INSTALL_PREFIX to the wheel root, so this lands
