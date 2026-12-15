@@ -167,6 +167,54 @@ def test_unwrap4d_property(phase4d, mag4d):
         )
 
 
+@pytest.mark.parametrize("start_echo", [1, 2])
+def test_unwrap_echoes_matches_unwrap4d(phase4d, mag4d, start_echo):
+    """romeo_unwrap_echoes is romeo_unwrap4d's echo-to-echo step: given the
+    echoes before start_echo unwrapped, it reproduces the rest exactly."""
+    from warpkit._core import romeo_unwrap4d, romeo_unwrap_echoes
+
+    tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)
+    mask = np.ones(phase4d.shape[:3], dtype=bool)
+    expected = romeo_unwrap4d(phase4d, tes, "romeo", mag4d, mask)
+
+    partial = np.array(phase4d, order="F")
+    partial[..., :start_echo] = expected[..., :start_echo]
+    unwrapped = romeo_unwrap_echoes(partial, tes, start_echo=start_echo)
+
+    assert unwrapped.flags.f_contiguous
+    assert unwrapped.tobytes(order="F") == expected.tobytes(order="F")
+    # the input is not modified
+    assert np.array_equal(partial[..., start_echo:], phase4d[..., start_echo:])
+
+
+def test_unwrap_echoes_past_last_echo_is_identity(phase4d):
+    from warpkit._core import romeo_unwrap_echoes
+
+    tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)
+    for start_echo in (3, 10):
+        out = romeo_unwrap_echoes(phase4d, tes, start_echo=start_echo)
+        assert np.array_equal(out, phase4d)
+
+
+@pytest.mark.parametrize(
+    ("phase_shape", "n_tes", "start_echo", "message"),
+    [
+        ((4, 4, 4), 3, 1, "phase must be 4D"),
+        ((4, 4, 4, 3), 2, 1, "TEs must be 1D with length equal to number of echoes"),
+        ((4, 4, 4, 3), 3, 0, "start_echo must be at least 1"),
+    ],
+)
+def test_unwrap_echoes_rejects_bad_arguments(phase_shape, n_tes, start_echo, message):
+    from warpkit._core import romeo_unwrap_echoes
+
+    with pytest.raises(ValueError, match=message):
+        romeo_unwrap_echoes(
+            np.zeros(phase_shape, dtype=np.float32),
+            np.arange(1, n_tes + 1, dtype=np.float32),
+            start_echo=start_echo,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Voxel quality behavior — ported from voxelquality.jl
 # ---------------------------------------------------------------------------

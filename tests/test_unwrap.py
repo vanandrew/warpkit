@@ -487,6 +487,39 @@ def test_romeo_unwrap3d_rejects_unknown_weight_preset():
         romeo_unwrap3d(phase, "ramen", mag, mask)
 
 
+@pytest.mark.parametrize("index", [0, 1])
+def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
+    """_mcpc_3d_s returns the phase offset mcpc_3d_s computes and, as the
+    selected branch's unwrap, exactly what romeo_unwrap4d gives on the first
+    two echoes with that offset removed."""
+    from warpkit._core import romeo_unwrap4d
+    from warpkit.unwrap import _mcpc_3d_s, mcpc_3d_s
+
+    _, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask = _branch_flip_frame(
+        branch_flip_data, index
+    )
+    args = (mag0, mag1, phase0, phase1, te0, te1, mask)
+    offset, unwrapped_diff, pair = _mcpc_3d_s(*args, voxel_mask=score_mask)
+    public_offset, public_diff = mcpc_3d_s(*args, voxel_mask=score_mask)
+    assert offset.tobytes() == public_offset.tobytes()
+    assert unwrapped_diff.tobytes() == public_diff.tobytes()
+    expected_offset = np.angle(
+        np.exp(1j * (phase0 - ((te0 * unwrapped_diff) / (te1 - te0))))
+    )
+    assert offset.tobytes() == expected_offset.tobytes()
+
+    phases = np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
+    expected = romeo_unwrap4d(
+        phase=phases.astype(np.float32),
+        tes=np.array([te0, te1], dtype=np.float32),
+        weights="romeo",
+        mag=np.stack([mag0, mag1], axis=-1),
+        mask=mask,
+    )
+    assert pair.shape == expected.shape
+    assert pair.tobytes(order="A") == expected.tobytes(order="A")
+
+
 def test_unwrap_phases_echo_order_does_not_change_results(test_data):
     """Echoes given out of echo-time order give the same result as sorted
     input, with the unwrapped echoes returned in the order given."""

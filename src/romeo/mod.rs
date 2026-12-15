@@ -15,7 +15,7 @@ mod utility;
 mod voxel_quality;
 mod weights;
 
-pub use unwrap::{Unwrap3dOptions, unwrap_3d, unwrap_4d};
+pub use unwrap::{Unwrap3dOptions, unwrap_3d, unwrap_4d, unwrap_later_echoes};
 pub use voxel_quality::voxel_quality;
 pub use weights::{WeightInputs, calculate_weights_romeo};
 

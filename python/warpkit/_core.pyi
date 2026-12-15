@@ -33,6 +33,7 @@ __all__: list[str] = [
     "resample",
     "romeo_unwrap3d",
     "romeo_unwrap4d",
+    "romeo_unwrap_echoes",
     "romeo_voxelquality",
     "sum_frames",
     "temporal_consistency",
@@ -669,6 +670,46 @@ def romeo_unwrap4d(
     .. [1] Dymerska B, et al. "Phase unwrapping with a rapid opensource minimum
        spanning tree algorithm (ROMEO)." Magn Reson Med. 2021;85(4):2294-2308.
        doi:10.1002/mrm.28563
+    """
+
+def romeo_unwrap_echoes(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    start_echo: typing.SupportsInt | typing.SupportsIndex = 1,
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Unwrap the later echoes of multi-echo phase voxel by voxel.
+
+    This is the second step of :func:`romeo_unwrap4d` on its own: each echo
+    ``e >= start_echo`` is unwrapped against echo ``e - 1``'s unwrapped phase,
+    scaled by ``tes[e] / tes[e - 1]``. Echoes before `start_echo` are taken as
+    already unwrapped and returned unchanged.
+
+    Parameters
+    ----------
+    phase : array_like of float32, shape (nx, ny, nz, ne)
+        Phase in radians: unwrapped for echoes before `start_echo`, wrapped
+        from it on.
+    tes : array_like of float32, shape (ne,)
+        Echo times, in any consistent unit (only ratios are used).
+    start_echo : int, default 1
+        First echo to unwrap; at least 1. A value of ``ne`` or more returns
+        `phase` unchanged.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz, ne)
+        Unwrapped phase in radians.
+
+    Raises
+    ------
+    ValueError
+        If `phase` is not 4D, if `tes` does not have one entry per echo, or if
+        `start_echo` is less than 1.
+
+    See Also
+    --------
+    romeo_unwrap4d : Unwraps the first echo spatially, then runs this step.
     """
 
 def romeo_voxelquality(

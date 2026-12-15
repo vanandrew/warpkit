@@ -128,7 +128,16 @@ pub fn unwrap_4d(
         unwrap_3d(first, dims, opts)?;
     }
 
-    for e in 1..ne {
+    unwrap_later_echoes(wrapped, vol, tes, 1);
+    Ok(())
+}
+
+/// Step 2 of [`unwrap_4d`]: unwrap each echo `e >= start` of `wrapped`
+/// (`tes.len()` volumes of `vol` voxels), in place, voxel by voxel against
+/// echo e - 1 scaled by tes[e] / tes[e - 1]. Echoes before `start` must
+/// already be unwrapped; `start` is at least 1.
+pub fn unwrap_later_echoes(wrapped: &mut [f32], vol: usize, tes: &[f32], start: usize) {
+    for e in start.max(1)..tes.len() {
         let ratio = tes[e] / tes[e - 1];
         let (done, rest) = wrapped.split_at_mut(e * vol);
         let reference = &done[(e - 1) * vol..];
@@ -136,5 +145,4 @@ pub fn unwrap_4d(
             *value = unwrap_voxel(*value, r * ratio);
         }
     }
-    Ok(())
 }

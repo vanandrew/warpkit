@@ -31,6 +31,7 @@ from ._core import (
     phase_slopes,
     romeo_unwrap3d,
     romeo_unwrap4d,
+    romeo_unwrap_echoes,
     romeo_voxelquality,
     sum_frames,
     temporal_consistency,
@@ -136,6 +137,7 @@ def _evaluate_branch(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
+    mags: npt.NDArray[np.float32] | None = None,
 ):
     """Evaluate one candidate global 2*pi branch of the phase difference.
 
@@ -170,6 +172,10 @@ def _evaluate_branch(
     score_mask : numpy.ndarray
         Boolean mask of voxels used to compute the intercept score, shape
         ``(x, y, z)``.
+    mags : numpy.ndarray or None, default None
+        ``mag0`` and ``mag1`` stacked along a last axis as float32, shape
+        ``(x, y, z, 2)``. Every candidate uses the same stack, so
+        :func:`_select_branch` builds it once; if None it is built here.
 
     Returns
     -------
@@ -198,11 +204,10 @@ def _evaluate_branch(
     proposed_phases = (
         np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
     ).astype(np.float32)
+    if mags is None:
+        mags = np.stack([mag0, mag1], axis=-1).astype(np.float32)
     fieldmap, unwrapped_phases = get_dual_echo_fieldmap(
-        proposed_phases,
-        np.array([te0, te1], dtype=np.float32),
-        np.stack([mag0, mag1], axis=-1).astype(np.float32),
-        mask,
+        proposed_phases, np.array([te0, te1], dtype=np.float32), mags, mask
     )
     y0 = unwrapped_phases[score_mask, 0].astype(np.float64)
     y1 = unwrapped_phases[score_mask, 1].astype(np.float64)
@@ -286,6 +291,7 @@ def _select_branch(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
+    evaluated_out: dict | None = None,
 ) -> tuple[int, dict[int, float]]:
     """Select the global 2*pi branch of the unwrapped phase difference.
 
@@ -321,6 +327,10 @@ def _select_branch(
     score_mask : numpy.ndarray
         Boolean mask of voxels used for scoring and tie-breaking, shape
         ``(x, y, z)``.
+    evaluated_out : dict or None, default None
+        If given, filled with the :func:`_evaluate_branch` result of every
+        candidate, keyed by number of wraps, so the caller can reuse the
+        selected one's phase offset and unwrapped echoes.
 
     Returns
     -------
@@ -353,12 +363,25 @@ def _select_branch(
     # (field 17.7 Hz, 2.5 Hz under the half-wrap boundary) correct_global
     # flipped 19 of 243 frames by a full wrap; the tie-break fixes all 19 and
     # leaves the other 224 untouched.
+    mags = np.stack([mag0, mag1], axis=-1).astype(np.float32)
     evaluated = {
         n: _evaluate_branch(
-            n, unwrapped_diff, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask
+            n,
+            unwrapped_diff,
+            phase0,
+            phase1,
+            mag0,
+            mag1,
+            te0,
+            te1,
+            mask,
+            score_mask,
+            mags=mags,
         )
         for n in BRANCH_CANDIDATES
     }
+    if evaluated_out is not None:
+        evaluated_out.update(evaluated)
     scores = {n: e[0] for n, e in evaluated.items()}
     # Calibrate "how big is a wrong branch" two ways and take the stricter.
     # The analytic scale depends only on the TEs, so it still calibrates when
@@ -445,6 +468,39 @@ def mcpc_3d_s(
         Unwrapped phase difference ``phase1 - phase0`` in radians after branch
         selection, shape ``(x, y, z)``.
     """
+    phase_offset, unwrapped_diff, _ = _mcpc_3d_s(
+        mag0, mag1, phase0, phase1, te0, te1, mask, voxel_mask
+    )
+    return phase_offset, unwrapped_diff
+
+
+def _mcpc_3d_s(
+    mag0: npt.NDArray[np.float32],
+    mag1: npt.NDArray[np.float32],
+    phase0: npt.NDArray[np.float32],
+    phase1: npt.NDArray[np.float32],
+    te0: np.float32 | float,
+    te1: np.float32 | float,
+    mask: npt.NDArray[np.bool_],
+    voxel_mask: npt.NDArray[np.bool_] | None = None,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray[np.float32]]:
+    """Run :func:`mcpc_3d_s` and also return the selected branch's unwrap.
+
+    Parameters are those of :func:`mcpc_3d_s`.
+
+    Returns
+    -------
+    phase_offset : numpy.ndarray
+        Phase offset in radians, in ``[-pi, pi]``, shape ``(x, y, z)``.
+    unwrapped_diff : numpy.ndarray
+        Unwrapped phase difference ``phase1 - phase0`` in radians after branch
+        selection, shape ``(x, y, z)``.
+    unwrapped_pair : numpy.ndarray
+        ``romeo_unwrap4d`` of ``phase0`` and ``phase1`` with ``phase_offset``
+        removed (mask ``mask``, magnitude ``mag0``), shape ``(x, y, z, 2)``.
+        Branch selection computed it for every candidate; it is what
+        unwrapping the first two offset-corrected echoes would give.
+    """
     signal_diff = mag0 * mag1 * np.exp(1j * (phase1 - phase0))
     mag_diff = np.abs(signal_diff)
     phase_diff = np.angle(signal_diff)
@@ -458,8 +514,18 @@ def mcpc_3d_s(
     if voxel_mask is None:
         voxel_mask = _finish_brain_mask(_brain_mask_base(mag0), -2)
 
+    evaluated: dict = {}
     n_wraps, scores = _select_branch(
-        unwrapped_diff, phase0, phase1, mag0, mag1, te0, te1, mask, voxel_mask
+        unwrapped_diff,
+        phase0,
+        phase1,
+        mag0,
+        mag1,
+        te0,
+        te1,
+        mask,
+        voxel_mask,
+        evaluated_out=evaluated,
     )
     logging.info(
         "branch selection: n=%+d (intercepts=%s)",
@@ -467,12 +533,12 @@ def mcpc_3d_s(
         {n: f"{s_:.4e}" for n, s_ in scores.items()},
     )
 
+    # _evaluate_branch computed the selected branch's phase offset (from
+    # unwrapped_diff + 2*pi*n_wraps, the same expression as below) and its
+    # dual-echo unwrap; reuse both
+    _, phase_offset, _, unwrapped_pair = evaluated[n_wraps]
     unwrapped_diff = unwrapped_diff + 2 * np.pi * n_wraps
-
-    # compute the phase offset
-    return np.angle(
-        np.exp(1j * (phase0 - ((te0 * unwrapped_diff) / (te1 - te0))))
-    ), unwrapped_diff
+    return phase_offset, unwrapped_diff, unwrapped_pair
 
 
 def unwrap_phase(
@@ -581,7 +647,7 @@ def unwrap_phase(
         mask_data = mask_data_select > 0
 
     # Do MCPC-3D-S algo to compute phase offset
-    phase_offset, unwrapped_diff = mcpc_3d_s(
+    phase_offset, unwrapped_diff, unwrapped_pair = _mcpc_3d_s(
         mag_data[..., 0],
         mag_data[..., 1],
         phase_data[..., 0],
@@ -604,18 +670,15 @@ def unwrap_phase(
     # remove phase offset from data
     phase_data -= phase_offset[..., np.newaxis]
 
-    # unwrap the phase data
-    unwrapped = romeo_unwrap4d(
-        phase=phase_data,
-        tes=tes,
-        weights="romeo",
-        mag=mag_data,
-        mask=mask_data,
-        correct_global=True,
-        maxseeds=1,
-        merge_regions=False,
-        correct_regions=False,
-    )
+    # unwrap the phase data. romeo_unwrap4d unwraps echo 0 spatially (with
+    # echo 1 in the weights) and then each later echo voxel by voxel against
+    # the one before. Its first two echoes depend only on the first two
+    # offset-corrected echoes, the mask and mag echo 0, which is the dual-echo
+    # unwrap branch selection already ran for the selected branch: take it and
+    # unwrap only the remaining echoes
+    unwrapped = np.array(phase_data, dtype=np.float32, order="F")
+    unwrapped[..., :2] = unwrapped_pair
+    unwrapped = romeo_unwrap_echoes(unwrapped, tes, start_echo=2)
 
     # global mode correction
     # this computes the global mode offset for the first echo then tries to find the offset

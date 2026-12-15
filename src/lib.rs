@@ -41,6 +41,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(romeo::romeo_voxelquality, m)?)?;
     m.add_function(wrap_pyfunction!(romeo::romeo_unwrap3d, m)?)?;
     m.add_function(wrap_pyfunction!(romeo::romeo_unwrap4d, m)?)?;
+    m.add_function(wrap_pyfunction!(romeo::romeo_unwrap_echoes, m)?)?;
     m.add_function(wrap_pyfunction!(warps::invert_displacement_map, m)?)?;
     m.add_function(wrap_pyfunction!(warps::invert_displacement_field, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_jacobian_determinant, m)?)?;

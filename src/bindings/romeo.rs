@@ -440,3 +440,68 @@ pub fn romeo_unwrap4d<'py>(
     })?;
     to_farray(py, out, &shape)
 }
+
+/// Unwrap the later echoes of multi-echo phase voxel by voxel.
+///
+/// This is the second step of :func:`romeo_unwrap4d` on its own: each echo
+/// ``e >= start_echo`` is unwrapped against echo ``e - 1``'s unwrapped phase,
+/// scaled by ``tes[e] / tes[e - 1]``. Echoes before `start_echo` are taken as
+/// already unwrapped and returned unchanged.
+///
+/// Parameters
+/// ----------
+/// phase : array_like of float32, shape (nx, ny, nz, ne)
+///     Phase in radians: unwrapped for echoes before `start_echo`, wrapped
+///     from it on.
+/// tes : array_like of float32, shape (ne,)
+///     Echo times, in any consistent unit (only ratios are used).
+/// start_echo : int, default 1
+///     First echo to unwrap; at least 1. A value of ``ne`` or more returns
+///     `phase` unchanged.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float32, shape (nx, ny, nz, ne)
+///     Unwrapped phase in radians.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `phase` is not 4D, if `tes` does not have one entry per echo, or if
+///     `start_echo` is less than 1.
+///
+/// See Also
+/// --------
+/// romeo_unwrap4d : Unwraps the first echo spatially, then runs this step.
+#[pyfunction]
+#[pyo3(signature = (phase, tes, start_echo=1))]
+pub fn romeo_unwrap_echoes<'py>(
+    py: Python<'py>,
+    phase: &Bound<'py, PyAny>,
+    tes: &Bound<'py, PyAny>,
+    start_echo: i64,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let phase = as_farray::<f32>(phase)?;
+    if phase.ndim() != 4 {
+        return Err(value_error("romeo_unwrap_echoes: phase must be 4D"));
+    }
+    let shape = phase.shape().to_vec();
+    let ne = shape[3];
+    let tes = as_farray::<f32>(tes)?;
+    if tes.ndim() != 1 || tes.shape()[0] != ne {
+        return Err(value_error(
+            "romeo_unwrap_echoes: TEs must be 1D with length equal to number of echoes",
+        ));
+    }
+    if start_echo < 1 {
+        return Err(value_error(
+            "romeo_unwrap_echoes: start_echo must be at least 1",
+        ));
+    }
+    let start = usize::try_from(start_echo).unwrap_or(usize::MAX).min(ne);
+    let mut out = data(&phase)?.to_vec();
+    let tes_data = data(&tes)?;
+    let vol = shape[0] * shape[1] * shape[2];
+    py.detach(|| romeo::unwrap_later_echoes(&mut out, vol, tes_data, start));
+    to_farray(py, out, &shape)
+}
