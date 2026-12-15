@@ -4,6 +4,8 @@
 //! (copying only when the dtype or layout differs), the same coercion the
 //! pybind11 bindings applied. Kernels run with the GIL released.
 
+pub mod fieldmap;
+pub mod morphology;
 pub mod romeo;
 pub mod warps;
 

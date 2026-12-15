@@ -8,29 +8,39 @@ are :func:`unwrap_phases`, :func:`compute_field_maps` and
 :func:`unwrap_and_compute_field_maps`.
 """
 
+import gzip
 import logging
+import shutil
+import tempfile
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from scipy.ndimage import (
-    binary_dilation,
-    binary_erosion,
-    gaussian_filter,
-    generate_binary_structure,
-)
+from nibabel.arrayproxy import ArrayProxy
+from scipy.ndimage import gaussian_filter, generate_binary_structure
 from scipy.stats import mode
 from skimage.filters import threshold_otsu  # type: ignore
 
-from ._core import romeo_unwrap3d, romeo_unwrap4d, romeo_voxelquality
+from ._core import (
+    phase_slopes,
+    romeo_unwrap3d,
+    romeo_unwrap4d,
+    romeo_voxelquality,
+    temporal_consistency,
+)
 from .concurrency import run_executor
 from .model import weighted_regression
 from .utilities import (
+    _binary_dilation,
+    _binary_erosion,
     _brain_mask_base,
     _finish_brain_mask,
-    corr2_coeff,
     create_brain_mask,
     fill_holes,
     get_largest_connected_component,
@@ -552,18 +562,13 @@ def unwrap_phase(
         combined_mask = get_largest_connected_component(combined_mask)
 
         # erode then dilate
-        combined_mask = cast(
-            npt.NDArray[np.bool_], binary_erosion(combined_mask, strel, iterations=2)
-        )
+        combined_mask = _binary_erosion(combined_mask, strel, iterations=2)
         combined_mask = get_largest_connected_component(combined_mask)
-        combined_mask = cast(
-            npt.NDArray[np.bool_], binary_dilation(combined_mask, strel, iterations=2)
-        )
+        combined_mask = _binary_dilation(combined_mask, strel, iterations=2)
 
         # get a dilated version of the mask
-        combined_mask_dilated = cast(
-            npt.NDArray[np.bool_],
-            binary_dilation(combined_mask, strel, iterations=automask_dilation),
+        combined_mask_dilated = _binary_dilation(
+            combined_mask, strel, iterations=automask_dilation
         )
 
         # get sum of masks (we can select dilated vs original version by indexing)
@@ -645,48 +650,19 @@ def unwrap_phase(
     return unwrapped, final_mask
 
 
-def _mean_over_frames(
-    echo_1: npt.NDArray,
-    echo_1_frames: npt.NDArray | None,
-    mask: npt.NDArray[np.bool_],
-    indices: npt.NDArray[np.intp],
-) -> npt.NDArray:
-    """Average the selected frames of ``echo_1`` at the voxels in ``mask``.
+def _regression_precision(
+    weights: npt.NDArray, x: npt.NDArray, y: npt.NDArray
+) -> dict[str, bool]:
+    """Say which products :func:`weighted_regression` would form in float32.
 
-    Parameters
-    ----------
-    echo_1 : numpy.ndarray
-        Data of shape ``(x, y, z, frame)``.
-    echo_1_frames : numpy.ndarray or None
-        The same data, frame-major and C-contiguous, shape
-        ``(frame, x, y, z)``, or None.
-    mask : numpy.ndarray of bool
-        Voxels to average, shape ``(x, y, z)``.
-    indices : numpy.ndarray of int
-        Frames to average, in ascending order.
-
-    Returns
-    -------
-    numpy.ndarray
-        Voxelwise mean over ``indices``, one value per voxel in ``mask``.
+    The compiled fits take float64 weights and are told which of ``w * x``
+    and ``w * y`` numpy computes in float32 for these dtypes, so that they
+    round them the same way.
     """
-    if (
-        echo_1_frames is None
-        or echo_1.dtype != np.float32
-        or len(indices) == 0
-        # a single row is C-contiguous too, so np.mean would sum it pairwise
-        or np.count_nonzero(mask) < 2
-    ):
-        return np.mean(echo_1[mask][:, indices], axis=-1)
-    # ``echo_1[mask][:, indices]`` comes out Fortran-ordered, so np.mean adds
-    # the selected frames one at a time, in order, in float32, and then divides
-    # by an intp count. Doing exactly that with whole contiguous frames gives
-    # the same bits without gathering an (n_voxels, n_frames) copy.
-    total = echo_1_frames[indices[0]].copy()
-    for i in indices[1:]:
-        total += echo_1_frames[i]
-    summed = total[mask]
-    return np.true_divide(summed, np.intp(len(indices)), out=summed, casting="unsafe")
+    return {
+        "wx_float32": np.result_type(weights.dtype, x.dtype) == np.float32,
+        "wy_float32": np.result_type(weights.dtype, y.dtype) == np.float32,
+    }
 
 
 def check_temporal_consistency_corr(
@@ -709,7 +685,8 @@ def check_temporal_consistency_corr(
     echo closest to that average. Each later echo is then shifted voxelwise
     by the integer multiple of 2*pi closest to the prediction of a
     magnitude-weighted, through-origin linear fit of phase against echo time
-    over the preceding echoes.
+    over the preceding echoes. The work is done by the compiled
+    :func:`warpkit._core.temporal_consistency`, with the GIL released.
 
     Parameters
     ----------
@@ -719,7 +696,9 @@ def check_temporal_consistency_corr(
     unwrapped_echo_1 : numpy.ndarray
         Unwrapped first-echo phase in radians for all frames, shape
         ``(x, y, z, frame)``. Used as the reference for the correlation and
-        the voxelwise average; not modified.
+        the voxelwise average; not modified. Pass it Fortran-ordered (as
+        :func:`numpy.asfortranarray` makes it) when calling this for many
+        frames: any other layout is copied on every call.
     tes : numpy.ndarray
         Echo times in milliseconds, one per echo.
     mag : list[nibabel.Nifti1Image]
@@ -737,11 +716,10 @@ def check_temporal_consistency_corr(
         Minimum correlation with frame ``t`` for a frame to contribute to the
         voxelwise average.
     echo_1_frames : numpy.ndarray or None, default None
-        The same data as ``unwrapped_echo_1`` stored frame-major, shape
-        ``(frame, x, y, z)``, C-contiguous. Optional: when given, the
-        voxelwise average is accumulated from whole frames, which is much
-        faster and gives the same result.
+        Ignored. Accepted for backwards compatibility: it was a frame-major
+        copy of ``unwrapped_echo_1`` that sped up the voxelwise average.
     """
+    del echo_1_frames  # accepted for backwards compatibility; no longer needed
     logging.info(f"Computing temporal consistency check for frame: {t}")
 
     # generate brain mask (with 1 voxel erosion)
@@ -749,56 +727,21 @@ def check_temporal_consistency_corr(
     mag_shortest = mag[echo_idx].dataobj[..., frame_idx]
     brain_mask = create_brain_mask(mag_shortest, -1)
 
-    # get the current frame phase
-    current_frame_data = unwrapped_echo_1[brain_mask, t][:, np.newaxis]
-
-    # get the correlation between the current frame and all other frames
-    corr = corr2_coeff(current_frame_data, unwrapped_echo_1[brain_mask, :]).ravel()
-
-    # threshold the RD
-    tmask = corr > threshold
-
-    # get indices of mask
-    indices = np.where(tmask)[0]
-
-    # get mask for frame
-    mask = masks[..., t] > 0
-
-    # for each frame compute the mean value along the time axis (masked by indices and mask)
-    mean_voxels = _mean_over_frames(unwrapped_echo_1, echo_1_frames, mask, indices)
-
-    # for this frame figure out the integer multiple that minimizes the value to the mean voxel
-    int_map = np.round((mean_voxels - unwrapped_echo_1[mask, t]) / (2 * np.pi)).astype(
-        int
+    # weights for the regression through the earlier echoes
+    weights = np.stack([m.dataobj[..., frame_idx] for m in mag], axis=-1)
+    tes = np.asarray(tes)
+    frame = unwrapped_data[..., t]
+    unwrapped_data[..., t] = temporal_consistency(
+        frame,
+        unwrapped_echo_1,
+        t,
+        brain_mask,
+        masks[..., t] > 0,
+        weights,
+        tes,
+        threshold=threshold,
+        **_regression_precision(weights, tes, frame),
     )
-
-    # correct the data using the integer map
-    unwrapped_data[mask, 0, t] += 2 * np.pi * int_map
-
-    # format weight matrix
-    weights_mat = np.stack([m.dataobj[..., frame_idx] for m in mag], axis=-1)[mask].T
-
-    # form design matrix
-    x_mat = tes[:, np.newaxis]
-
-    # fit subsequent echos to the weighted linear regression from the first echo
-    for echo in range(1, unwrapped_data.shape[-2]):
-        # form response matrix
-        y_mat = unwrapped_data[mask, :echo, t].T
-
-        # fit model to data
-        coefficients, _ = weighted_regression(x_mat[:echo], y_mat, weights_mat[:echo])
-
-        # get the predicted values for this echo
-        y_pred = coefficients * tes[echo]
-
-        # compute the difference and get the integer multiple map
-        int_map = np.round(
-            (y_pred - unwrapped_data[mask, echo, t]) / (2 * np.pi)
-        ).astype(int)
-
-        # correct the data using the integer map
-        unwrapped_data[mask, echo, t] += 2 * np.pi * int_map
 
 
 def compute_field_map(
@@ -812,7 +755,10 @@ def compute_field_map(
 
     In each voxel, the unwrapped phase is fit against echo time with a
     magnitude-weighted, through-origin linear regression; the slope is
-    converted from radians per millisecond to Hz.
+    converted from radians per millisecond to Hz. The fit is the compiled
+    :func:`warpkit._core.phase_slopes`, which gives the same result as
+    :func:`warpkit.model.weighted_regression` (bit for bit with fewer than 8
+    echoes) with the GIL released.
 
     Parameters
     ----------
@@ -834,13 +780,16 @@ def compute_field_map(
         Field map in Hz, shape ``(x, y, z)``.
     """
     logging.info(f"Computing field map for frame: {frame_num}")
-    unwrapped_mat = unwrapped_mat.reshape(-1, num_echos).T
     mag_data = np.stack([m.dataobj[..., frame_num] for m in mag], axis=-1).astype(
         np.float32
     )
-    weights = mag_data.reshape(-1, num_echos).T
-    b0 = weighted_regression(tes_mat, unwrapped_mat, weights)[0].T.reshape(
-        *mag_data.shape[:3]
+    unwrapped_mat = np.reshape(unwrapped_mat, (*mag_data.shape[:3], num_echos))
+    tes = np.asarray(tes_mat).ravel()
+    b0 = phase_slopes(
+        unwrapped_mat,
+        mag_data,
+        tes,
+        **_regression_precision(mag_data, tes, unwrapped_mat),
     )
     b0 *= 1000 / (2 * np.pi)
     return b0
@@ -929,6 +878,38 @@ def _replace_in_union(
     field_maps[union_mask] = values
 
 
+def _rank_k_reconstruction(x: npt.NDArray, k: int) -> npt.NDArray[np.float64]:
+    """Return the best rank-``k`` approximation of a tall matrix.
+
+    This is ``u[:, :k] * s[:k] @ vt[:k]`` from the thin SVD of ``x``, which
+    equals ``x @ v_k @ v_k.T`` for ``v_k`` the top ``k`` right singular
+    vectors. Those are the top ``k`` eigenvectors of the small
+    ``(n_cols, n_cols)`` Gram matrix ``x.T @ x``, so this finds them with a
+    symmetric eigendecomposition of it instead of decomposing ``x`` itself:
+    for a field-map matrix (voxels by frames) that is 20 to 30 times faster
+    than the SVD and its cost grows only linearly with the number of voxels.
+    Everything is computed in float64, so squaring the singular values in the
+    Gram matrix costs no accuracy at float32 output precision.
+
+    Parameters
+    ----------
+    x : numpy.ndarray
+        Matrix of shape ``(n_rows, n_cols)``, with ``n_rows >= n_cols``.
+    k : int
+        Rank of the approximation, at most ``n_cols``.
+
+    Returns
+    -------
+    numpy.ndarray
+        The rank-``k`` approximation, float64, shape ``(n_rows, n_cols)``.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    # eigh returns the eigenvalues in ascending order
+    _, vecs = np.linalg.eigh(x.T @ x)
+    v_k = vecs[:, ::-1][:, :k]
+    return (x @ v_k) @ v_k.T
+
+
 def svd_filtering(
     field_maps: npt.NDArray,
     new_masks: npt.NDArray,
@@ -983,31 +964,21 @@ def svd_filtering(
         # compute the union of all the masks
         union_mask = np.sum(new_masks, axis=-1) > 0
 
-        # do temporal filtering of border voxels with SVD
-        u, s, vt = np.linalg.svd(smoothed_field_maps[union_mask], full_matrices=False)
+        # first pass: temporal filtering of the smoothed border voxels with SVD
+        recon = _rank_k_reconstruction(smoothed_field_maps[union_mask], border_filt[0])
         del smoothed_field_maps
 
-        # first pass of SVD filtering
-        recon = np.dot(
-            u[:, : border_filt[0]] * s[: border_filt[0]], vt[: border_filt[0], :]
-        )
+        # set the border voxels in the field map to the recon values
+        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
+        # free the reconstruction before the next pass allocates its own
+        del recon
+
+        # second SVD filtering pass
+        recon = _rank_k_reconstruction(field_maps[union_mask], border_filt[1])
 
         # set the border voxels in the field map to the recon values
         _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
-        # free the factors before the next SVD allocates its own
-        del u, s, vt, recon
-
-        # do second SVD filtering pass
-        u, s, vt = np.linalg.svd(field_maps[union_mask], full_matrices=False)
-
-        # second pass of SVD filtering
-        recon = np.dot(
-            u[:, : border_filt[1]] * s[: border_filt[1]], vt[: border_filt[1], :]
-        )
-
-        # set the border voxels in the field map to the recon values
-        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
-        del u, s, vt, recon
+        del recon
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
@@ -1017,11 +988,8 @@ def svd_filtering(
         # compute the union of all the masks
         union_mask = np.sum(new_masks, axis=-1) > 0
 
-        # compute SVD
-        u, s, vt = np.linalg.svd(field_maps[union_mask], full_matrices=False)
-
-        # only keep the first n_components components
-        recon = np.dot(u[:, :svd_filt] * s[:svd_filt], vt[:svd_filt, :])
+        # reconstruct from the first svd_filt SVD components
+        recon = _rank_k_reconstruction(field_maps[union_mask], svd_filt)
 
         # set the voxel values in the mask to the recon values
         _replace_in_union(field_maps, union_mask, recon, new_masks > 0)
@@ -1174,8 +1142,12 @@ def unwrap_phases(
     mag = [mag[i] for i in echo_order]
 
     # allocate space for unwrapped phases and per-frame masks
-    unwrapped = np.zeros((*phase[0].shape[:3], len(tes), len(frames)), dtype=np.float32)
-    new_masks = np.zeros((*mag[0].shape[:3], len(frames)), dtype=np.int8)
+    # Fortran order keeps each frame (and each echo of it) contiguous: frames
+    # are written and read one at a time, and the outputs are NIfTI volumes.
+    unwrapped = np.zeros(
+        (*phase[0].shape[:3], len(tes), len(frames)), dtype=np.float32, order="F"
+    )
+    new_masks = np.zeros((*mag[0].shape[:3], len(frames)), dtype=np.int8, order="F")
 
     # FOR DEBUGGING
     if debug:
@@ -1279,18 +1251,14 @@ def unwrap_phases(
 
     if not debug:
         # Make a copy of the first echo data, as frames are corrected in place
-        # while others still read it; also keep it frame-major so the
-        # voxelwise average can add whole contiguous frames.
-        unwrapped_echo_1 = unwrapped[..., 0, :].copy()
-        echo_1_frames = np.ascontiguousarray(np.moveaxis(unwrapped_echo_1, -1, 0))
-
-        def check_frame(*args):
-            return check_temporal_consistency_corr(*args, echo_1_frames=echo_1_frames)
+        # while others still read it. Fortran order keeps each frame
+        # contiguous and is what the compiled check reads without a copy.
+        unwrapped_echo_1 = np.asfortranarray(unwrapped[..., 0, :])
 
         run_executor(
             ncpus=n_cpus,
             type="thread",
-            fn=check_frame,
+            fn=check_temporal_consistency_corr,
             iterator=temporal_consistency_iterator(
                 unwrapped, unwrapped_echo_1, tes, mag, frames, new_masks
             ),
@@ -1392,9 +1360,14 @@ def compute_field_maps(
     tes = cast(npt.NDArray[np.float32], np.array(tes, dtype=np.float32))
 
     # stack per-echo 4D unwrapped images into (x, y, z, n_echoes, n_frames)
-    unwrapped_arr = np.stack(
-        [np.asarray(u.dataobj, dtype=np.float32) for u in unwrapped], axis=-2
+    # Fortran order keeps each frame contiguous for the per-frame fits
+    unwrapped_arr = np.empty(
+        (*unwrapped[0].shape[:3], len(unwrapped), unwrapped[0].shape[3]),
+        dtype=np.float32,
+        order="F",
     )
+    for echo, u in enumerate(unwrapped):
+        unwrapped_arr[..., echo, :] = np.asarray(u.dataobj, dtype=np.float32)
     new_masks = np.asarray(masks.dataobj, dtype=np.int8)
     n_frames = unwrapped_arr.shape[-1]
 
@@ -1481,6 +1454,85 @@ def _select_frames(
     return selected
 
 
+def _gzipped_proxy(img: nib.Nifti1Image) -> ArrayProxy | None:
+    """Return the image's data proxy if it reads a gzipped file, else None."""
+    proxy = img.dataobj
+    if type(proxy) is not ArrayProxy:
+        return None
+    file_like = proxy.file_like
+    if not isinstance(file_like, str | Path) or not str(file_like).endswith(".gz"):
+        return None
+    return proxy
+
+
+@contextmanager
+def _decompressed_inputs(
+    imgs: Sequence[nib.Nifti1Image], n_cpus: int
+) -> Iterator[list[nib.Nifti1Image]]:
+    """Give gzipped images an uncompressed copy of their data for the duration.
+
+    MEDIC reads every magnitude frame three times (unwrapping, the temporal
+    consistency check and the field-map fit) and every phase frame once. Read
+    from a ``.nii.gz``, each of those reads decompresses the frame again. This
+    decompresses each gzipped file once, into a temporary directory, and
+    returns images that read the same bytes from there: their data proxies
+    keep the shape, dtype, offset and scaling of the originals, and their
+    affines and headers are the originals', so the arrays read are identical.
+
+    Images that are not file-backed ``.nii.gz`` images are returned unchanged,
+    and so is everything when the temporary directory lacks the space.
+
+    Parameters
+    ----------
+    imgs : Sequence[nibabel.Nifti1Image]
+        Input images.
+    n_cpus : int
+        Number of files decompressed at once.
+
+    Yields
+    ------
+    list[nibabel.Nifti1Image]
+        The images, in the same order. The uncompressed copies are deleted
+        when the context exits, so the images must not be read after that.
+    """
+    proxies = [_gzipped_proxy(img) for img in imgs]
+    gzipped = [i for i, p in enumerate(proxies) if p is not None]
+    if not gzipped:
+        yield list(imgs)
+        return
+    with tempfile.TemporaryDirectory(prefix="warpkit-") as tmp:
+        needed = 0
+        for i in gzipped:
+            proxy = cast(ArrayProxy, proxies[i])
+            needed += proxy.offset + int(np.prod(proxy.shape)) * proxy.dtype.itemsize
+        free = shutil.disk_usage(tmp).free
+        # leave room for whatever else wants the temporary directory
+        if needed > free // 2:
+            logging.info(
+                "Not decompressing inputs: %d bytes needed, %d free in %s",
+                needed,
+                free,
+                tmp,
+            )
+            yield list(imgs)
+            return
+
+        def decompress(i: int) -> nib.Nifti1Image:
+            proxy = cast(ArrayProxy, proxies[i])
+            path = Path(tmp) / f"{i}.nii"
+            with gzip.open(proxy.file_like, "rb") as src, open(path, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 22)
+            spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
+            new_proxy = ArrayProxy(str(path), spec, order=proxy.order)
+            return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)
+
+        out = list(imgs)
+        with ThreadPoolExecutor(max(1, min(n_cpus, len(gzipped)))) as pool:
+            for i, img in zip(gzipped, pool.map(decompress, gzipped), strict=True):
+                out[i] = img
+        yield out
+
+
 def unwrap_and_compute_field_maps(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -1547,26 +1599,29 @@ def unwrap_and_compute_field_maps(
     compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
-    unwrapped_imgs, masks_img = unwrap_phases(
-        phase,
-        mag,
-        tes,
-        mask=mask,
-        automask=automask,
-        automask_dilation=automask_dilation,
-        frames=frames,
-        n_cpus=n_cpus,
-        debug=debug,
-    )
-    # compute_field_maps pairs output frame i with magnitude frame i, so give it
-    # the magnitude frames that were unwrapped (as 4D, for 3D input) rather than
-    # the full input series.
-    return compute_field_maps(
-        unwrapped_imgs,
-        masks_img,
-        _select_frames(mag, frames),
-        tes,
-        border_filt=border_filt,
-        svd_filt=svd_filt,
-        n_cpus=n_cpus,
-    )
+    n_phase = len(phase)
+    with _decompressed_inputs([*phase, *mag], n_cpus) as imgs:
+        phase, mag = imgs[:n_phase], imgs[n_phase:]
+        unwrapped_imgs, masks_img = unwrap_phases(
+            phase,
+            mag,
+            tes,
+            mask=mask,
+            automask=automask,
+            automask_dilation=automask_dilation,
+            frames=frames,
+            n_cpus=n_cpus,
+            debug=debug,
+        )
+        # compute_field_maps pairs output frame i with magnitude frame i, so
+        # give it the magnitude frames that were unwrapped (as 4D, for 3D
+        # input) rather than the full input series.
+        return compute_field_maps(
+            unwrapped_imgs,
+            masks_img,
+            _select_frames(mag, frames),
+            tes,
+            border_filt=border_filt,
+            svd_filt=svd_filt,
+            n_cpus=n_cpus,
+        )

@@ -1,7 +1,8 @@
 //! warpkit's compiled core: ROMEO phase unwrapping and the warp kernels,
 //! exposed to Python as `warpkit._core`.
 //!
-//! The kernels (`romeo`, `warps`, `geometry`, `parallel`) are plain Rust with
+//! The kernels (`romeo`, `warps`, `morphology`, `fieldmap`, `geometry`,
+//! `parallel`) are plain Rust with
 //! no PyO3 types; `bindings` converts arguments and releases the GIL around
 //! them.
 
@@ -11,15 +12,19 @@
 
 mod bindings;
 mod error;
+mod fieldmap;
 mod geometry;
+mod morphology;
 mod parallel;
 mod romeo;
 mod warps;
 
 use pyo3::prelude::*;
 
-/// Compiled core of warpkit: ROMEO phase unwrapping and warp operations
-/// (displacement inversion, resampling, Jacobian determinant, Hausdorff distance).
+/// Compiled core of warpkit: ROMEO phase unwrapping, warp operations
+/// (displacement inversion, resampling, Jacobian determinant, Hausdorff distance)
+/// binary morphology on 3D masks, and MEDIC's per-frame field-map fit and
+/// temporal-consistency correction.
 ///
 /// These are low-level functions that operate on plain NumPy arrays. Most users
 /// should call the NIfTI-aware wrappers in :mod:`warpkit.unwrap` and
@@ -30,7 +35,7 @@ use pyo3::prelude::*;
 /// copying when necessary.
 #[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    use bindings::{romeo, warps};
+    use bindings::{fieldmap, morphology, romeo, warps};
     bindings::warm_up(m.py())?;
     m.add_function(wrap_pyfunction!(romeo::calculate_weights, m)?)?;
     m.add_function(wrap_pyfunction!(romeo::romeo_voxelquality, m)?)?;
@@ -41,5 +46,14 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(warps::compute_jacobian_determinant, m)?)?;
     m.add_function(wrap_pyfunction!(warps::resample, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_hausdorff_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;
+    m.add_function(wrap_pyfunction!(fieldmap::temporal_consistency, m)?)?;
+    m.add_function(wrap_pyfunction!(morphology::binary_erosion, m)?)?;
+    m.add_function(wrap_pyfunction!(morphology::binary_dilation, m)?)?;
+    m.add_function(wrap_pyfunction!(morphology::binary_fill_holes, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        morphology::largest_connected_component,
+        m
+    )?)?;
     Ok(())
 }

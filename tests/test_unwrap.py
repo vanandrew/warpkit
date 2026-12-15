@@ -1,6 +1,10 @@
+from pathlib import Path
+from typing import cast
+
 import nibabel as nib
 import numpy as np
 import pytest
+from nibabel.arrayproxy import ArrayProxy
 from numpy.testing import assert_allclose
 
 from warpkit import unwrap as unwrap_mod
@@ -516,23 +520,160 @@ def test_unwrap_phases_echo_order_does_not_change_results(test_data):
     assert_allclose(shuffled_fmaps.get_fdata(), sorted_fmaps.get_fdata(), atol=1e-4)
 
 
-@pytest.mark.parametrize("n_voxels", [0, 1, 2, 60])
-def test_mean_over_frames_matches_masked_mean(n_voxels):
-    """The frame-major average reproduces np.mean of the masked gather bit for bit."""
-    from warpkit.unwrap import _mean_over_frames
+def _temporal_reference(unwrapped_data, unwrapped_echo_1, tes, mag, t, masks, thr):
+    """The numpy implementation check_temporal_consistency_corr replaced."""
+    from warpkit.model import weighted_regression
+    from warpkit.utilities import corr2_coeff, create_brain_mask
 
-    rng = np.random.default_rng(n_voxels)
-    echo_1 = rng.normal(0.0, 3.0, (6, 5, 4, 30)).astype(np.float32)
-    frames = np.ascontiguousarray(np.moveaxis(echo_1, -1, 0))
-    mask = np.zeros(echo_1.shape[:3], dtype=bool)
-    mask.flat[rng.choice(mask.size, n_voxels, replace=False)] = True
-    for k in (1, 2, 7, 8, 9, 30):
-        indices = np.sort(rng.choice(30, k, replace=False))
-        with np.errstate(invalid="ignore"):
-            expected = np.mean(echo_1[mask][:, indices], axis=-1)
-            got = _mean_over_frames(echo_1, frames, mask, indices)
-        np.testing.assert_array_equal(got, expected)
-        np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+    brain_mask = create_brain_mask(mag[np.argmin(tes)].dataobj[..., t], -1)
+    current = unwrapped_echo_1[brain_mask, t][:, np.newaxis]
+    corr = corr2_coeff(current, unwrapped_echo_1[brain_mask, :]).ravel()
+    indices = np.where(corr > thr)[0]
+    mask = masks[..., t] > 0
+    mean_voxels = np.mean(unwrapped_echo_1[mask][:, indices], axis=-1)
+    int_map = np.round((mean_voxels - unwrapped_echo_1[mask, t]) / (2 * np.pi))
+    unwrapped_data[mask, 0, t] += 2 * np.pi * int_map.astype(int)
+    weights_mat = np.stack([m.dataobj[..., t] for m in mag], axis=-1)[mask].T
+    x_mat = tes[:, np.newaxis]
+    for echo in range(1, unwrapped_data.shape[-2]):
+        y_mat = unwrapped_data[mask, :echo, t].T
+        coefficients, _ = weighted_regression(x_mat[:echo], y_mat, weights_mat[:echo])
+        y_pred = coefficients * tes[echo]
+        int_map = np.round((y_pred - unwrapped_data[mask, echo, t]) / (2 * np.pi))
+        unwrapped_data[mask, echo, t] += 2 * np.pi * int_map.astype(int)
+
+
+def _temporal_data(n_echoes, mag_dtype, seed=0):
+    """Frames of two families (well and poorly correlated), with injected
+    wraps, and a bright blob of magnitude for the brain mask."""
+    rng = np.random.default_rng(seed)
+    shape, n_frames = (14, 13, 10), 12
+    tes = np.linspace(12.0, 12.0 + 20.0 * (n_echoes - 1), n_echoes)
+    grid = np.stack(np.meshgrid(*(np.linspace(-1, 1, n) for n in shape), indexing="ij"))
+    field = 0.05 * (1.0 + grid[0] + 0.5 * grid[1] ** 2)
+    other = 0.05 * (1.0 - grid[2] + grid[0] * grid[1])
+    unwrapped = np.empty((*shape, n_echoes, n_frames), dtype=np.float32)
+    for f in range(n_frames):
+        base = field if f % 3 else other
+        noise = rng.normal(0.0, 0.01, (*shape, n_echoes))
+        unwrapped[..., f] = base[..., None] * tes + noise
+    wraps = rng.integers(-1, 2, unwrapped.shape) * (rng.random(unwrapped.shape) < 0.1)
+    unwrapped += (2 * np.pi * wraps).astype(np.float32)
+    blob = np.exp(-(grid**2).sum(0) * 2.0)
+    mag = []
+    for e in range(n_echoes):
+        data = (blob[..., None] * 3000.0 * np.exp(-tes[e] / 50.0)) + rng.uniform(
+            0, 200, (*shape, n_frames)
+        )
+        mag.append(nib.Nifti1Image(data.astype(mag_dtype), np.eye(4)))
+    masks = (rng.random((*shape, n_frames)) < 0.7).astype(np.int8)
+    return unwrapped, tes, mag, masks
+
+
+@pytest.mark.parametrize("n_echoes", [2, 3, 5])
+@pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
+def test_temporal_consistency_matches_numpy_reference(n_echoes, mag_dtype):
+    """The compiled check makes the same corrections as the numpy code it
+    replaced, bit for bit, for integer and float magnitudes."""
+    from warpkit.unwrap import check_temporal_consistency_corr
+
+    unwrapped, tes, mag, masks = _temporal_data(n_echoes, mag_dtype)
+    expected = unwrapped.copy()
+    echo_1 = unwrapped[..., 0, :].copy()
+    for t in range(unwrapped.shape[-1]):
+        _temporal_reference(expected, echo_1, tes, mag, t, masks, 0.98)
+        check_temporal_consistency_corr(
+            unwrapped, np.asfortranarray(echo_1), tes, mag, t, t, masks
+        )
+    assert not np.array_equal(expected, _temporal_data(n_echoes, mag_dtype)[0])
+    np.testing.assert_array_equal(unwrapped, expected)
+
+
+@pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7])
+@pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
+def test_compute_field_map_matches_weighted_regression(n_echoes, mag_dtype):
+    """The compiled fit gives weighted_regression's slopes bit for bit below
+    8 echoes, including voxels whose weights are all zero."""
+    from warpkit.model import weighted_regression
+    from warpkit.unwrap import compute_field_map
+
+    rng = np.random.default_rng(n_echoes)
+    shape = (7, 6, 5)
+    tes = np.linspace(10.0, 70.0, n_echoes).astype(np.float32)
+    phase = rng.normal(0.0, 30.0, (*shape, n_echoes)).astype(np.float32)
+    data = rng.uniform(0, 4000, (*shape, n_echoes, 2)).astype(mag_dtype)
+    data[0, 0, 0] = 0
+    mag = [nib.Nifti1Image(data[..., e, :], np.eye(4)) for e in range(n_echoes)]
+    got = compute_field_map(phase, mag, n_echoes, tes[:, None], 1)
+
+    weights = data[..., 1].astype(np.float32).reshape(-1, n_echoes).T
+    y = phase.reshape(-1, n_echoes).T
+    expected = weighted_regression(tes[:, None], y, weights)[0].reshape(shape)
+    expected *= 1000 / (2 * np.pi)
+    np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+
+
+@pytest.mark.parametrize(
+    ("w_dtype", "x_dtype"),
+    [(np.uint16, np.float64), (np.uint16, np.float32), (np.float64, np.float32)],
+)
+def test_phase_slopes_matches_weighted_regression_dtypes(w_dtype, x_dtype):
+    """The precision flags reproduce numpy's promotion of w * x and w * y."""
+    from warpkit._core import phase_slopes
+    from warpkit.model import weighted_regression
+    from warpkit.unwrap import _regression_precision
+
+    rng = np.random.default_rng(3)
+    tes = np.array([11.0, 29.5, 48.25], dtype=x_dtype)
+    phase = rng.normal(0.0, 30.0, (5, 4, 3, 3)).astype(np.float32)
+    weights = rng.uniform(0, 4000, phase.shape).astype(w_dtype)
+    got = phase_slopes(
+        phase, weights, tes, **_regression_precision(weights, tes, phase)
+    )
+    expected = weighted_regression(
+        tes[:, None], phase.reshape(-1, 3).T, weights.reshape(-1, 3).T
+    )[0].reshape(phase.shape[:3])
+    np.testing.assert_array_equal(got, expected)
+
+
+def test_phase_slopes_rejects_mismatched_shapes():
+    from warpkit._core import phase_slopes
+
+    phase = np.zeros((2, 2, 2, 3), dtype=np.float32)
+    with pytest.raises(ValueError, match="same shape as phase"):
+        phase_slopes(phase, np.zeros((2, 2, 2, 2)), np.ones(3))
+    with pytest.raises(ValueError, match="one entry per echo"):
+        phase_slopes(phase, np.zeros(phase.shape), np.ones(2))
+    with pytest.raises(ValueError, match="must be 4D"):
+        phase_slopes(phase[..., 0], np.zeros((2, 2, 2)), np.ones(3))
+
+
+def test_temporal_consistency_rejects_bad_arguments():
+    from warpkit._core import temporal_consistency
+
+    frame = np.zeros((2, 2, 2, 3), dtype=np.float32)
+    echo_1 = np.zeros((2, 2, 2, 4), dtype=np.float32)
+    mask = np.ones((2, 2, 2), dtype=bool)
+    weights = np.ones(frame.shape)
+    with pytest.raises(ValueError, match="t is out of range"):
+        temporal_consistency(frame, echo_1, 4, mask, mask, weights, np.ones(3))
+    with pytest.raises(ValueError, match="same spatial shape"):
+        temporal_consistency(frame, echo_1, 0, mask[:1], mask, weights, np.ones(3))
+    with pytest.raises(ValueError, match="one entry per echo"):
+        temporal_consistency(frame, echo_1, 0, mask, mask, weights, np.ones(2))
+
+
+def test_rank_k_reconstruction_matches_svd():
+    from warpkit.unwrap import _rank_k_reconstruction
+
+    rng = np.random.default_rng(5)
+    x = rng.normal(0.0, 1.0, (500, 3)) @ rng.normal(0.0, 1.0, (3, 20))
+    x += rng.normal(0.0, 0.01, x.shape)
+    u, s, vt = np.linalg.svd(x, full_matrices=False)
+    for k in (1, 3, 20):
+        expected = (u[:, :k] * s[:k]) @ vt[:k]
+        assert_allclose(_rank_k_reconstruction(x, k), expected, atol=1e-9)
 
 
 def _svd_filtering_reference(field_maps, new_masks, voxel_size, n_frames, bf, sf):
@@ -562,8 +703,9 @@ def _svd_filtering_reference(field_maps, new_masks, voxel_size, n_frames, bf, sf
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_svd_filtering_matches_reference(dtype):
-    """svd_filtering reproduces the original loop implementation exactly,
-    including its float32 rounding of the reconstruction for float64 input."""
+    """svd_filtering reproduces the original loop implementation, which used
+    full SVDs, to float32 precision (the reconstructions come from the Gram
+    matrix's eigenvectors instead)."""
     rng = np.random.default_rng(7)
     shape = (9, 8, 7, 12)
     field_maps = rng.normal(0.0, 20.0, shape).astype(dtype)
@@ -572,7 +714,8 @@ def test_svd_filtering_matches_reference(dtype):
     _svd_filtering_reference(expected, new_masks, 2.0, 12, (1, 5), 10)
     svd_filtering(field_maps, new_masks, 2.0, 12, (1, 5), 10)
     assert field_maps.dtype == dtype
-    np.testing.assert_array_equal(field_maps, expected)
+    # values are ~N(0, 20); float32 rounding of them is ~1e-6
+    assert_allclose(field_maps, expected, rtol=0, atol=5e-5)
 
 
 def test_svd_filtering_rounds_reconstruction_to_float32():
@@ -580,3 +723,69 @@ def test_svd_filtering_rounds_reconstruction_to_float32():
     new_masks = np.ones((1, 1, 1, 1), dtype=np.int8)
     svd_filtering(field_maps, new_masks, 2.0, 1, (1, 5), 1)
     assert field_maps[0, 0, 0, 0] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# decompressing gzipped inputs once
+# ---------------------------------------------------------------------------
+
+
+def _load(path) -> nib.Nifti1Image:
+    return cast(nib.Nifti1Image, nib.load(path))
+
+
+def _file_like(img: nib.Nifti1Image) -> str:
+    return str(cast(ArrayProxy, img.dataobj).file_like)
+
+
+def test_decompressed_inputs_read_the_same_data(tmp_path):
+    from warpkit.unwrap import _decompressed_inputs
+
+    rng = np.random.default_rng(0)
+    data = rng.integers(0, 4000, (5, 4, 3, 6)).astype(np.int16)
+    affine = np.diag([2.0, 2.0, 3.0, 1.0])
+    gz = nib.Nifti1Image(data, affine)
+    gz.header.set_data_dtype(np.int16)
+    gz.header.set_slope_inter(0.5, 3.0)
+    nib.save(gz, tmp_path / "a.nii.gz")
+    nib.save(nib.Nifti1Image(data, affine), tmp_path / "b.nii")
+    in_memory = nib.Nifti1Image(data.astype(np.float32), affine)
+    imgs = [_load(tmp_path / "a.nii.gz"), _load(tmp_path / "b.nii"), in_memory]
+
+    with _decompressed_inputs(imgs, 2) as out:
+        assert out[1] is imgs[1] and out[2] is imgs[2]
+        assert out[0] is not imgs[0]
+        assert not _file_like(out[0]).endswith(".gz")
+        assert out[0].header is not None
+        np.testing.assert_array_equal(out[0].affine, imgs[0].affine)
+        for f in range(data.shape[-1]):
+            np.testing.assert_array_equal(
+                out[0].dataobj[..., f], imgs[0].dataobj[..., f]
+            )
+        copy = Path(_file_like(out[0]))
+        assert copy.exists()
+    assert not copy.exists()
+
+
+def test_decompressed_inputs_skips_when_space_is_short(tmp_path, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    from warpkit.unwrap import _decompressed_inputs
+
+    nib.save(
+        nib.Nifti1Image(np.zeros((4, 4, 4, 2), np.float32), np.eye(4)),
+        tmp_path / "a.nii.gz",
+    )
+    imgs = [_load(tmp_path / "a.nii.gz")]
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    with _decompressed_inputs(imgs, 1) as out:
+        assert out[0] is imgs[0]
+
+
+def test_decompressed_inputs_passes_through_plain_inputs():
+    from warpkit.unwrap import _decompressed_inputs
+
+    imgs = [nib.Nifti1Image(np.zeros((2, 2, 2), np.float32), np.eye(4))]
+    with _decompressed_inputs(imgs, 1) as out:
+        assert out[0] is imgs[0]

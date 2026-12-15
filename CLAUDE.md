@@ -15,8 +15,8 @@ no longer a dependency**; do not reintroduce it or another
 imaging/linear-algebra crate for them. The Rust crate's only dependencies are
 `pyo3`, `numpy` and `libc`.
 
-Both Rust modules are step-for-step ports of the earlier C++ implementation
-(`include/` before the Rust switch). Built without FMA contraction
+The ROMEO and warp modules are step-for-step ports of the earlier C++
+implementation (`include/` before the Rust switch). Built without FMA contraction
 (`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
 outputs for every kernel and for MEDIC end to end. Rust never fuses
 multiply-adds by itself, so keep arithmetic in the order it is written: do not
@@ -72,6 +72,20 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   count. The pool is fork-safe (atfork handlers plus a pid check), and a
   panic in a chunk is re-raised on the calling thread once every chunk is
   done.
+- `src/morphology.rs` — binary erosion/dilation, hole filling and the
+  largest connected component for 3D masks, replacing the scipy.ndimage /
+  scikit-image calls behind every frame's brain mask. Results are sets of
+  voxels, so they equal scipy's and skimage's exactly; the one choice, the
+  winner among equally large components, follows skimage's C-order
+  labelling. `warpkit.utilities` dispatches to them for 3D masks with a
+  `generate_binary_structure(3, c)` structure and falls back to scipy
+  otherwise.
+- `src/fieldmap.rs` — the per-frame field-map fit and temporal-consistency
+  correction. They repeat numpy's arithmetic for the code they replaced
+  (echo sums in order from the first term, float32 products where numpy's
+  promotion makes them, round half to even), so MEDIC's output is unchanged
+  bit for bit below 8 echoes; the inter-frame correlation is float64 and
+  only compared with a float32 threshold. Keep that order when editing.
 - `src/romeo/` — the ROMEO port (`LICENSE` and `README.md` there carry the
   upstream attribution). The weight loop is the hot path of voxel quality;
   its helpers (`gamma_fold`, `max0`) are written so they compile to selects

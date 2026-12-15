@@ -1033,3 +1033,129 @@ def test_get_largest_connected_component_ties_take_lowest_label():
     np.testing.assert_array_equal(largest[0:2], True)
     assert not largest[5:7].any()
     assert not get_largest_connected_component(np.zeros((3, 3, 3), bool)).any()
+
+
+# ---------------------------------------------------------------------------
+# compiled binary morphology
+# ---------------------------------------------------------------------------
+
+
+def _random_masks(seed, count=150):
+    from scipy.ndimage import gaussian_filter
+
+    rng = np.random.default_rng(seed)
+    for i in range(count):
+        shape = tuple(int(n) for n in rng.integers(1, 11, 3))
+        if i % 3 == 0:
+            # blobby masks, with holes and several components
+            mask = gaussian_filter(rng.random(shape), 1.0) > 0.5
+        else:
+            mask = rng.random(shape) < rng.uniform(0.1, 0.9)
+        yield np.asfortranarray(mask) if i % 2 else mask
+
+
+@pytest.mark.parametrize("connectivity", [1, 2, 3])
+def test_binary_erosion_and_dilation_match_scipy(connectivity):
+    from scipy.ndimage import binary_dilation, binary_erosion
+
+    from warpkit.utilities import _binary_dilation, _binary_erosion
+
+    structure = generate_binary_structure(3, connectivity)
+    for mask in _random_masks(connectivity):
+        for iterations in (1, 2, 3):
+            for border_value in (0, 1):
+                np.testing.assert_array_equal(
+                    _binary_erosion(mask, structure, iterations, border_value),
+                    binary_erosion(
+                        mask,
+                        structure,
+                        iterations=iterations,
+                        border_value=border_value,
+                    ),
+                )
+            np.testing.assert_array_equal(
+                _binary_dilation(mask, structure, iterations),
+                binary_dilation(mask, structure, iterations=iterations),
+            )
+
+
+@pytest.mark.parametrize("connectivity", [1, 2, 3])
+def test_largest_connected_component_matches_skimage(connectivity):
+    """Same component as skimage's labelling, including the lowest-label
+    choice among equally large components."""
+    from skimage.measure import label
+
+    from warpkit._core import largest_connected_component
+
+    def reference(mask):
+        labels = cast(np.ndarray, label(mask, connectivity=connectivity))
+        areas = np.bincount(labels.ravel())
+        if areas.size <= 1:
+            return np.zeros(mask.shape, dtype=bool)
+        return labels == np.argmax(areas[1:]) + 1
+
+    for mask in _random_masks(10 + connectivity):
+        np.testing.assert_array_equal(
+            largest_connected_component(mask, connectivity), reference(mask)
+        )
+    # ties between single voxels and between equal blocks
+    rng = np.random.default_rng(connectivity)
+    for _ in range(100):
+        mask = np.zeros(tuple(int(n) for n in rng.integers(2, 9, 3)), dtype=bool)
+        mask.flat[rng.choice(mask.size, int(rng.integers(1, 6)), replace=False)] = True
+        np.testing.assert_array_equal(
+            largest_connected_component(mask, connectivity), reference(mask)
+        )
+
+
+def test_get_largest_connected_component_2d_uses_skimage():
+    mask = np.zeros((5, 5), dtype=bool)
+    mask[0, 0] = True
+    mask[2:4, 2:4] = True
+    out = get_largest_connected_component(mask)
+    assert out.sum() == 4 and not out[0, 0]
+    empty = get_largest_connected_component(np.zeros((3, 4), dtype=bool))
+    assert empty.shape == (3, 4) and not empty.any()
+
+
+def test_morphology_falls_back_to_scipy():
+    """Masks that are not 3D, other structures and iterations < 1 go to scipy."""
+    from scipy.ndimage import binary_dilation, binary_erosion
+
+    from warpkit.utilities import _binary_dilation, _binary_erosion
+
+    rng = np.random.default_rng(0)
+    mask2d = rng.random((9, 8)) < 0.6
+    s2d = generate_binary_structure(2, 1)
+    np.testing.assert_array_equal(
+        _binary_erosion(mask2d, s2d, 2), binary_erosion(mask2d, s2d, iterations=2)
+    )
+    np.testing.assert_array_equal(
+        _binary_dilation(mask2d, s2d, 2), binary_dilation(mask2d, s2d, iterations=2)
+    )
+    mask3d = rng.random((7, 6, 5)) < 0.6
+    cross = np.zeros((3, 3, 3), dtype=bool)
+    cross[1, 1, :] = True
+    np.testing.assert_array_equal(
+        _binary_erosion(mask3d, cross), binary_erosion(mask3d, cross)
+    )
+    s3d = generate_binary_structure(3, 1)
+    np.testing.assert_array_equal(
+        _binary_dilation(mask3d, s3d, 0), binary_dilation(mask3d, s3d, iterations=0)
+    )
+
+
+def test_morphology_bindings_reject_bad_arguments():
+    from warpkit import _core
+
+    mask = np.ones((3, 3, 3), dtype=bool)
+    with pytest.raises(ValueError, match="mask must be 3D"):
+        _core.binary_erosion(mask[0])
+    with pytest.raises(ValueError, match="connectivity must be 1, 2, or 3"):
+        _core.binary_dilation(mask, connectivity=4)
+    with pytest.raises(ValueError, match="iterations must be at least 1"):
+        _core.binary_erosion(mask, iterations=0)
+    with pytest.raises(ValueError, match="connectivity must be 1, 2, or 3"):
+        _core.binary_fill_holes(mask, connectivity=0)
+    with pytest.raises(ValueError, match="connectivity must be 1, 2, or 3"):
+        _core.largest_connected_component(mask, connectivity=5)
