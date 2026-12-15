@@ -3,9 +3,39 @@
 #include "romeo/romeo.h"
 #include "warps.h"
 
+#if defined(Py_GIL_DISABLED) && !defined(_WIN32)
+#include <pthread.h>
+
+#include <type_traits>
+
+namespace {
+// Workaround for free-threaded builds, needed as of pybind11 3.1.0: every call
+// to a bound function takes pybind11's internals mutex as a critical section
+// (cpp_function::dispatcher -> get_function_record_PyTypeObject). CPython can
+// hand that mutex to a waiting thread while fork() has the world stopped; the
+// child then inherits it locked by a thread it does not have and hangs on its
+// first call. Only a waiter that has not yet run can hold it at fork() (a
+// running holder releases it when the world stops), so the data it guards is
+// intact and the child can start with it unlocked. Drop this once pybind11
+// stops locking on the call path or reinitializes the mutex after fork.
+static_assert(std::is_same_v<decltype(pybind11::detail::internals::mutex), pybind11::detail::pymutex>);
+static_assert(sizeof(pybind11::detail::pymutex) == sizeof(PyMutex));
+PyMutex* internals_mutex = nullptr;
+void unlock_internals_in_child() {
+    if (internals_mutex != nullptr) {
+        *internals_mutex = PyMutex{};
+    }
+}
+}  // namespace
+#endif
+
 namespace py = pybind11;
 
 PYBIND11_MODULE(warpkit_cpp, m, py::mod_gil_not_used()) {
+#if defined(Py_GIL_DISABLED) && !defined(_WIN32)
+    internals_mutex = reinterpret_cast<PyMutex*>(&py::detail::get_internals().mutex);
+    pthread_atfork(nullptr, nullptr, unlock_internals_in_child);
+#endif
     m.doc() = R"pbdoc(Compiled core of warpkit: ROMEO phase unwrapping and warp operations
 (displacement inversion, resampling, Jacobian determinant, Hausdorff distance).
 
