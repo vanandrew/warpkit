@@ -37,8 +37,10 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   scripts/regen-stub.sh
   ```
 - `src/warpkit.cpp` — pybind11 bindings. C++ headers (and the vendored ROMEO
-  port) live under `include/`. pybind11 3.1 is the only fetched dependency, so
-  a cold build takes seconds.
+  port) live under `include/`. The only build dependency is pybind11, pinned
+  exactly in `[build-system].requires` (it fixes the extension's pybind11
+  ABI) and found by CMake in the build env — nothing is fetched from git. A
+  cold build takes seconds.
 - `include/warps.h` — the warp kernels. They reproduce the ITK 5.4 filters
   warpkit used to wrap, step for step (same arithmetic order, same boundary
   handling), so outputs match the old ITK build bit for bit on axis-aligned
@@ -55,8 +57,8 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   depend on the thread count.
 - The build backend is **scikit-build-core** (configured in
   `[tool.scikit-build]` in `pyproject.toml`). There is no `setup.py`. The
-  CMake build directory is persisted at `build/{wheel_tag}/` so FetchContent
-  + object files survive across `uv sync` invocations.
+  CMake build directory is persisted at `build/{wheel_tag}/` so object files
+  survive across `uv sync` invocations.
 - `tests/` — pytest tests. `conftest.py` loads MEDIC sample data from
   `tests/data/test_data/`. ROMEO port-validation goldens in `tests/data/romeo/`.
 

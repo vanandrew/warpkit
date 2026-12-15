@@ -6,8 +6,8 @@ FROM ubuntu:26.04 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Compiler + git (CMake FetchContent clones pybind11). CMake and
-# Ninja come from PyPI via scikit-build-core, Python comes from uv.
+# Compiler + git (setuptools-scm reads the version from .git). CMake, Ninja
+# and pybind11 come from PyPI via scikit-build-core, Python comes from uv.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends build-essential git ca-certificates && \
     rm -rf /var/lib/apt/lists/*
