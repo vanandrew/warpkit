@@ -5,7 +5,7 @@ Guidance for Claude when working in this repo.
 ## What warpkit is
 
 A Python library for neuroimaging transforms, focused on MEDIC (Multi-Echo
-DIstortion Correction). Phase unwrapping uses a self-contained C++17 port of
+DIstortion Correction). Phase unwrapping uses a self-contained C++ port of
 [ROMEO](https://github.com/korbinian90/ROMEO) under `include/romeo/` —
 **no Julia runtime is involved**; do not reintroduce one (no `julia.py`, no
 conda recipe, no `FindJulia.cmake`). The warp kernels (displacement
@@ -37,9 +37,9 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   scripts/regen-stub.sh
   ```
 - `src/warpkit.cpp` — pybind11 bindings. C++ headers (and the vendored ROMEO
-  port) live under `include/`. The only build dependency is pybind11, pinned
-  exactly in `[build-system].requires` (it fixes the extension's pybind11
-  ABI) and found by CMake in the build env — nothing is fetched from git. A
+  port) live under `include/`. The only build dependency is pybind11
+  (`>= 3.1.0` in `[build-system].requires`), found by CMake in the build env
+  — nothing is fetched from git. A
   cold build takes seconds.
 - `include/warps.h` — the warp kernels. They reproduce the ITK 5.4 filters
   warpkit used to wrap, step for step (same arithmetic order, same boundary

@@ -6,7 +6,7 @@
 
 A Python library for neuroimaging transforms, focused on the Multi-Echo DIstortion Correction (MEDIC) algorithm. The paper is published in *Imaging Neuroscience* at <https://doi.org/10.1162/IMAG.a.1262>.
 
-The phase-unwrapping core is a self-contained C++17 port of [ROMEO](https://github.com/korbinian90/ROMEO).
+The phase-unwrapping core is a self-contained C++ port of [ROMEO](https://github.com/korbinian90/ROMEO).
 
 ## 📣 MEDIC is now part of fMRIPrep and SDCFlows
 
@@ -55,7 +55,7 @@ Other CLIs are available via `--entrypoint`, e.g. `--entrypoint wk-apply-warp`.
 
 ### From source
 
-You need a C++17 compiler and `git`. Everything else (Python, CMake, Ninja, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
+You need a C++20 compiler and `git`. Everything else (Python, CMake, Ninja, pybind11) is fetched by [uv](https://docs.astral.sh/uv/) and the [scikit-build-core](https://scikit-build-core.readthedocs.io/) build backend.
 
 ```bash
 git clone https://github.com/vanandrew/warpkit.git
