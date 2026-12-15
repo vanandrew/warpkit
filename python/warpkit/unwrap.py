@@ -1602,7 +1602,10 @@ def _decompressed_inputs(
             with gzip.open(proxy.file_like, "rb") as src, open(path, "wb") as dst:
                 shutil.copyfileobj(src, dst, 1 << 22)
             spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
-            new_proxy = ArrayProxy(str(path), spec, order=proxy.order)
+            new_proxy = ArrayProxy(str(path), spec)
+            # set after construction: nibabel < 5 has no order= argument (order
+            # is a class attribute there); later versions store it the same way
+            new_proxy.order = proxy.order
             return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)
 
         out = list(imgs)
