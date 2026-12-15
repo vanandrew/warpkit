@@ -3,9 +3,11 @@
 
 // A process-wide worker pool for the warp kernels.
 //
-// One pool is shared by every call, so when Python runs several frames at
-// once on its own threads (each call releases the GIL) the total number of
-// compute threads stays bounded by the pool size instead of multiplying.
+// One pool is shared by every call. A call runs chunks on its own thread as
+// well as on the pool's workers (as ITK's pool multithreader did), so when
+// Python runs N frames at once on its own threads (each call releases the
+// GIL) at most N + size() - 1 threads compute, rather than N * size() with a
+// pool per call.
 //
 // Pool size, in order of precedence:
 //   1. WARPKIT_NUM_THREADS
@@ -32,6 +34,7 @@
 #include <sched.h>
 #endif
 #if !defined(_WIN32)
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -81,10 +84,21 @@ inline long current_pid() {
 
 class ThreadPool {
    public:
-    explicit ThreadPool(std::size_t num_threads) : num_threads_(num_threads) {
-        // The calling thread works too, so start one fewer worker.
+    explicit ThreadPool(std::size_t num_threads) : num_threads_(std::max<std::size_t>(num_threads, 1)) {
+        // The calling thread works too, so start one fewer worker. Reserve
+        // first so that only thread creation itself can throw below.
+        workers_.reserve(num_threads_ - 1);
         for (std::size_t i = 1; i < num_threads_; ++i) {
-            workers_.emplace_back([this] { work(); });
+            try {
+                workers_.emplace_back([this] { work(); });
+            } catch (...) {
+                // Out of threads or memory (e.g. a process or container
+                // limit): run with the workers that did start rather than let
+                // the running ones be destroyed joinable, which would abort.
+                // Results do not depend on the count.
+                num_threads_ = workers_.size() + 1;
+                break;
+            }
         }
     }
 
@@ -112,10 +126,19 @@ class ThreadPool {
      * only the calling thread.
      */
     static ThreadPool& global() {
-        static std::mutex create_mutex;
+#if !defined(_WIN32)
+        // fork() waits until no other thread holds create_mutex, so a child
+        // never inherits it locked by a thread that does not exist there.
+        static const bool fork_handlers = [] {
+            pthread_atfork([] { create_mutex().lock(); }, [] { create_mutex().unlock(); },
+                           [] { create_mutex().unlock(); });
+            return true;
+        }();
+        (void)fork_handlers;
+#endif
         static ThreadPool* pool = nullptr;
         static long owner_pid = 0;
-        std::lock_guard<std::mutex> lock(create_mutex);
+        std::lock_guard<std::mutex> lock(create_mutex());
         const long pid = detail::current_pid();
         if (pool == nullptr || owner_pid != pid) {
             pool = new ThreadPool(detail::default_thread_count());
@@ -203,6 +226,12 @@ class ThreadPool {
     }
 
    private:
+    // Guards creation of the global pool; shared with the fork handlers.
+    static std::mutex& create_mutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+
     void work() {
         for (;;) {
             std::function<void()> task;
