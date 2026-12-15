@@ -1131,7 +1131,7 @@ def test_unwrap_phase_then_compute_fieldmap_happy_path(argv, test_data_paths, tm
 
 def test_apply_warp_happy_path_zero_displacement(argv, tmp_path):
     """Identity resample: applying a zero displacement map to a non-trivial
-    image gives back the same image (within ITK resampling tolerance)."""
+    image gives back the same image (within resampling tolerance)."""
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     rng = np.random.default_rng(0)
     img_data = rng.random((8, 8, 8), dtype=np.float32)

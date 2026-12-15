@@ -78,7 +78,7 @@ build-backend = "scikit_build_core.build"
 cmake.version = ">=3.24,<4"
 ninja.version = ">=1.11"
 # Persistent CMake build dir keyed on wheel tag — survives across `uv sync`
-# invocations so ITK FetchContent + object files cache properly. Without this
+# invocations so FetchContent (pybind11) + object files cache properly. Without this
 # scikit-build-core defaults to a per-build temp dir, the same problem the old
 # setuptools+cmake-build-extension setup had.
 build-dir = "build/{wheel_tag}"
@@ -93,8 +93,8 @@ sdist.exclude = [
   "coverage.xml",
   ".claude/",
 ]
-# Only install our extension component — skips ITK's install rules so we
-# don't waste I/O copying static libs we never ship.
+# Only install our extension component — skips the install rules of fetched
+# dependencies, which we never ship.
 install.components = ["extension"]
 # Editable installs use a redirect importer pointing at the persistent
 # build-dir. rebuild = false because the per-import `cmake --build` path can't
@@ -102,7 +102,7 @@ install.components = ["extension"]
 # env, CMake bakes those paths into CMakeCache.txt, then uv tears the env
 # down — leaving the cache pointing at a dead ninja. Rebuilds go through
 # `uv sync --reinstall-package warpkit`, which gets a fresh build env each
-# time and hits the persistent build/{wheel_tag}/ cache for ITK + objects.
+# time and hits the persistent build/{wheel_tag}/ cache for FetchContent + objects.
 editable.mode = "redirect"
 editable.rebuild = false
 metadata.version.provider = "scikit_build_core.metadata.setuptools_scm"
@@ -158,8 +158,9 @@ omit = ["tests/*"]
 
 [tool.cibuildwheel]
 # Skip musllinux (we ship manylinux only). Free-threaded (cp31Xt-*) builds
-# are kept: warps.h guards PyErr_CheckSignals() behind WARPKIT_CHECK_SIGNALS,
-# which is a no-op under Py_GIL_DISABLED.
+# are kept: the extension never calls PyErr_CheckSignals() (warps.h's
+# WARPKIT_CHECK_SIGNALS is a no-op), and its kernels touch no Python state
+# while the GIL is released.
 skip = "*musllinux*"
 build-frontend = "build"
 build-verbosity = 3
@@ -174,13 +175,12 @@ before-build = ["pip install 'delocate>=0.13.0'"]
 
 [tool.codespell]
 # Ref: https://github.com/codespell-project/codespell#using-a-config-file
-skip = './.git*,*/.git-meta/*,*.pdf,*.lock,*include/romeo/*,*include/itk/*,*/build/*,*/.venv/*'
+skip = './.git*,*/.git-meta/*,*.pdf,*.lock,*include/romeo/*,*/build/*,*/.venv/*'
 check-hidden = true
 # ignore-words-list rationale:
 #   te,tes    - MR-physics abbreviations (echo time / echo times); see CLAUDE.md
 #   nd        - DICOM ImageType flag in BIDS test fixtures
 #   datas     - PyInstaller Analysis() parameter name (packaging/pyinstaller/)
 #   framei    - loop variable "frame i" in tests/test_distortion.py
-#   thirdparty - refers to ITK's ThirdParty/Eigen3 module in CMakeLists.txt comment
 #   reson      - "Magn Reson Med" journal abbreviation in the ROMEO citation
-ignore-words-list = 'te,tes,nd,datas,framei,thirdparty,reson'
+ignore-words-list = 'te,tes,nd,datas,framei,reson'

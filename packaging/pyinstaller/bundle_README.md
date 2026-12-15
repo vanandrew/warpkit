@@ -1,7 +1,7 @@
 # warpkit @VERSION@ — standalone binaries (@TARGET@)
 
 This bundle contains the seven `wk-*` CLIs as standalone binaries. No Python
-install or system ITK required — everything is in `_internal/`.
+install required — everything is in `_internal/`.
 
 ## Install
 

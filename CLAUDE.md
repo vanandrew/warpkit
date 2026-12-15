@@ -8,7 +8,10 @@ A Python library for neuroimaging transforms, focused on MEDIC (Multi-Echo
 DIstortion Correction). Phase unwrapping uses a self-contained C++17 port of
 [ROMEO](https://github.com/korbinian90/ROMEO) under `include/romeo/` —
 **no Julia runtime is involved**; do not reintroduce one (no `julia.py`, no
-conda recipe, no `FindJulia.cmake`).
+conda recipe, no `FindJulia.cmake`). The warp kernels (displacement
+inversion, resampling, Jacobian determinant, Hausdorff distance) are plain
+C++ in `include/warps.h` — **ITK is no longer a dependency**; do not
+reintroduce it or another imaging/linear-algebra library for them.
 
 Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
 
@@ -34,26 +37,33 @@ Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
   scripts/regen-stub.sh
   ```
 - `src/warpkit.cpp` — pybind11 bindings. C++ headers (and the vendored ROMEO
-  port) live under `include/`. CMake fetches and statically links ITK 5.4 and
-  pybind11 3.1 — first build is slow (~1m+), subsequent rebuilds are quick.
+  port) live under `include/`. pybind11 3.1 is the only fetched dependency, so
+  a cold build takes seconds.
+- `include/warps.h` — the warp kernels. They reproduce the ITK 5.4 filters
+  warpkit used to wrap, step for step (same arithmetic order, same boundary
+  handling), so outputs match the old ITK build bit for bit on axis-aligned
+  grids and to ~1e-13 on oblique ones (ITK inverted the index-to-physical
+  matrix with an SVD; we use the exact adjugate). Keep that structure when
+  editing them: `tests/test_itk_reference.py` checks them against outputs
+  recorded from the ITK build (`tests/data/itk_reference/`, made by
+  `scripts/generate-itk-reference.py`, which only runs on the old build).
+  `include/warpkit/geometry.h` has the 3x3 matrix and grid helpers;
+  `include/warpkit/parallel.h` the process-wide `std::thread` pool, sized by
+  `WARPKIT_NUM_THREADS`, else `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS`/`NSLOTS`
+  (honoured for pipelines that set them for the old ITK build), else the
+  CPU affinity count. Reductions combine in a fixed order, so results do not
+  depend on the thread count.
 - The build backend is **scikit-build-core** (configured in
   `[tool.scikit-build]` in `pyproject.toml`). There is no `setup.py`. The
-  CMake build directory is persisted at `build/{wheel_tag}/` so ITK
-  FetchContent + object files survive across `uv sync` invocations.
-- We provide Eigen3 to ITK ourselves via `FetchContent` + `OVERRIDE_FIND_PACKAGE`
-  + `ITK_USE_SYSTEM_EIGEN=ON` (see `CMakeLists.txt`). Without this, ITK runs
-  a nested `execute_process(COMMAND ${CMAKE_COMMAND} ...)` for its bundled
-  `ITKInternalEigen3`, whose inner `CMakeCache.txt` would cache the build
-  env's ninja path; once uv tears that env down between syncs, the inner
-  cache dangles and breaks incremental rebuilds. Routing ITK through
-  `find_package(Eigen3)` skips the nested configure entirely.
+  CMake build directory is persisted at `build/{wheel_tag}/` so FetchContent
+  + object files survive across `uv sync` invocations.
 - `tests/` — pytest tests. `conftest.py` loads MEDIC sample data from
   `tests/data/test_data/`. ROMEO port-validation goldens in `tests/data/romeo/`.
 
 ## Build & dev workflow
 
 ```bash
-# editable install — first sync builds the CMake extension (~80s cold).
+# editable install — first sync builds the CMake extension (seconds).
 # After C++ edits, force a rebuild with --reinstall-package warpkit;
 # without it uv treats the package as already installed and skips CMake.
 # Subsequent rebuilds hit the persistent build/{wheel_tag}/ CMake cache.
@@ -127,7 +137,7 @@ The `commit-msg` hook in `.pre-commit-config.yaml` enforces this on every
 commit; merge / revert / fixup / squash / amend commits are exempt.
 
 PR titles follow the same convention. Body: short summary, bullet the changes,
-and call out anything CI-relevant (wheel matrix, pybind11 ABI, ITK).
+and call out anything CI-relevant (wheel matrix, pybind11 ABI).
 
 **No AI attribution.** Do not add `Co-Authored-By: Claude ...` trailers to
 commit messages, and do not add "Generated with Claude Code" (or similar)
@@ -139,10 +149,9 @@ GitHub Actions builds wheels for Python 3.11–3.15 (standard for all; free-thre
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 Free-threaded support is enabled via `py::mod_gil_not_used()` in
-`src/warpkit.cpp`. `PyErr_CheckSignals()` calls in `include/warps.h` are
-wrapped in a `WARPKIT_CHECK_SIGNALS()` macro that compiles to a no-op under
-`Py_GIL_DISABLED`, so GIL builds keep Ctrl+C interruptibility during long ITK
-operations and the free-threaded build skips the GIL-requiring check. The
+`src/warpkit.cpp`. The compute kernels release the GIL, so
+`WARPKIT_CHECK_SIGNALS()` in `include/warps.h` is a no-op on every build;
+Ctrl+C is handled between the per-frame calls Python dispatches. The
 sdist job also runs `uv run coverage run` then `coverage report -m` — keep
 coverage healthy when adding code (the `[tool.coverage.report]` config in
 `pyproject.toml` omits the test files). PyPI publish and the GHCR Docker

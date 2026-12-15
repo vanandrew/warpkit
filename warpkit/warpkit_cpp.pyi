@@ -1,5 +1,6 @@
 """
-Compiled core of warpkit: ROMEO phase unwrapping and ITK-based warp operations.
+Compiled core of warpkit: ROMEO phase unwrapping and warp operations
+(displacement inversion, resampling, Jacobian determinant, Hausdorff distance).
 
 These are low-level functions that operate on plain NumPy arrays. Most users
 should call the NIfTI-aware wrappers in :mod:`warpkit.unwrap` and
@@ -129,6 +130,12 @@ def compute_hausdorff_distance(
         Average Hausdorff distance, in the physical units of the geometry
         (normally mm).
 
+    Raises
+    ------
+    RuntimeError
+        If the two images are not on the same grid, or either has no nonzero
+        voxels.
+
     See Also
     --------
     warpkit.utilities.compute_hausdorff_distance : NIfTI-aware wrapper.
@@ -188,7 +195,7 @@ def invert_displacement_field(
     """
     Invert a 3D displacement field.
 
-    The field is inverted iteratively with ITK, so that composing it with its
+    The field is inverted iteratively, so that composing it with its
     inverse is approximately the identity.
 
     Parameters
@@ -235,7 +242,7 @@ def invert_displacement_map(
     Invert a displacement map that moves voxels along a single axis.
 
     The map is treated as one component of a displacement field (the other two
-    components are zero) and inverted iteratively with ITK, so that composing the
+    components are zero) and inverted iteratively, so that composing the
     map with its inverse is approximately the identity.
 
     Parameters
