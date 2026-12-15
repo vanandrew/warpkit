@@ -3,13 +3,15 @@
 //! Both fit, in every voxel, a magnitude-weighted line through the origin to
 //! phase against echo time, as `warpkit.model.weighted_regression` does. The
 //! fit here repeats numpy's arithmetic for the call sites it replaces: each
-//! sum over echoes adds in echo order starting from the first term (what
-//! numpy's reduction over an axis of fewer than 8 elements does), and the
-//! products `w * x` and `w * y` are rounded to float32 where numpy's type
-//! promotion would compute them in float32 (see [`Precision`]).
+//! sum over echoes is added in the order numpy adds it (see [`numpy_sum`] and
+//! [`with_sum_order`]), and the products `w * x` and `w * y` are rounded to
+//! float32 where numpy's type promotion would compute them in float32 (see
+//! [`Precision`]).
 //!
 //! Arrays are Fortran-ordered: a `(x, y, z, n)` array holds volume `k` at
 //! `k * n_voxels .. (k + 1) * n_voxels`.
+
+use std::ops::Add;
 
 use crate::error::{Error, Result};
 
@@ -29,14 +31,106 @@ pub struct Precision {
     pub wy_f32: bool,
 }
 
+/// numpy's `add.reduce` of `n >= 1` terms, up to the sign of a zero result
+/// (see below): pairwise with `PAIRWISE`, else one term at a time.
+///
+/// numpy adds along a contiguous axis pairwise and along an outer one a term
+/// at a time. Its pairwise sum adds fewer than 8 terms one at a time as well,
+/// so `PAIRWISE` is only needed from 8 terms; from there it keeps 8 running
+/// sums, one per term position modulo 8, adds the rest of the terms past a
+/// multiple of 8 after combining them, and above 128 terms splits the terms
+/// in two halves at a multiple of 8.
+///
+/// The order is a constant so the per-voxel loops that call this carry no
+/// switch on it, and the short sums no test of `n`: either more than doubles
+/// the time of `phase_slopes`. See [`with_sum_order`].
+///
+/// numpy starts the reduction from +0.0. That changes nothing unless every
+/// term is -0.0, when numpy gives +0.0 and this gives -0.0; a caller whose
+/// terms can be -0.0 adds 0.0 to the result.
+#[inline(always)]
+fn numpy_sum<const PAIRWISE: bool, T: Copy + Add<Output = T>>(
+    n: usize,
+    term: impl Fn(usize) -> T,
+) -> T {
+    if PAIRWISE {
+        pairwise_sum(0, n, &term)
+    } else {
+        let mut sum = term(0);
+        for i in 1..n {
+            sum = sum + term(i);
+        }
+        sum
+    }
+}
+
+/// numpy's pairwise sum of `term(start..start + n)` for `n >= 8`.
+fn pairwise_sum<T: Copy + Add<Output = T>>(
+    start: usize,
+    n: usize,
+    term: &impl Fn(usize) -> T,
+) -> T {
+    debug_assert!(n >= 8);
+    if n <= 128 {
+        let mut r: [T; 8] = std::array::from_fn(|j| term(start + j));
+        let mut i = 8;
+        while i < n - n % 8 {
+            for (j, r) in r.iter_mut().enumerate() {
+                *r = *r + term(start + i + j);
+            }
+            i += 8;
+        }
+        let mut sum = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+        while i < n {
+            sum = sum + term(start + i);
+            i += 1;
+        }
+        sum
+    } else {
+        // halves of at least 64 terms, split at a multiple of 8
+        let half = n / 2 - (n / 2) % 8;
+        pairwise_sum(start, half, term) + pairwise_sum(start + half, n - half, term)
+    }
+}
+
+/// Calls `f::<PAIRWISE_SQ, PAIRWISE_FIT>(args)` with the orders numpy adds
+/// the two sums of [`slope`] in, over `n` echoes.
+///
+/// `weighted_regression` sums `wx**2` over an echo axis that is contiguous,
+/// so pairwise. It sums the fit `inv_wx * wy` over an outer axis (`inv_wx`
+/// is created C-ordered by `np.zeros`), a term at a time, except over a
+/// single voxel, where the `(echo, 1)` arrays are contiguous both ways and
+/// numpy sums the fit pairwise too.
+macro_rules! with_sum_order {
+    ($n:expr, $single_voxel:expr, $f:ident($($arg:expr),* $(,)?)) => {{
+        let long = $n >= 8;
+        if !long {
+            $f::<false, false>($($arg),*)
+        } else if $single_voxel {
+            $f::<true, true>($($arg),*)
+        } else {
+            $f::<true, false>($($arg),*)
+        }
+    }};
+}
+
+/// The fit sum of [`slope`]: [`numpy_sum`], with numpy's +0.0 start, as its
+/// terms can be -0.0 (`0 * wy` with a negative `wy`, say).
+#[inline(always)]
+fn fit_sum<const PAIRWISE: bool>(n: usize, term: impl Fn(usize) -> f64) -> f64 {
+    numpy_sum::<PAIRWISE, _>(n, term) + 0.0
+}
+
 /// The weighted through-origin slope of one voxel, over the first `n`
 /// echoes: `sum_i (wx_i / sum_j wx_j^2) * wy_i`, 0 when every `wx_i` is 0.
 ///
 /// `w(i)` and `y(i)` give echo `i`'s weight and phase. Weights are passed as
 /// float64; with `wy_f32` (or `wx_f32`) they must be exactly representable in
 /// float32, as integer magnitudes up to 16 bits and float32 values are.
-#[inline]
-fn slope(
+/// `PAIRWISE_SQ` and `PAIRWISE_FIT` say how numpy adds the sum of squares
+/// and the fit: the caller picks them with [`with_sum_order`].
+#[inline(always)]
+fn slope<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
     n: usize,
     w: impl Fn(usize) -> f64,
     y: impl Fn(usize) -> f32,
@@ -51,42 +145,23 @@ fn slope(
         }
     };
     // numpy multiplies every wy by 0 where the sum of squares is 0, rather
-    // than skipping the fit, which only matters for the sign of the zero
-    let zero_fit = || {
-        let mut fit = 0.0 * wy(0);
-        for i in 1..n {
-            fit += 0.0 * wy(i);
-        }
-        fit
-    };
+    // than skipping the fit: 0, or NaN where a wy is not finite
+    let zero_fit = || fit_sum::<PAIRWISE_FIT>(n, |i| 0.0 * wy(i));
     if precision.wx_f32 {
         let wx = |i: usize| w(i) as f32 * x[i] as f32;
-        let mut sq = wx(0) * wx(0);
-        for i in 1..n {
-            sq += wx(i) * wx(i);
-        }
+        // squares are never -0.0, so numpy's +0.0 start changes nothing
+        let sq = numpy_sum::<PAIRWISE_SQ, _>(n, |i| wx(i) * wx(i));
         if sq == 0.0 {
             return zero_fit();
         }
-        let mut fit = (wx(0) / sq) as f64 * wy(0);
-        for i in 1..n {
-            fit += (wx(i) / sq) as f64 * wy(i);
-        }
-        fit
+        fit_sum::<PAIRWISE_FIT>(n, |i| (wx(i) / sq) as f64 * wy(i))
     } else {
         let wx = |i: usize| w(i) * x[i];
-        let mut sq = wx(0) * wx(0);
-        for i in 1..n {
-            sq += wx(i) * wx(i);
-        }
+        let sq = numpy_sum::<PAIRWISE_SQ, _>(n, |i| wx(i) * wx(i));
         if sq == 0.0 {
             return zero_fit();
         }
-        let mut fit = wx(0) / sq * wy(0);
-        for i in 1..n {
-            fit += wx(i) / sq * wy(i);
-        }
-        fit
+        fit_sum::<PAIRWISE_FIT>(n, |i| wx(i) / sq * wy(i))
     }
 }
 
@@ -116,17 +191,32 @@ pub fn phase_slopes(
     }
     check_volumes(phase.len(), n_voxels, n_echoes, "phase")?;
     check_volumes(weights.len(), n_voxels, n_echoes, "weights")?;
-    Ok((0..n_voxels)
+    Ok(with_sum_order!(
+        n_echoes,
+        n_voxels == 1,
+        all_slopes(phase, weights, tes, n_voxels, precision)
+    ))
+}
+
+/// The body of [`phase_slopes`], once its arguments are checked.
+fn all_slopes<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
+    phase: &[f32],
+    weights: &[f64],
+    tes: &[f64],
+    n_voxels: usize,
+    precision: Precision,
+) -> Vec<f64> {
+    (0..n_voxels)
         .map(|v| {
-            slope(
-                n_echoes,
+            slope::<PAIRWISE_SQ, PAIRWISE_FIT>(
+                tes.len(),
                 |i| weights[v + i * n_voxels],
                 |i| phase[v + i * n_voxels],
                 tes,
                 precision,
             )
         })
-        .collect())
+        .collect()
 }
 
 /// One frame's inputs to [`temporal_consistency`].
@@ -279,20 +369,37 @@ pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Re
 
     // then each later echo against the fit through the echoes before it
     for echo in 1..n_echoes {
-        for &v in &masked {
-            let fit = slope(
-                echo,
-                |i| inputs.weights[v + i * n_voxels],
-                |i| frame[v + i * n_voxels],
-                inputs.tes,
-                inputs.precision,
-            );
-            let value = &mut frame[v + echo * n_voxels];
-            let k = ((fit * inputs.tes[echo] - *value as f64) / TWO_PI).round_ties_even();
-            *value = (*value as f64 + TWO_PI * k) as f32;
-        }
+        with_sum_order!(
+            echo,
+            masked.len() == 1,
+            correct_echo(frame, inputs, &masked, echo)
+        );
     }
     Ok(())
+}
+
+/// The last step of [`temporal_consistency`] for one echo after the first:
+/// moves it by whole turns to lie nearest the fit through the echoes before
+/// it.
+fn correct_echo<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
+    frame: &mut [f32],
+    inputs: &TemporalFrame<'_>,
+    masked: &[usize],
+    echo: usize,
+) {
+    let n_voxels = inputs.mask.len();
+    for &v in masked {
+        let fit = slope::<PAIRWISE_SQ, PAIRWISE_FIT>(
+            echo,
+            |i| inputs.weights[v + i * n_voxels],
+            |i| frame[v + i * n_voxels],
+            inputs.tes,
+            inputs.precision,
+        );
+        let value = &mut frame[v + echo * n_voxels];
+        let k = ((fit * inputs.tes[echo] - *value as f64) / TWO_PI).round_ties_even();
+        *value = (*value as f64 + TWO_PI * k) as f32;
+    }
 }
 
 #[cfg(test)]
@@ -313,9 +420,35 @@ mod tests {
     }
 
     #[test]
-    fn zero_weights_give_a_zero_slope() {
-        let s = phase_slopes(&[1.0, 2.0], &[0.0, 0.0], &[1.0, 2.0], 1, F64).unwrap();
-        assert_eq!(s, [0.0]);
+    fn zero_weights_give_a_positive_zero_slope() {
+        // numpy's sum starts from 0, so 0 * negative phase still gives +0
+        let s = phase_slopes(&[-1.0, -2.0], &[0.0, 0.0], &[1.0, 2.0], 1, F64).unwrap();
+        assert_eq!(s[0].to_bits(), 0.0f64.to_bits());
+    }
+
+    #[test]
+    fn numpy_sum_follows_numpy_pairwise_order() {
+        // terms whose sum depends on the order they are added in
+        let term = |i: usize| if i % 2 == 0 { 1e16 } else { 1.0 + i as f64 };
+        let sequential = |n: usize| (0..n).fold(0.0, |s, i| s + term(i));
+        for n in 1..10 {
+            assert_eq!(numpy_sum::<false, _>(n, term), sequential(n));
+        }
+        // 8 terms: ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7))
+        let tree = ((term(0) + term(1)) + (term(2) + term(3)))
+            + ((term(4) + term(5)) + (term(6) + term(7)));
+        assert_eq!(numpy_sum::<true, _>(8, term), tree);
+        // 9 terms: the 8-term tree, then the ninth
+        assert_eq!(numpy_sum::<true, _>(9, term), tree + term(8));
+        // numpy starts from +0.0, so its sum of negative zeros is +0.0
+        for n in [1, 3, 9] {
+            let sum = fit_sum::<false>(n, |_| -0.0f64);
+            assert_eq!(sum.to_bits(), 0.0f64.to_bits());
+        }
+        for n in [8, 9, 200] {
+            let sum = fit_sum::<true>(n, |_| -0.0f64);
+            assert_eq!(sum.to_bits(), 0.0f64.to_bits());
+        }
     }
 
     #[test]

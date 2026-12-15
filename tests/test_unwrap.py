@@ -603,7 +603,7 @@ def _temporal_data(n_echoes, mag_dtype, seed=0):
     return unwrapped, tes, mag, masks
 
 
-@pytest.mark.parametrize("n_echoes", [2, 3, 5])
+@pytest.mark.parametrize("n_echoes", [2, 3, 5, 8, 9, 17])
 @pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
 @pytest.mark.parametrize("threshold", [0.98, -1.0])
 @pytest.mark.parametrize("with_sum", [False, True])
@@ -654,11 +654,12 @@ def test_sum_frames_adds_frames_in_order():
         sum_frames(data[..., :0])
 
 
-@pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7])
+@pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7, 8, 9, 16, 17, 40, 129, 200])
 @pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
 def test_compute_field_map_matches_weighted_regression(n_echoes, mag_dtype):
-    """The compiled fit gives weighted_regression's slopes bit for bit below
-    8 echoes, including voxels whose weights are all zero."""
+    """The compiled fit gives weighted_regression's slopes bit for bit at any
+    number of echoes (numpy sums 8 or more pairwise, and splits more than 128
+    in halves), including voxels whose weights are all zero."""
     from warpkit.model import weighted_regression
     from warpkit.unwrap import compute_field_map
 
@@ -679,27 +680,54 @@ def test_compute_field_map_matches_weighted_regression(n_echoes, mag_dtype):
     np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
 
 
+@pytest.mark.parametrize("n_echoes", [3, 9, 20])
 @pytest.mark.parametrize(
     ("w_dtype", "x_dtype"),
     [(np.uint16, np.float64), (np.uint16, np.float32), (np.float64, np.float32)],
 )
-def test_phase_slopes_matches_weighted_regression_dtypes(w_dtype, x_dtype):
+def test_phase_slopes_matches_weighted_regression_dtypes(w_dtype, x_dtype, n_echoes):
     """The precision flags reproduce numpy's promotion of w * x and w * y."""
     from warpkit._core import phase_slopes
     from warpkit.model import weighted_regression
     from warpkit.unwrap import _regression_precision
 
     rng = np.random.default_rng(3)
-    tes = np.array([11.0, 29.5, 48.25], dtype=x_dtype)
-    phase = rng.normal(0.0, 30.0, (5, 4, 3, 3)).astype(np.float32)
+    tes = np.linspace(11.0, 48.25, n_echoes).astype(x_dtype)
+    phase = rng.normal(0.0, 30.0, (5, 4, 3, n_echoes)).astype(np.float32)
     weights = rng.uniform(0, 4000, phase.shape).astype(w_dtype)
     got = phase_slopes(
         phase, weights, tes, **_regression_precision(weights, tes, phase)
     )
     expected = weighted_regression(
-        tes[:, None], phase.reshape(-1, 3).T, weights.reshape(-1, 3).T
+        tes[:, None],
+        phase.reshape(-1, n_echoes).T,
+        weights.reshape(-1, n_echoes).T,
     )[0].reshape(phase.shape[:3])
     np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(np.signbit(got), np.signbit(expected))
+
+
+@pytest.mark.parametrize("n_echoes", [3, 8, 9, 12, 17, 40, 129])
+@pytest.mark.parametrize("w_dtype", [np.uint16, np.float32, np.float64])
+def test_phase_slopes_single_voxel_matches_weighted_regression(w_dtype, n_echoes):
+    """With one voxel numpy's (echo, 1) arrays are contiguous both ways and it
+    sums the fit pairwise as well; the compiled fit follows it."""
+    from warpkit._core import phase_slopes
+    from warpkit.model import weighted_regression
+    from warpkit.unwrap import _regression_precision
+
+    rng = np.random.default_rng(n_echoes)
+    tes = np.linspace(10.0, 70.0, n_echoes).astype(np.float32)
+    for _ in range(50):
+        phase = rng.normal(0.0, 30.0, (1, 1, 1, n_echoes)).astype(np.float32)
+        weights = rng.uniform(0, 4000, phase.shape).astype(w_dtype)
+        got = phase_slopes(
+            phase, weights, tes, **_regression_precision(weights, tes, phase)
+        )
+        expected = weighted_regression(
+            tes[:, None], phase.reshape(1, n_echoes).T, weights.reshape(1, n_echoes).T
+        )[0].reshape(1, 1, 1)
+        assert got.tobytes() == expected.tobytes()
 
 
 def test_phase_slopes_rejects_mismatched_shapes():

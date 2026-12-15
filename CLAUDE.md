@@ -82,10 +82,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   otherwise.
 - `src/fieldmap.rs` — the per-frame field-map fit and temporal-consistency
   correction. They repeat numpy's arithmetic for the code they replaced
-  (echo sums in order from the first term, float32 products where numpy's
-  promotion makes them, round half to even), so MEDIC's output is unchanged
-  bit for bit below 8 echoes; the inter-frame correlation is float64 and
-  only compared with a float32 threshold. Keep that order when editing.
+  (echo sums in numpy's order: pairwise from 8 terms over a contiguous axis,
+  one at a time over an outer one, both from +0.0; float32 products where
+  numpy's promotion makes them; round half to even), so the fit is unchanged
+  bit for bit at any echo count; the inter-frame correlation is float64
+  (the float32 BLAS dot it replaced varied by platform) and only compared
+  with a float32 threshold. Keep that order when editing.
 - `src/romeo/` — the ROMEO port (`LICENSE` and `README.md` there carry the
   upstream attribution). The weight loop is the hot path of voxel quality;
   its helpers (`gamma_fold`, `max0`) are written so they compile to selects
