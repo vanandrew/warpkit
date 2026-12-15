@@ -12,6 +12,7 @@ for that and nothing more.
 import os
 import subprocess
 import sys
+import sysconfig
 import threading
 from pathlib import Path
 
@@ -234,6 +235,15 @@ finally:
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+    # On free-threaded builds pybind11 guards its internals with a PyMutex
+    # taken as a critical section on every call. CPython can hand that mutex
+    # to a waiting thread while fork() has the world stopped, so a child can
+    # inherit it locked and hang in pybind11 before reaching warpkit code.
+    # CPython warns that fork() in a multi-threaded process may deadlock.
+    reason="fork() with running threads can deadlock in pybind11 on free-threaded builds",
+)
 def test_fork_while_other_threads_call_kernels(tmp_path):
     """fork() while other threads are inside kernels gives a child whose
     kernels still run. The pool's fork handlers keep a child from inheriting
