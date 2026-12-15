@@ -1118,6 +1118,36 @@ def test_get_largest_connected_component_2d_uses_skimage():
     assert empty.shape == (3, 4) and not empty.any()
 
 
+@pytest.mark.parametrize("shape", [(0, 3, 3), (3, 0, 3), (3, 3, 0), (0, 0, 0)])
+def test_morphology_handles_zero_size_axes(shape):
+    """An empty 3D mask comes back empty, as from scipy and skimage, rather
+    than panicking."""
+    from scipy.ndimage import binary_dilation, binary_erosion
+
+    from warpkit.utilities import _binary_dilation, _binary_erosion
+
+    mask = np.zeros(shape, dtype=bool)
+    structure = generate_binary_structure(3, 1)
+    for got, want in [
+        (_binary_erosion(mask, structure, 2, 1), binary_erosion(mask, structure, 2)),
+        (_binary_dilation(mask, structure, 2), binary_dilation(mask, structure, 2)),
+        (fill_holes(mask, structure), binary_fill_holes(mask, structure)),
+        (get_largest_connected_component(mask), mask),
+    ]:
+        assert got.shape == shape and got.dtype == np.bool_
+        np.testing.assert_array_equal(got, want)
+
+
+def test_get_largest_connected_component_keeps_labels_apart():
+    """Non-boolean input goes through skimage's labelling, which keeps touching
+    voxels with different nonzero values in separate components."""
+    labels = np.zeros((1, 1, 5), dtype=np.int8)
+    labels[0, 0] = [2, 2, 1, 1, 1]
+    # off the bool annotation on purpose: main accepted label maps here
+    out = get_largest_connected_component(labels)  # pyright: ignore[reportArgumentType]
+    np.testing.assert_array_equal(out[0, 0], [False, False, True, True, True])
+
+
 def test_morphology_falls_back_to_scipy():
     """Masks that are not 3D, other structures and iterations < 1 go to scipy."""
     from scipy.ndimage import binary_dilation, binary_erosion

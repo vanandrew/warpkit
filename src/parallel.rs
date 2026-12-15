@@ -291,11 +291,19 @@ mod global {
         unsafe { libc::pthread_mutex_unlock(SLOT.mutex.get()) };
     }
 
-    pub fn pool() -> &'static ThreadPool {
+    /// Register the fork handlers that keep `SLOT` consistent across
+    /// `fork()`. Module init calls this, so no thread can fork while another
+    /// is inside the one-time registration (the child would wait on it
+    /// forever); `pool` calls it too, for Rust callers outside the module.
+    pub fn register_fork_handlers() {
         FORK_HANDLERS.call_once(|| {
             // SAFETY: registering plain extern "C" functions.
             unsafe { libc::pthread_atfork(Some(lock_slot), Some(unlock_slot), Some(unlock_slot)) };
         });
+    }
+
+    pub fn pool() -> &'static ThreadPool {
+        register_fork_handlers();
         lock_slot();
         // SAFETY: SLOT.mutex is held.
         let slot = unsafe { &mut *SLOT.pool.get() };
@@ -319,11 +327,15 @@ mod global {
     use super::{ThreadPool, default_thread_count};
     use std::sync::OnceLock;
 
+    pub fn register_fork_handlers() {}
+
     pub fn pool() -> &'static ThreadPool {
         static POOL: OnceLock<ThreadPool> = OnceLock::new();
         POOL.get_or_init(|| ThreadPool::new(default_thread_count()))
     }
 }
+
+pub use global::register_fork_handlers;
 
 /// Run `body(begin, end)` over `[0, n)` on the shared pool.
 pub fn parallel_for<F>(n: usize, body: F)

@@ -166,5 +166,7 @@ pub fn warm_up(py: Python<'_>) -> PyResult<()> {
     round_trip::<f32>(py)?;
     round_trip::<u8>(py)?;
     round_trip::<bool>(py)?;
+    // the thread pool's fork handlers are registered once, lazily otherwise
+    crate::parallel::register_fork_handlers();
     Ok(())
 }

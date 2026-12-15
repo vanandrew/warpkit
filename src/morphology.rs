@@ -159,6 +159,10 @@ pub fn binary_erosion(
     border_value: bool,
 ) -> Result<Vec<bool>, Error> {
     check(mask.len(), dims, connectivity)?;
+    if mask.is_empty() {
+        // a zero-size axis: nothing to do (and no rows to pad)
+        return Ok(Vec::new());
+    }
     Ok(repeat_sweep::<true>(
         mask,
         dims,
@@ -177,6 +181,10 @@ pub fn binary_dilation(
     iterations: usize,
 ) -> Result<Vec<bool>, Error> {
     check(mask.len(), dims, connectivity)?;
+    if mask.is_empty() {
+        // a zero-size axis: nothing to do (and no rows to pad)
+        return Ok(Vec::new());
+    }
     Ok(repeat_sweep::<false>(
         mask,
         dims,
@@ -219,6 +227,10 @@ fn flood(
 /// array through background become foreground.
 pub fn fill_holes(mask: &[bool], dims: Dims, connectivity: u32) -> Result<Vec<bool>, Error> {
     check(mask.len(), dims, connectivity)?;
+    if mask.is_empty() {
+        // a zero-size axis: nothing to do (and no rows to pad)
+        return Ok(Vec::new());
+    }
     let [nx, ny, nz] = dims;
     let grid = Padded::new(dims, connectivity);
     // states: 0 background, 1 foreground (and the margin, which keeps the
@@ -251,6 +263,10 @@ pub fn fill_holes(mask: &[bool], dims: Dims, connectivity: u32) -> Result<Vec<bo
 /// fastest) comes first. All false when `mask` is.
 pub fn largest_component(mask: &[bool], dims: Dims, connectivity: u32) -> Result<Vec<bool>, Error> {
     check(mask.len(), dims, connectivity)?;
+    if mask.is_empty() {
+        // a zero-size axis: nothing to do (and no rows to pad)
+        return Ok(Vec::new());
+    }
     let [nx, ny, nz] = dims;
     let grid = Padded::new(dims, connectivity);
     // states: 0 background and margin, 1 foreground not yet visited,

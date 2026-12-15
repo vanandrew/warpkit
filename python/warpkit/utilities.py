@@ -387,8 +387,10 @@ def get_largest_connected_component(
         component (by voxel count) of ``mask_data``. All False if
         ``mask_data`` has no nonzero voxels.
     """
-    if np.ndim(mask_data) == 3:
-        # same components and tie-break as below, compiled
+    if np.ndim(mask_data) == 3 and np.asarray(mask_data).dtype == np.bool_:
+        # same components and tie-break as below, compiled. Only for bool:
+        # label() keeps touching voxels with different nonzero values apart,
+        # so another dtype (e.g. a label map) goes the way below
         return _core.largest_connected_component(mask_data, connectivity=3)
     # get the largest connected component
     labelled_mask = cast(npt.NDArray[np.intp], label(mask_data))
