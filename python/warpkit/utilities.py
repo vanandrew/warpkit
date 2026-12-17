@@ -28,6 +28,7 @@ from skimage.filters import threshold_otsu  # type: ignore
 from skimage.measure import label
 from transforms3d.affines import decompose44
 
+from . import _core
 from . import (
     compute_hausdorff_distance as compute_hausdorff_distance_cpp,
 )
@@ -239,6 +240,77 @@ def rescale_phase(
     return (data - float(min)) / span * 2 * np.pi - np.pi
 
 
+def _structure_connectivity(
+    mask_data: npt.NDArray, structure: npt.ArrayLike
+) -> int | None:
+    """Return ``c`` if ``structure`` is ``generate_binary_structure(3, c)``.
+
+    Returns None unless ``mask_data`` is 3D, so callers can hand exactly the
+    cases the compiled morphology kernels cover to :mod:`warpkit._core` and
+    everything else to scipy.
+    """
+    if np.ndim(mask_data) != 3:
+        return None
+    structure = np.asarray(structure)
+    for connectivity in (1, 2, 3):
+        if np.array_equal(structure, generate_binary_structure(3, connectivity)):
+            return connectivity
+    return None
+
+
+def _binary_erosion(
+    mask_data: npt.NDArray,
+    structure: npt.NDArray[np.bool_],
+    iterations: int = 1,
+    border_value: int = 0,
+) -> npt.NDArray[np.bool_]:
+    """:func:`scipy.ndimage.binary_erosion`, compiled for 3D masks.
+
+    A 3D mask with a ``generate_binary_structure(3, c)`` structure and at
+    least one iteration goes to :func:`warpkit._core.binary_erosion`, which
+    gives the same result and releases the GIL; anything else goes to scipy.
+    """
+    connectivity = _structure_connectivity(mask_data, structure)
+    if connectivity is None or iterations < 1:
+        return cast(
+            npt.NDArray[np.bool_],
+            binary_erosion(
+                mask_data,
+                structure=structure,
+                iterations=iterations,
+                border_value=border_value,
+            ),
+        )
+    return _core.binary_erosion(
+        mask_data,
+        connectivity=connectivity,
+        iterations=iterations,
+        border_value=bool(border_value),
+    )
+
+
+def _binary_dilation(
+    mask_data: npt.NDArray,
+    structure: npt.NDArray[np.bool_],
+    iterations: int = 1,
+) -> npt.NDArray[np.bool_]:
+    """:func:`scipy.ndimage.binary_dilation`, compiled for 3D masks.
+
+    A 3D mask with a ``generate_binary_structure(3, c)`` structure and at
+    least one iteration goes to :func:`warpkit._core.binary_dilation`, which
+    gives the same result and releases the GIL; anything else goes to scipy.
+    """
+    connectivity = _structure_connectivity(mask_data, structure)
+    if connectivity is None or iterations < 1:
+        return cast(
+            npt.NDArray[np.bool_],
+            binary_dilation(mask_data, structure=structure, iterations=iterations),
+        )
+    return _core.binary_dilation(
+        mask_data, connectivity=connectivity, iterations=iterations
+    )
+
+
 def fill_holes(
     mask_data: npt.NDArray, structure: npt.NDArray[np.bool_]
 ) -> npt.NDArray[np.bool_]:
@@ -248,9 +320,11 @@ def fill_holes(
     background voxel is a hole when the background component it belongs to
     (connected through ``structure``) does not reach outside the array.
     scipy finds those components by dilating from the edge until nothing
-    changes; for a symmetric 3-wide ``structure`` this labels the background
-    once instead, which is much faster. Any other structure is passed to
-    scipy.
+    changes. A 3D mask with a ``generate_binary_structure(3, c)`` structure
+    goes to the compiled :func:`warpkit._core.binary_fill_holes`; for any
+    other symmetric 3-wide ``structure`` this labels the background once
+    instead, which is much faster than scipy. Any other structure is passed
+    to scipy.
 
     Parameters
     ----------
@@ -268,6 +342,9 @@ def fill_holes(
     """
     structure = np.asarray(structure, dtype=np.bool_)
     mask_data = np.asarray(mask_data)
+    connectivity = _structure_connectivity(mask_data, structure)
+    if connectivity is not None:
+        return _core.binary_fill_holes(mask_data, connectivity=connectivity)
     if structure.shape != (3,) * mask_data.ndim or not np.array_equal(
         structure, np.flip(structure)
     ):
@@ -310,6 +387,11 @@ def get_largest_connected_component(
         component (by voxel count) of ``mask_data``. All False if
         ``mask_data`` has no nonzero voxels.
     """
+    if np.ndim(mask_data) == 3 and np.asarray(mask_data).dtype == np.bool_:
+        # same components and tie-break as below, compiled. Only for bool:
+        # label() keeps touching voxels with different nonzero values apart,
+        # so another dtype (e.g. a label map) goes the way below
+        return _core.largest_connected_component(mask_data, connectivity=3)
     # get the largest connected component
     labelled_mask = cast(npt.NDArray[np.intp], label(mask_data))
     # voxel count of each component (label 0 is the background); argmax takes
@@ -376,19 +458,13 @@ def _brain_mask_base(mag_shortest: npt.NDArray) -> npt.NDArray[np.bool_]:
     mask_data = fill_holes(mask_data, strel)
 
     # erode mask
-    mask_data = cast(
-        npt.NDArray[np.bool_],
-        binary_erosion(mask_data, structure=strel, iterations=2, border_value=1),
-    )
+    mask_data = _binary_erosion(mask_data, strel, iterations=2, border_value=1)
 
     # get largest connected component
     mask_data = get_largest_connected_component(mask_data)
 
     # dilate the mask
-    return cast(
-        npt.NDArray[np.bool_],
-        binary_dilation(mask_data, structure=strel, iterations=2),
-    )
+    return _binary_dilation(mask_data, strel, iterations=2)
 
 
 def _finish_brain_mask(
@@ -413,18 +489,14 @@ def _finish_brain_mask(
 
     # extra dilation to get areas on the edge of the brain
     if extra_dilation > 0:
-        mask_data = binary_dilation(
-            mask_data, structure=strel, iterations=extra_dilation
-        )
+        mask_data = _binary_dilation(mask_data, strel, iterations=extra_dilation)
     # if negative, erode instead
     if extra_dilation < 0:
-        mask_data = binary_erosion(
-            mask_data, structure=strel, iterations=abs(extra_dilation)
-        )
+        mask_data = _binary_erosion(mask_data, strel, iterations=abs(extra_dilation))
 
     # since we can't have a completely empty mask, set all zeros to ones
     # if the mask is all empty
-    if np.all(np.isclose(mask_data, 0)):
+    if not np.any(mask_data):
         mask_data = np.ones(mask_data.shape)
 
     # return the mask
@@ -676,7 +748,7 @@ def reconstruct_displacement_and_field_maps(
     # warpkit.scripts.compute_fieldmap.compute_fieldmap.
     # Require a 4D (x, y, z, frame) series: invert_displacement_maps() iterates
     # over the trailing axis as frames, so a 3D input would be silently treated
-    # as a stack of 2D slices and fed to the C++ inverter as such.
+    # as a stack of 2D slices and fed to the Rust inverter as such.
     if field_maps_native.ndim != 4:
         raise ValueError(
             "field_maps_native must be 4D (x, y, z, frames); got "
@@ -941,7 +1013,7 @@ def get_ras_orient_transform(
     --------
     get_x_orient_transform : Same computation for any target orientation.
     """
-    # Data is reoriented to RAS before it is handed to the C++ warp kernels so
+    # Data is reoriented to RAS before it is handed to the Rust warp kernels so
     # that no zooms are negative. The kernels work in LPS (the ITK convention), so x/y vector components may additionally
     # need flipping depending on the warp convention; that is handled by
     # WARP_ITK_FLIPS in convert_warp.
@@ -1000,7 +1072,7 @@ def invert_displacement_maps(
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
 
-    # we convert the data to RAS, for passing to the C++ inverter
+    # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
 
@@ -1016,7 +1088,7 @@ def invert_displacement_maps(
     #     now points the other way, so the values need negating to stay in the
     #     +RAS-axis convention.
     #   * map_field_sign - the content-shift -> sampling-offset sign
-    #     (_MAP_FIELD_SIGN), the same on every axis: the C++ inverter works on
+    #     (_MAP_FIELD_SIGN), the same on every axis: the Rust inverter works on
     #     sampling-offset fields.
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
@@ -1046,7 +1118,7 @@ def invert_displacement_maps(
             yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
 
     def invert_frame(mod_data):
-        # the C++ inverter releases the GIL, so frames run in parallel threads
+        # the Rust inverter releases the GIL, so frames run in parallel threads
         return invert_displacement_map_cpp(
             mod_data,
             translations,
@@ -1114,7 +1186,7 @@ def invert_displacement_field(
     --------
     invert_displacement_maps : Inversion of 1-channel displacement maps.
     """
-    # we convert the data to RAS, for passing to the C++ inverter
+    # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 

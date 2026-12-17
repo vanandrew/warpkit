@@ -1,0 +1,13 @@
+# Architecture baseline, as the CMake build set it. x86_64 targets the v2
+# microarch level (Nehalem 2008: SSE3/SSE4.1/SSE4.2/popcnt), universal in
+# anything that can install a current Linux distro; Linux aarch64 targets
+# ARMv8.2-A; Apple silicon already defaults to apple-m1. An explicit RUSTFLAGS
+# environment variable replaces these.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+v8.2a"]

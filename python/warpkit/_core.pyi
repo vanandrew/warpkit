@@ -1,6 +1,7 @@
 """
-Compiled core of warpkit: ROMEO phase unwrapping and warp operations
-(displacement inversion, resampling, Jacobian determinant, Hausdorff distance).
+Compiled core of warpkit: ROMEO phase unwrapping, warp operations
+(displacement inversion, resampling, Jacobian determinant, Hausdorff distance)
+and binary morphology on 3D masks.
 
 These are low-level functions that operate on plain NumPy arrays. Most users
 should call the NIfTI-aware wrappers in :mod:`warpkit.unwrap` and
@@ -19,23 +20,133 @@ import numpy
 import numpy.typing
 
 __all__: list[str] = [
+    "binary_dilation",
+    "binary_erosion",
+    "binary_fill_holes",
     "calculate_weights",
     "compute_hausdorff_distance",
     "compute_jacobian_determinant",
     "invert_displacement_field",
     "invert_displacement_map",
+    "largest_connected_component",
+    "phase_slopes",
     "resample",
     "romeo_unwrap3d",
     "romeo_unwrap4d",
+    "romeo_unwrap_echoes",
     "romeo_voxelquality",
+    "sum_frames",
+    "temporal_consistency",
+    "wrap_phase",
 ]
+
+def binary_dilation(
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    connectivity: int = 1,
+    iterations: int = 1,
+) -> numpy.typing.NDArray[numpy.bool_]:
+    """
+    Dilate a 3D binary mask.
+
+    Same result as ``scipy.ndimage.binary_dilation(mask,
+    generate_binary_structure(3, connectivity), iterations)``.
+
+    Parameters
+    ----------
+    mask : array_like of bool, shape (nx, ny, nz)
+        Mask to dilate.
+    connectivity : int, default 1
+        Neighbourhood, as in ``scipy.ndimage.generate_binary_structure(3,
+        connectivity)``: 1 (6 neighbours), 2 (18) or 3 (26).
+    iterations : int, default 1
+        Number of times the dilation is repeated; at least 1.
+
+    Returns
+    -------
+    numpy.ndarray of bool, shape (nx, ny, nz)
+        Dilated mask. Voxels outside the array count as background.
+
+    Raises
+    ------
+    ValueError
+        If `mask` is not 3D, `connectivity` is not 1, 2 or 3, or `iterations`
+        is less than 1.
+    """
+
+def binary_erosion(
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    connectivity: int = 1,
+    iterations: int = 1,
+    border_value: bool = False,
+) -> numpy.typing.NDArray[numpy.bool_]:
+    """
+    Erode a 3D binary mask.
+
+    Same result as ``scipy.ndimage.binary_erosion(mask,
+    generate_binary_structure(3, connectivity), iterations,
+    border_value=border_value)``.
+
+    Parameters
+    ----------
+    mask : array_like of bool, shape (nx, ny, nz)
+        Mask to erode.
+    connectivity : int, default 1
+        Neighbourhood, as in ``scipy.ndimage.generate_binary_structure(3,
+        connectivity)``: 1 (6 neighbours), 2 (18) or 3 (26).
+    iterations : int, default 1
+        Number of times the erosion is repeated; at least 1.
+    border_value : bool, default False
+        Value assumed for voxels outside the array.
+
+    Returns
+    -------
+    numpy.ndarray of bool, shape (nx, ny, nz)
+        Eroded mask.
+
+    Raises
+    ------
+    ValueError
+        If `mask` is not 3D, `connectivity` is not 1, 2 or 3, or `iterations`
+        is less than 1.
+    """
+
+def binary_fill_holes(
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    connectivity: int = 1,
+) -> numpy.typing.NDArray[numpy.bool_]:
+    """
+    Fill the holes in a 3D binary mask.
+
+    Same result as ``scipy.ndimage.binary_fill_holes(mask,
+    generate_binary_structure(3, connectivity))``: a background voxel becomes
+    foreground when no path through background voxels (stepping between
+    neighbours) leads from it out of the array.
+
+    Parameters
+    ----------
+    mask : array_like of bool, shape (nx, ny, nz)
+        Mask to fill.
+    connectivity : int, default 1
+        Neighbourhood of a background voxel: 1 (6 neighbours), 2 (18) or
+        3 (26).
+
+    Returns
+    -------
+    numpy.ndarray of bool, shape (nx, ny, nz)
+        Mask with its holes filled.
+
+    Raises
+    ------
+    ValueError
+        If `mask` is not 3D or `connectivity` is not 1, 2 or 3.
+    """
 
 def calculate_weights(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    phase2: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] = ...,
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] = ...,
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    phase2: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None = None,
 ) -> numpy.typing.NDArray[numpy.uint8]:
     """
     Compute ROMEO edge weights for a 3D phase image.
@@ -285,6 +396,79 @@ def invert_displacement_map(
     warpkit.utilities.invert_displacement_maps : NIfTI-aware wrapper.
     """
 
+def largest_connected_component(
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    connectivity: int = 3,
+) -> numpy.typing.NDArray[numpy.bool_]:
+    """
+    Keep only the largest connected component of a 3D binary mask.
+
+    Components are those ``skimage.measure.label(mask,
+    connectivity=connectivity)`` finds. Among equally large components the
+    one with the lowest label wins, which is the one whose first voxel in C
+    order comes first.
+
+    Parameters
+    ----------
+    mask : array_like of bool, shape (nx, ny, nz)
+        Binary mask.
+    connectivity : int, default 3
+        Neighbourhood: 1 (6 neighbours), 2 (18) or 3 (26).
+
+    Returns
+    -------
+    numpy.ndarray of bool, shape (nx, ny, nz)
+        True only in the largest component; all False if `mask` is.
+
+    Raises
+    ------
+    ValueError
+        If `mask` is not 3D or `connectivity` is not 1, 2 or 3.
+    """
+
+def phase_slopes(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    weights: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    wx_float32: bool = False,
+    wy_float32: bool = False,
+) -> numpy.typing.NDArray[numpy.float64]:
+    """
+    Fit the weighted slope of phase against echo time in every voxel.
+
+    For each voxel this fits ``phase = slope * tes`` through the origin,
+    weighting each echo by ``weights``: ``slope = sum(w x * w y) / sum((w
+    x)**2)`` with ``x`` the echo times, as
+    :func:`warpkit.model.weighted_regression` does. A voxel whose weights are
+    all 0 gets a slope of 0. The sums add the echoes in order; ``wx_float32``
+    and ``wy_float32`` round the products ``w * x`` and ``w * y`` to float32,
+    for results identical to ``weighted_regression`` on float32 operands.
+
+    Parameters
+    ----------
+    phase : array_like of float32, shape (nx, ny, nz, n_echoes)
+        Unwrapped phase.
+    weights : array_like of float64, shape (nx, ny, nz, n_echoes)
+        Weight of each echo, for example its magnitude.
+    tes : array_like of float64, shape (n_echoes,)
+        Echo times.
+    wx_float32 : bool, default False
+        Compute ``w * x``, its sum of squares and the division by it in
+        float32.
+    wy_float32 : bool, default False
+        Compute ``w * y`` in float32.
+
+    Returns
+    -------
+    numpy.ndarray of float64, shape (nx, ny, nz)
+        Slope in each voxel, in radians per unit of `tes`.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match or `tes` is empty.
+    """
+
 def resample(
     input_image: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     input_origin: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
@@ -351,8 +535,8 @@ def resample(
 def romeo_unwrap3d(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     weights: str,
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
     maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
     merge_regions: bool = False,
@@ -371,8 +555,8 @@ def romeo_unwrap3d(
     weights : str
         Edge-weight preset. Only ``"romeo"`` is supported.
     mag : array_like of float32, shape (nx, ny, nz)
-        Magnitude image, used to weight edges. Pass an empty array to unwrap
-        from phase alone.
+        Magnitude image, used to weight edges. Pass ``None`` or an empty array
+        to unwrap from phase alone.
     mask : array_like of bool, shape (nx, ny, nz)
         Voxels to unwrap. Voxels outside the mask are not unwrapped. Pass an empty
         array to unwrap every voxel.
@@ -420,8 +604,8 @@ def romeo_unwrap4d(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     weights: str,
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
     maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
     merge_regions: bool = False,
@@ -489,10 +673,50 @@ def romeo_unwrap4d(
        doi:10.1002/mrm.28563
     """
 
+def romeo_unwrap_echoes(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    start_echo: typing.SupportsInt | typing.SupportsIndex = 1,
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Unwrap the later echoes of multi-echo phase voxel by voxel.
+
+    This is the second step of :func:`romeo_unwrap4d` on its own: each echo
+    ``e >= start_echo`` is unwrapped against echo ``e - 1``'s unwrapped phase,
+    scaled by ``tes[e] / tes[e - 1]``. Echoes before `start_echo` are taken as
+    already unwrapped and returned unchanged.
+
+    Parameters
+    ----------
+    phase : array_like of float32, shape (nx, ny, nz, ne)
+        Phase in radians: unwrapped for echoes before `start_echo`, wrapped
+        from it on.
+    tes : array_like of float32, shape (ne,)
+        Echo times, in any consistent unit (only ratios are used).
+    start_echo : int, default 1
+        First echo to unwrap; at least 1. A value of ``ne`` or more returns
+        `phase` unchanged.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz, ne)
+        Unwrapped phase in radians.
+
+    Raises
+    ------
+    ValueError
+        If `phase` is not 4D, if `tes` does not have one entry per echo, or if
+        `start_echo` is less than 1.
+
+    See Also
+    --------
+    romeo_unwrap4d : Unwraps the first echo spatially, then runs this step.
+    """
+
 def romeo_voxelquality(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Compute a per-voxel ROMEO quality map from multi-echo phase.
@@ -527,4 +751,121 @@ def romeo_voxelquality(
     See Also
     --------
     calculate_weights, romeo_unwrap4d
+    """
+
+def sum_frames(
+    echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Sum the frames of a 4D array in float32, in frame order.
+
+    Adds the frames one at a time starting from frame 0, which is the sum
+    :func:`temporal_consistency` forms when every frame joins the group, so
+    passing the result as its `frame_sum` leaves its output unchanged.
+
+    Parameters
+    ----------
+    echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+        Frames to add. Pass a Fortran-ordered array to avoid a copy.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz)
+        The sum over frames.
+
+    Raises
+    ------
+    ValueError
+        If `echo_1` is not 4D or has no frames.
+    """
+
+def temporal_consistency(
+    frame: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    t: int,
+    brain_mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    weights: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    threshold: float = 0.98,
+    wx_float32: bool = False,
+    wy_float32: bool = False,
+    frame_sum: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Make one frame's unwrapped phase temporally consistent.
+
+    The first echo of frame `t` is correlated, over `brain_mask`, with the
+    first echo of every frame in `echo_1`. The frames whose correlation
+    exceeds `threshold` are averaged, and each voxel of `mask` in the first
+    echo of `frame` is shifted by the multiple of 2*pi that brings it closest
+    to that average. Each later echo is then shifted, voxel by voxel, to the
+    multiple of 2*pi closest to the weighted fit through the origin of the
+    echoes before it (see :func:`phase_slopes`, whose precision flags
+    `wx_float32` and `wy_float32` are). Shifts round half to even.
+
+    Parameters
+    ----------
+    frame : array_like of float32, shape (nx, ny, nz, n_echoes)
+        Unwrapped phase of the frame to correct, echoes in ascending echo
+        time.
+    echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+        Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
+        array to avoid a copy on every call.
+    t : int
+        Index of `frame` in `echo_1`.
+    brain_mask : array_like of bool, shape (nx, ny, nz)
+        Voxels the correlation between frames is measured over.
+    mask : array_like of bool, shape (nx, ny, nz)
+        Voxels to correct.
+    weights : array_like of float64, shape (nx, ny, nz, n_echoes)
+        Regression weight of each echo, for example its magnitude.
+    tes : array_like of float64, shape (n_echoes,)
+        Echo times, ascending.
+    threshold : float, default 0.98
+        Minimum correlation, compared in float32, for a frame to join the
+        average.
+    wx_float32 : bool, default False
+        As in :func:`phase_slopes`.
+    wy_float32 : bool, default False
+        As in :func:`phase_slopes`.
+    frame_sum : array_like of float32, shape (nx, ny, nz), optional
+        The sum of every frame of `echo_1`, from :func:`sum_frames`. When
+        every frame joins the group, the average is taken from it instead of
+        adding the frames up again, with the same result. Compute it once
+        when correcting many frames.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz, n_echoes)
+        The corrected frame.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match, `tes` is empty or `t` is out of range.
+    """
+
+def wrap_phase(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Wrap phase into [-pi, pi] with plain arithmetic.
+
+    Gives ``x - 2*pi*round(x / (2*pi))`` (rounding half to even) for every
+    value, computed in float64 and rounded once to float32. It replaces
+    ``np.angle(np.exp(1j * x))``, which it matches up to the last bits, and
+    unlike it gives the same result on every platform: numpy hands complex
+    ``exp`` and ``arctan2`` to the platform's maths library. Phase already in
+    [-pi, pi] comes back unchanged; a non-finite value gives NaN.
+
+    Parameters
+    ----------
+    phase : array_like of float32
+        Phase in radians, any shape.
+
+    Returns
+    -------
+    numpy.ndarray of float32
+        Wrapped phase, same shape as `phase`, Fortran-ordered.
     """

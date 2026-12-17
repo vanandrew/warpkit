@@ -1,5 +1,10 @@
 # C++ port of ROMEO — implementation plan
 
+> **Historical.** This is the plan for the original C++ port. The C++ code has
+> since been ported again, step for step, to Rust under `src/romeo/`, and the
+> pybind11 bindings it mentions are now PyO3 bindings in `src/bindings/`. File
+> paths below refer to the C++ layout, which no longer exists.
+
 ## Scope
 
 ### Public surface (pybind11-exposed)

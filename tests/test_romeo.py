@@ -1,5 +1,5 @@
 """
-Tests for warpkit's C++ port of ROMEO (phase unwrapping + voxel quality).
+Tests for warpkit's Rust port of ROMEO (phase unwrapping + voxel quality).
 
 Test strategy mirrors ROMEO.jl v1.0.0's own test suite:
 
@@ -14,7 +14,7 @@ Test strategy mirrors ROMEO.jl v1.0.0's own test suite:
 
 The Phase.nii + Mag.nii volumes under `tests/data/romeo/` are copied from
 ROMEO.jl's `test/data/small/` at commit 9faef5bb (MIT, attribution in
-include/romeo/LICENSE).
+src/romeo/LICENSE).
 """
 
 from pathlib import Path
@@ -74,7 +74,7 @@ def mag4d() -> np.ndarray:
 def test_unwrap_1d_literals(wrapped):
     """ROMEO.jl's unwrap!() reshapes <=2D input to 3D before running. Reproduce
     by feeding a (N, 1, 1) volume through the 3D entry point."""
-    from warpkit.warpkit_cpp import romeo_unwrap3d
+    from warpkit._core import romeo_unwrap3d
 
     expected = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)
     phase = np.asarray(wrapped, dtype=np.float32).reshape(-1, 1, 1)
@@ -111,7 +111,7 @@ def test_unwrap_1d_literals(wrapped):
 )
 def test_weight_calc_literals(phase, expected):
     """Port of the weight_test() assertions from specialcases.jl."""
-    from warpkit.warpkit_cpp import calculate_weights
+    from warpkit._core import calculate_weights
 
     phase_arr = np.asarray(phase, dtype=np.float32).reshape(-1, 1, 1)
     # (3, nx, ny, nz) uint8 — we check dim-0 edges along the length-4 x-axis.
@@ -133,7 +133,7 @@ def _rem2pi_nearest(x: np.ndarray) -> np.ndarray:
 
 def test_unwrap3d_property(phase4d, mag4d):
     """ROMEO's 3D unwrap must differ from wrapped input only by multiples of 2π."""
-    from warpkit.warpkit_cpp import romeo_unwrap3d
+    from warpkit._core import romeo_unwrap3d
 
     echo = 2  # index for the 3rd echo, matching Julia's `echo = 3` (1-based)
     wrapped = np.ascontiguousarray(phase4d[..., echo])
@@ -151,7 +151,7 @@ def test_unwrap3d_property(phase4d, mag4d):
 
 def test_unwrap4d_property(phase4d, mag4d):
     """Same 2π-modulo invariant across every echo of the 4D multi-echo unwrap."""
-    from warpkit.warpkit_cpp import romeo_unwrap4d
+    from warpkit._core import romeo_unwrap4d
 
     tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)  # matches voxelquality.jl
     mask = np.ones(phase4d.shape[:3], dtype=bool)
@@ -167,6 +167,54 @@ def test_unwrap4d_property(phase4d, mag4d):
         )
 
 
+@pytest.mark.parametrize("start_echo", [1, 2])
+def test_unwrap_echoes_matches_unwrap4d(phase4d, mag4d, start_echo):
+    """romeo_unwrap_echoes is romeo_unwrap4d's echo-to-echo step: given the
+    echoes before start_echo unwrapped, it reproduces the rest exactly."""
+    from warpkit._core import romeo_unwrap4d, romeo_unwrap_echoes
+
+    tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)
+    mask = np.ones(phase4d.shape[:3], dtype=bool)
+    expected = romeo_unwrap4d(phase4d, tes, "romeo", mag4d, mask)
+
+    partial = np.array(phase4d, order="F")
+    partial[..., :start_echo] = expected[..., :start_echo]
+    unwrapped = romeo_unwrap_echoes(partial, tes, start_echo=start_echo)
+
+    assert unwrapped.flags.f_contiguous
+    assert unwrapped.tobytes(order="F") == expected.tobytes(order="F")
+    # the input is not modified
+    assert np.array_equal(partial[..., start_echo:], phase4d[..., start_echo:])
+
+
+def test_unwrap_echoes_past_last_echo_is_identity(phase4d):
+    from warpkit._core import romeo_unwrap_echoes
+
+    tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)
+    for start_echo in (3, 10):
+        out = romeo_unwrap_echoes(phase4d, tes, start_echo=start_echo)
+        assert np.array_equal(out, phase4d)
+
+
+@pytest.mark.parametrize(
+    ("phase_shape", "n_tes", "start_echo", "message"),
+    [
+        ((4, 4, 4), 3, 1, "phase must be 4D"),
+        ((4, 4, 4, 3), 2, 1, "TEs must be 1D with length equal to number of echoes"),
+        ((4, 4, 4, 3), 3, 0, "start_echo must be at least 1"),
+    ],
+)
+def test_unwrap_echoes_rejects_bad_arguments(phase_shape, n_tes, start_echo, message):
+    from warpkit._core import romeo_unwrap_echoes
+
+    with pytest.raises(ValueError, match=message):
+        romeo_unwrap_echoes(
+            np.zeros(phase_shape, dtype=np.float32),
+            np.arange(1, n_tes + 1, dtype=np.float32),
+            start_echo=start_echo,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Voxel quality behavior — ported from voxelquality.jl
 # ---------------------------------------------------------------------------
@@ -178,7 +226,7 @@ def test_voxelquality_behavior(phase4d, mag4d):
     voxelquality entry point requires tes and mag, so we reuse the 4D volume
     and vary the echo time ordering to produce distinct qmaps.
     """
-    from warpkit.warpkit_cpp import romeo_voxelquality
+    from warpkit._core import romeo_voxelquality
 
     tes = np.array([4.0, 8.0, 12.0], dtype=np.float32)
 

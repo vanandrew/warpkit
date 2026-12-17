@@ -18,7 +18,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
-from warpkit import warpkit_cpp as wk
+
+from warpkit import _core as wk
 
 REFERENCE = Path(__file__).parent / "data" / "itk_reference" / "reference.npz"
 GEOMETRIES = ("ras", "lps", "perm", "oblique")
@@ -162,7 +163,7 @@ def test_singular_direction_is_rejected(ref):
 _SUBPROCESS_SCRIPT = """
 import sys
 import numpy as np
-from warpkit import warpkit_cpp as wk
+from warpkit import _core as wk
 with np.load(sys.argv[1]) as r:
     g = (r["oblique/origin"], r["oblique/direction"], r["oblique/spacing"])
     out = {
@@ -204,7 +205,7 @@ import os
 import sys
 import threading
 import numpy as np
-from warpkit import warpkit_cpp as wk
+from warpkit import _core as wk
 # A tiny field, so the threads below spend most of their time getting the pool.
 g = (np.zeros(3), np.eye(3), np.ones(3))
 field = np.zeros((2, 2, 2, 3))
@@ -237,10 +238,12 @@ finally:
 def test_fork_while_other_threads_call_kernels(tmp_path):
     """fork() while other threads are inside kernels gives a child whose
     kernels still run. The pool's fork handlers keep a child from inheriting
-    the pool-creation lock held by a thread it does not have, and on
-    free-threaded builds another unlocks pybind11's internals mutex (see
-    src/warpkit.cpp). The races are too narrow to force every time, so this
-    mostly checks the handlers themselves do not hang."""
+    the pool-creation lock held by a thread it does not have, and module
+    init warms every lazily initialised binding state, so a child is never
+    stuck waiting on a one-time initialisation another thread was inside
+    when it forked (see src/bindings/mod.rs). The races are too narrow to
+    force every time, so this mostly checks the handlers themselves do not
+    hang."""
     subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _FORK_SCRIPT, "200"],
         check=True,
