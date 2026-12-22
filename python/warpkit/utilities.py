@@ -99,7 +99,11 @@ def _validate_acquisition(
         )
 
 
-# warp_itk_flips
+# Signs that take a displacement vector from warpkit's "itk" convention (world
+# components, x toward R and y toward A) to each format, for an image stored
+# RAS or LAS with no obliquity. The keys are the accepted format names. On other
+# grids the AFNI and FSL components also turn with the grid: see
+# _ras_to_format_matrix.
 WARP_ITK_FLIPS = {
     "itk": np.array([1, 1, 1]),
     "fsl": np.array([-1, 1, 1]),
@@ -793,6 +797,109 @@ def reconstruct_displacement_and_field_maps(
     return displacement_maps, field_maps
 
 
+# Component frame of a displacement vector along the grid's own axes, each
+# pointing toward R, A or S. Scalar maps live on one of these axes. Internal:
+# not one of the formats convert_warp accepts.
+_GRID_FRAME = "grid"
+
+
+def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.float64]:
+    """Matrix from world (RAS) vector components to a warp format's components.
+
+    ``"itk"`` and ``"ants"`` fields hold world components. The other formats
+    follow the voxel grid instead, so on an oblique grid they differ from the
+    world components by a rotation, not only by signs:
+
+    * ``"afni"``: AFNI ignores obliquity. Its x, y and z are the grid axes
+      closest to L, P and S.
+    * ``"fsl"``: components are along the voxel axes in storage order, with the
+      first negated when the affine has a positive determinant (FSL's
+      "neurological" storage).
+
+    Parameters
+    ----------
+    affine : numpy.ndarray, shape (4, 4)
+        Affine of the field, in its storage orientation.
+    format : str
+        A key of ``WARP_ITK_FLIPS``, or ``_GRID_FRAME``.
+
+    Returns
+    -------
+    numpy.ndarray of float64, shape (3, 3)
+        ``M`` such that ``M @ ras_vector`` gives the components in ``format``.
+
+    Raises
+    ------
+    ValueError
+        If ``format`` is not recognized.
+    """
+    if format in ("itk", "ants"):
+        return np.diag(WARP_ITK_FLIPS[format]).astype(np.float64)
+
+    # ornt[q] = (n, f): voxel axis q runs along world axis n with sign f
+    ornt = nib.orientations.io_orientation(affine)
+    canonical = affine @ nib.orientations.inv_ornt_aff(ornt, (1, 1, 1))
+    # columns: world directions of the grid axes nearest R, A and S (the same
+    # decomposition the kernels are given)
+    _, directions, _, _ = decompose44(canonical)
+    ras_to_grid = np.linalg.inv(directions)
+
+    if format == _GRID_FRAME:
+        return ras_to_grid
+    if format == "afni":
+        return np.diag(WARP_ITK_FLIPS["afni"]) @ ras_to_grid
+    if format != "fsl":
+        raise ValueError(f"warp format {format} not recognized")
+    grid_to_voxel = np.zeros((3, 3))
+    for voxel_axis, (world_axis, sign) in enumerate(ornt):
+        grid_to_voxel[voxel_axis, int(world_axis)] = sign
+    if np.linalg.det(affine[:3, :3]) > 0:
+        grid_to_voxel[0] *= -1
+    return grid_to_voxel @ ras_to_grid
+
+
+def _convert_components(
+    warp: nib.Nifti1Image, in_frame: str, out_frame: str
+) -> nib.Nifti1Image:
+    """Re-express a displacement field's vectors in another component frame.
+
+    Parameters
+    ----------
+    warp : nibabel.Nifti1Image
+        Displacement field, ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+    in_frame, out_frame : str
+        Component frames: keys of ``WARP_ITK_FLIPS``, or ``_GRID_FRAME``.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Field of shape ``(X, Y, Z, 3)`` on the same grid, float64 in memory.
+    """
+    affine = np.asarray(warp.affine)
+    matrix = _ras_to_format_matrix(affine, out_frame) @ np.linalg.inv(
+        _ras_to_format_matrix(affine, in_frame)
+    )
+    # Most conversions only swap and negate components. Drop rounding noise (and
+    # the ~1e-7 a qform leaves in an axis-aligned affine) so those are exact.
+    rounded = np.round(matrix)
+    if np.abs(matrix - rounded).max() < 1e-6:
+        matrix = rounded
+
+    data = np.asarray(warp.get_fdata())
+    # drop only the singleton frame axis of a 5D warp, so a spatial axis of
+    # size 1 (a single-slice image) is kept
+    if data.ndim == 5:
+        data = data[..., 0, :]
+    # a new array: get_fdata() can return the caller's own data
+    out = np.zeros(data.shape, dtype=np.float64)
+    for row in range(3):
+        for col in range(3):
+            # skipping zeros keeps a NaN or inf in one component out of the others
+            if matrix[row, col] != 0:
+                out[..., row] += matrix[row, col] * data[..., col]
+    return nib.Nifti1Image(out, warp.affine, warp.header)
+
+
 def displacement_map_to_field(
     displacement_map: nib.Nifti1Image,
     axis: str = "y",
@@ -801,12 +908,10 @@ def displacement_map_to_field(
 ) -> nib.Nifti1Image:
     """Convert a 1-channel displacement map to a 3-channel displacement field.
 
-    The scalar displacement along the voxel axis ``axis`` is written into the
-    world-space vector channel that axis corresponds to, and the other two
-    channels are zero. The result is exact for any axis-aligned orientation
-    (any permutation or flip of the voxel axes). For an oblique image the
-    voxel axis is matched to its closest world axis, so the field
-    approximates the displacement and ignores the obliquity.
+    The scalar displacement becomes a vector along the voxel axis ``axis``, for
+    any storage orientation. In the ``"itk"`` and ``"ants"`` conventions, whose
+    components are along the world axes, an oblique image gives a vector with
+    more than one nonzero component.
 
     Parameters
     ----------
@@ -829,6 +934,11 @@ def displacement_map_to_field(
         ``displacement_map``. Its shape is ``(X, Y, Z, 3)`` for ``"itk"`` and
         ``"fsl"`` and ``(X, Y, Z, 1, 3)`` for ``"ants"`` and ``"afni"``.
 
+    Raises
+    ------
+    ValueError
+        If ``format`` is not recognized.
+
     See Also
     --------
     displacement_field_to_map : Inverse operation.
@@ -838,13 +948,9 @@ def displacement_map_to_field(
     axis_code = AXIS_MAP[axis]
     displacement_map = cast(nib.Nifti1Image, displacement_map)
 
-    # A displacement field stores world-space vector components, so the scalar
-    # PE displacement must land in the *world* channel for the PE direction,
-    # negated from the map's content-shift convention to the field's sampling
-    # convention (_MAP_FIELD_SIGN). Build the field in RAS so that "axis 0 = x,
-    # axis 1 = y" holds, then reorient the field back to the map's original
-    # grid — world-space vector components are invariant under a pure grid
-    # relabel, so as_reoriented carries them across correctly.
+    # Build the field along the grid's own axes, in RAS order: the scalar goes in
+    # the channel its voxel axis maps to, negated from the map's content-shift
+    # convention to the field's sampling convention (_MAP_FIELD_SIGN).
     to_canonical, from_canonical = get_ras_orient_transform(displacement_map)
     displacement_map_ras = displacement_map.as_reoriented(to_canonical)
 
@@ -859,29 +965,21 @@ def displacement_map_to_field(
     else:  # otherwise just get the data
         data = displacement_map_ras.get_fdata()
 
-    # copy the header before mutating its intent below: as_reoriented can return
-    # the input image unchanged (e.g. already-RAS data), so mutating its header
-    # in place would leak back to the caller's displacement map.
-    header = cast(nib.Nifti1Header, displacement_map_ras.header.copy())
-
     # create a new array to hold the displacement field (built in RAS)
     new_data = np.zeros((*data.shape, 3), dtype=np.float32)
 
-    # insert the scalar into the RAS world channel for the PE axis, carrying the
+    # insert the scalar into the channel for the PE axis, carrying the
     # reorient flip and the map -> field sign
     new_data[..., ras_axis_code] = data * (reorient_sign * map_field_sign)  # type: ignore
 
-    # set the header to the correct intent code
-    # this is needed for ANTs, but has no effect on FSL/AFNI
-    header.set_intent("vector")
-
-    # form the RAS field, then return it to the map's original orientation
-    warp = nib.Nifti1Image(new_data, displacement_map_ras.affine, header).as_reoriented(
-        from_canonical
-    )
+    # form the RAS field, then return it to the map's original orientation (a
+    # relabelling of the grid, which leaves the vector components alone)
+    warp = nib.Nifti1Image(
+        new_data, displacement_map_ras.affine, displacement_map_ras.header
+    ).as_reoriented(from_canonical)
 
     # convert to whatever format is needed and return
-    return convert_warp(warp, in_type="itk", out_type=format)
+    return _finish_warp(_convert_components(warp, _GRID_FRAME, format), format)
 
 
 def displacement_field_to_map(
@@ -891,13 +989,11 @@ def displacement_field_to_map(
 ) -> nib.Nifti1Image:
     """Extract a 1-channel displacement map from a 3-channel displacement field.
 
-    This is the inverse of :func:`displacement_map_to_field`. The world-space
-    vector channel that corresponds to the voxel axis ``axis`` is returned as
-    a scalar map along that axis; the other channels are discarded. For an
-    axis-aligned image the result is exact for EPI distortion-correction
-    warps, whose displacement lies entirely along the phase-encoding axis. For
-    an oblique image the voxel axis is matched to its closest world axis, so
-    the result is approximate.
+    This is the inverse of :func:`displacement_map_to_field`. The component of
+    each vector along the voxel axis ``axis`` is returned as a scalar map; the
+    components along the other two voxel axes are discarded. Nothing is lost for
+    EPI distortion-correction warps, whose displacement lies entirely along the
+    phase-encoding axis.
 
     Parameters
     ----------
@@ -920,42 +1016,36 @@ def displacement_field_to_map(
     Raises
     ------
     ValueError
-        If the field is not 3-channel ``(X, Y, Z, 3)`` after conversion to the
-        ITK convention.
+        If the field is not ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``, or
+        ``format`` is not recognized.
 
     See Also
     --------
     displacement_map_to_field : Inverse operation.
     """
     axis_code = AXIS_MAP[axis]
-    # Round-trip through itk so we can index the channel axis directly.
-    field_itk = convert_warp(displacement_field, in_type=format, out_type="itk")
+    _check_warp(displacement_field, format, "Input")
 
-    # Inverse of displacement_map_to_field: the field carries world-space
-    # components, so reorient to RAS, take the world channel for the PE
-    # direction, and undo the map/field sign and reorient flips to recover the
-    # data-space scalar; then reorient that scalar to the field's original grid.
-    to_canonical, from_canonical = get_ras_orient_transform(field_itk)
-    field_itk_ras = field_itk.as_reoriented(to_canonical)
+    # Inverse of displacement_map_to_field: take the components along the grid's
+    # own axes, reorient to RAS, pick the channel for the PE axis and undo the
+    # map/field sign and reorient flip to recover the data-space scalar; then
+    # reorient that scalar to the field's original grid.
+    field_grid = _convert_components(displacement_field, format, _GRID_FRAME)
+    to_canonical, from_canonical = get_ras_orient_transform(field_grid)
+    field_ras = field_grid.as_reoriented(to_canonical)
 
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
     reorient_sign = float(to_canonical_arr[axis_code, 1])
     map_field_sign = _MAP_FIELD_SIGN
 
-    data = field_itk_ras.get_fdata()
-    if data.ndim == 5 and data.shape[3] == 1:
-        data = data[..., 0, :]
-    if data.ndim != 4 or data.shape[-1] != 3:
-        raise ValueError(
-            f"expected a 4D 3-channel field after itk conversion; got shape {data.shape}"
-        )
+    data = field_ras.get_fdata()
     map_data = data[..., ras_axis_code] * (reorient_sign * map_field_sign)
     # Drop the vector intent so downstream tools don't misread the 1-channel
     # result as a field.
-    map_header = cast(nib.Nifti1Header, field_itk_ras.header.copy())
+    map_header = cast(nib.Nifti1Header, field_ras.header.copy())
     map_header.set_intent("none", (), "")
-    map_ras = nib.Nifti1Image(map_data, field_itk_ras.affine, map_header)
+    map_ras = nib.Nifti1Image(map_data, field_ras.affine, map_header)
     return cast(nib.Nifti1Image, map_ras.as_reoriented(from_canonical))
 
 
@@ -1014,9 +1104,8 @@ def get_ras_orient_transform(
     get_x_orient_transform : Same computation for any target orientation.
     """
     # Data is reoriented to RAS before it is handed to the Rust warp kernels so
-    # that no zooms are negative. The kernels work in LPS (the ITK convention), so x/y vector components may additionally
-    # need flipping depending on the warp convention; that is handled by
-    # WARP_ITK_FLIPS in convert_warp.
+    # that no zooms are negative. Vector components depend on the warp convention
+    # as well; convert_warp handles those.
     return get_x_orient_transform(img, "RAS")
 
 
@@ -1309,14 +1398,75 @@ def resample_image(
     return cast(nib.Nifti1Image, resampled_image)
 
 
+def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
+    """Raise ValueError unless ``warp`` is a single field in a known format.
+
+    Parameters
+    ----------
+    warp : nibabel.Nifti1Image
+        Displacement field to check.
+    format : str
+        Warp convention, which must be a key of ``WARP_ITK_FLIPS``.
+    label : str
+        ``"Input"`` or ``"Output"``, used in the message for a bad ``format``.
+
+    Raises
+    ------
+    ValueError
+        If the shape or the format is not supported.
+    """
+    # 4D (X,Y,Z,3) or 5D (X,Y,Z,1,3) (ANTs/AFNI single warp)
+    if warp.ndim == 4:
+        if warp.shape[-1] != 3:
+            raise ValueError("Warp must have size 3 in last axis.")
+    elif warp.ndim == 5:
+        if warp.shape[3] != 1 or warp.shape[-1] != 3:
+            raise ValueError(
+                "5D warp must have singleton 4th axis and size 3 in last axis "
+                f"(got shape {tuple(warp.shape)})."
+            )
+    else:
+        raise ValueError("Input warp must be 4D or 5D.")
+    if format not in WARP_ITK_FLIPS:
+        raise ValueError(f"{label} type {format} not recognized")
+
+
+def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
+    """Give an ``(X, Y, Z, 3)`` field the shape and intent ``format`` expects.
+
+    Parameters
+    ----------
+    warp : nibabel.Nifti1Image
+        Displacement field whose components are already in ``format``.
+    format : str
+        A key of ``WARP_ITK_FLIPS``.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        The field with the vector intent, ``(X, Y, Z, 1, 3)`` for ``"ants"``
+        and ``"afni"`` and ``(X, Y, Z, 3)`` otherwise.
+    """
+    data = np.asarray(warp.dataobj)
+    if format in ("afni", "ants"):
+        data = data[..., np.newaxis, :]
+    out = nib.Nifti1Image(data, warp.affine, warp.header)
+    # ANTs needs the vector intent; it has no effect on FSL/AFNI
+    cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
+    return out
+
+
 def convert_warp(
     in_warp: nib.Nifti1Image, in_type: str, out_type: str
 ) -> nib.Nifti1Image:
     """Convert a displacement field between warp conventions.
 
-    The conventions differ in the signs of the x and y vector components, as
-    listed in ``WARP_ITK_FLIPS``, and in shape: ``"ants"`` and ``"afni"``
-    fields are 5D with a singleton fourth axis.
+    The conventions differ in the axes the vector components are along, and in
+    shape: ``"ants"`` and ``"afni"`` fields are 5D with a singleton fourth axis.
+    ``"itk"`` and ``"ants"`` components are along the world axes, ``"afni"``
+    components along the grid axes nearest to them (AFNI ignores obliquity), and
+    ``"fsl"`` components along the voxel axes in storage order. Converting
+    between the two groups on an oblique grid therefore rotates the vectors.
 
     Parameters
     ----------
@@ -1345,65 +1495,9 @@ def convert_warp(
         5D warp does not have a singleton fourth axis, or ``in_type`` or
         ``out_type`` is not recognized.
     """
-    # check data shape: 4D (X,Y,Z,3) or 5D (X,Y,Z,1,3) (ANTs/AFNI single warp).
-    if in_warp.ndim == 4:
-        if in_warp.shape[-1] != 3:
-            raise ValueError("Warp must have size 3 in last axis.")
-    elif in_warp.ndim == 5:
-        if in_warp.shape[3] != 1 or in_warp.shape[-1] != 3:
-            raise ValueError(
-                "5D warp must have singleton 4th axis and size 3 in last axis "
-                f"(got shape {tuple(in_warp.shape)})."
-            )
-    else:
-        raise ValueError("Input warp must be 4D or 5D.")
-
-    # get input in RAS orientation
-    to_canonical, from_canonical = get_ras_orient_transform(in_warp)
-
-    # get to RAS orientation
-    in_warp_ras = in_warp.as_reoriented(to_canonical)
-
-    # get data in itk form: drop only the singleton frame axis of a 5D warp,
-    # so a spatial axis of size 1 (a single-slice image) is kept
-    # copy: get_fdata() can return the caller's own array (or nibabel's cache
-    # of it), and the flips below modify warp_data in place
-    warp_data = np.array(in_warp_ras.get_fdata(), dtype=np.float64)
-    if warp_data.ndim == 5:
-        warp_data = warp_data[..., 0, :]
-
-    # convert input to itk form
-    if in_type in WARP_ITK_FLIPS:
-        flip_array = WARP_ITK_FLIPS[in_type]
-        warp_data[..., 0] = warp_data[..., 0] * flip_array[0]
-        warp_data[..., 1] = warp_data[..., 1] * flip_array[1]
-        warp_data[..., 2] = warp_data[..., 2] * flip_array[2]
-    else:
-        raise ValueError(f"Input type {in_type} not recognized")
-
-    # now convert the data into output type
-    if out_type in WARP_ITK_FLIPS:
-        flip_array = WARP_ITK_FLIPS[out_type]
-        warp_data[..., 0] = warp_data[..., 0] * flip_array[0]
-        warp_data[..., 1] = warp_data[..., 1] * flip_array[1]
-        warp_data[..., 2] = warp_data[..., 2] * flip_array[2]
-    else:
-        raise ValueError(f"Output type {out_type} not recognized")
-
-    # for afni and ants types we need to add a 4th dimension
-    if out_type in ["afni", "ants"]:
-        warp_data = warp_data[..., np.newaxis, :]
-
-    # create nifti image
-    out_warp = nib.Nifti1Image(
-        warp_data, in_warp_ras.affine, in_warp_ras.header
-    ).as_reoriented(from_canonical)
-
-    # add the vector intent code to the header
-    cast(nib.Nifti1Header, out_warp.header).set_intent("vector", (), "")
-
-    # return the warp
-    return cast(nib.Nifti1Image, out_warp)
+    _check_warp(in_warp, in_type, "Input")
+    _check_warp(in_warp, out_type, "Output")
+    return _finish_warp(_convert_components(in_warp, in_type, out_type), out_type)
 
 
 def build_low_pass_filter(
