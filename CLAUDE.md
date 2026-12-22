@@ -43,6 +43,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   reads, resamples and writes one frame at a time through `_frame_writer.py`:
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
   both of which read (and may cache) the whole series.
+- `python/warpkit/transforms.py` — `read_affines`, for affine files from AFNI,
+  FSL and ANTs/ITK. The tools are the reference for these conventions:
+  `tests/data/affines/` holds files they wrote and a record of where they
+  sample, remade by `python tests/test_transforms.py` with the tools installed.
+  AFNI's nearest axes come from `utilities.afni_orientation`, not nibabel's
+  `io_orientation`, which differs on grids tilted by nearly 45 degrees.
 - The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
   maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
   `py.typed` carry its types. **The stub is maintained by hand**: when a

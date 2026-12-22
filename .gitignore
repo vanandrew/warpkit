@@ -132,6 +132,8 @@ dmypy.json
 
 # ignore data files
 *.mat
+!/tests/data/affines/**/*.mat
+!/tests/data/affines/*.mat/
 
 # ignore local scratch dir (root only — don't shadow vendored test/ trees)
 /test/
