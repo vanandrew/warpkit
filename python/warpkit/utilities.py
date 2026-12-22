@@ -1431,6 +1431,24 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
         raise ValueError(f"{label} type {format} not recognized")
 
 
+def _store_field_as_float(field: nib.Nifti1Image) -> None:
+    """Make a displacement field save as floating point, in place.
+
+    A field derived from scanner data inherits its header, often with an integer
+    data type. nibabel would then save the vectors as scaled integers, and ITK
+    does not apply the scaling to vector images, so ANTs would read the raw
+    integers as mm.
+
+    Parameters
+    ----------
+    field : nibabel.Nifti1Image
+        Displacement field. Its header is set to float32 unless its data type is
+        already floating point; its data is not touched.
+    """
+    if not np.issubdtype(field.get_data_dtype(), np.floating):
+        field.set_data_dtype(np.float32)
+
+
 def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     """Give an ``(X, Y, Z, 3)`` field the shape and intent ``format`` expects.
 
@@ -1444,8 +1462,9 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     Returns
     -------
     nibabel.Nifti1Image
-        The field with the vector intent, ``(X, Y, Z, 1, 3)`` for ``"ants"``
-        and ``"afni"`` and ``(X, Y, Z, 3)`` otherwise.
+        The field with the vector intent and a floating-point data type,
+        ``(X, Y, Z, 1, 3)`` for ``"ants"`` and ``"afni"`` and ``(X, Y, Z, 3)``
+        otherwise.
     """
     data = np.asarray(warp.dataobj)
     if format in ("afni", "ants"):
@@ -1453,6 +1472,7 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     out = nib.Nifti1Image(data, warp.affine, warp.header)
     # ANTs needs the vector intent; it has no effect on FSL/AFNI
     cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
+    _store_field_as_float(out)
     return out
 
 
