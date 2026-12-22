@@ -39,7 +39,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   new CLI means adding a new file under `python/warpkit/scripts/` *and* a new
   line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
   used by the `wk-convert-*` and `wk-compute-jacobian` scripts live in
-  `python/warpkit/scripts/_warp_io.py` (private; not a CLI).
+  `python/warpkit/scripts/_warp_io.py` (private; not a CLI). `wk-apply-warp`
+  reads, resamples and writes one frame at a time through `_frame_writer.py`:
+  slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
+  both of which read (and may cache) the whole series.
 - The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
   maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
   `py.typed` carry its types. **The stub is maintained by hand**: when a

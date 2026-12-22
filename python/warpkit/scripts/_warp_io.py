@@ -20,7 +20,7 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
-from warpkit.utilities import _store_field_as_float
+from warpkit.utilities import _store_as_float
 
 from ._metadata import ensure_image
 
@@ -143,7 +143,7 @@ def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Im
     data = np.stack(arrs, axis=-2).astype(np.float32)
     out = nib.Nifti1Image(data, frames[0].affine, frames[0].header)
     cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
-    _store_field_as_float(out)
+    _store_as_float(out)
     return out
 
 
@@ -198,7 +198,7 @@ def write_output(
             else:
                 # a copy: the frame may be the caller's own image
                 img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
-                _store_field_as_float(img)
+                _store_as_float(img)
             img.to_filename(str(path))
     else:
         raise ValueError(
