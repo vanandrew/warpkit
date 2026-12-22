@@ -99,6 +99,9 @@ def _validate_acquisition(
         )
 
 
+# image interpolation modes of resample_image, also the CLI ``choices=`` list
+INTERPOLATIONS = ("nearest", "linear", "cubic", "lanczos")
+
 # Signs that take a displacement vector from warpkit's "itk" convention (world
 # components, x toward R and y toward A) to each format, for an image stored
 # RAS or LAS with no obliquity. The keys are the accepted format names. On other
@@ -1319,10 +1322,11 @@ def resample_image(
     reference_image: nib.Nifti1Image,
     input_image: nib.Nifti1Image,
     transform: nib.Nifti1Image,
+    interpolation: str = "lanczos",
 ) -> nib.Nifti1Image:
     """Warp an image onto a reference grid with a displacement field.
 
-    Resampling uses a Lanczos windowed-sinc interpolator (radius 5).
+    Points more than half a voxel outside ``input_image`` are set to 0.
 
     Parameters
     ----------
@@ -1335,16 +1339,31 @@ def resample_image(
         Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``
         or ``(X, Y, Z, 1, 3)``. Use :func:`convert_warp` to convert fields from
         other conventions.
+    interpolation : str, default "lanczos"
+        How ``input_image`` is interpolated:
+
+        * ``"nearest"``: value of the nearest voxel. Use it for label images
+          and masks; no new values appear.
+        * ``"linear"``: trilinear. Fastest of the smooth modes; blurs slightly.
+        * ``"cubic"``: interpolating cubic B-spline. A NaN or infinite voxel
+          spreads along whole rows, so replace those first.
+        * ``"lanczos"``: Lanczos windowed sinc, radius 5. Slowest; preserves the
+          most detail.
+
+        ``transform`` is always interpolated linearly.
 
     Returns
     -------
     nibabel.Nifti1Image
-        Resampled image on the grid of ``reference_image``.
+        Resampled image on the grid of ``reference_image``. With
+        ``"nearest"``, an unscaled integer ``input_image`` gives an image of the
+        same integer type, so labels are saved exactly.
 
     Raises
     ------
     ValueError
-        If the last axis of ``transform`` does not have size 3.
+        If the last axis of ``transform`` does not have size 3, or
+        ``interpolation`` is not recognized.
     """
     # get all data in RAS orientation
     ref_to_canonical, ref_from_canonical = get_ras_orient_transform(reference_image)
@@ -1389,12 +1408,25 @@ def resample_image(
         tr_origin,
         tr_rotations,
         tr_zooms,
+        interpolation,
     )
 
     # make new image
     resampled_image = nib.Nifti1Image(
         resampled_data, reference_image_ras.affine, reference_image_ras.header
     ).as_reoriented(ref_from_canonical)
+
+    # Nearest only repeats input values, so integers stay integers. The header
+    # comes from the reference: its data type may not hold them, and saving
+    # floats to an integer type would rescale them.
+    in_dtype = np.asarray(input_image.dataobj[:1, :1, :1]).dtype
+    if interpolation == "nearest" and np.issubdtype(in_dtype, np.integer):
+        resampled_image = nib.Nifti1Image(
+            np.asarray(resampled_image.dataobj).astype(in_dtype),
+            resampled_image.affine,
+            resampled_image.header,
+        )
+        resampled_image.set_data_dtype(in_dtype)
 
     # return resampled image
     return cast(nib.Nifti1Image, resampled_image)

@@ -55,19 +55,25 @@ Internal form: 4x4, output point to input point, LPS mm.
 
 ## PRs
 
+Stacked: each branch is based on the one before it, and each PR targets that
+branch.
+
 1. **Field conventions.** Make map-to-field and format conversions right on every
    grid, checked against the tools. ITK/ANTs fields were wrong on oblique grids;
    FSL fields were wrong for any storage other than RAS or LAS (backwards for
    LPS and LPI); fields from integer scanner data were saved as scaled integers,
    which ANTs misreads. Also fix the README examples, which omit required
    options.
-2. **Streaming.** Write frames as they finish and stop caching every converted
+2. **Interpolation modes.** `--interpolation` / `interpolation=` with `nearest`
+   (labels and masks), `linear`, `cubic` (B-spline) and `lanczos` (still the
+   default, bit for bit). `resample` picks the interpolator once per call, not
+   per voxel. Applies to the image only; displacement fields stay linearly
+   interpolated.
+3. **Streaming.** Write frames as they finish and stop caching every converted
    field. Today 10,000 frames at 110x110x72 need about 70 GB.
-3. **Interpolation modes.** `--interpolation` / `interpolation=` with `nearest`
-   (labels and masks), `linear`, `cubic` and `lanczos` (the only mode today, and
-   still the default, bit for bit). `resample` picks the interpolator once per
-   call, not per voxel. Applies to the image only; displacement fields stay
-   linearly interpolated. Independent of the other PRs.
+   Interpolated images must then be saved as float32: a scale factor needs the
+   whole series, and today the output takes the reference's data type, so an
+   8-bit mask as `--reference` leaves BOLD with 256 levels.
 4. **Affine readers.** `python/warpkit/transforms.py`; SciPy reads ANTs `.mat`,
    so no new dependency.
 5. **Combining.** A Rust `compose_transforms` kernel builds one displacement

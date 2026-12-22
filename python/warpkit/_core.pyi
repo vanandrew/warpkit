@@ -482,14 +482,14 @@ def resample(
     transform_origin: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     transform_direction: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     transform_spacing: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    interpolation: str = "lanczos",
 ) -> numpy.typing.NDArray[numpy.float64]:
     """
     Resample an image through a displacement field.
 
     Each output voxel at physical point ``p`` takes the value of the input image at
-    ``p + T(p)``, where ``T`` is the displacement field, interpolated with a
-    Lanczos windowed-sinc kernel (radius 5). Points that fall outside the input
-    image are set to 0.
+    ``p + T(p)``, where ``T`` is the displacement field. Points more than half a
+    voxel outside the input image are set to 0.
 
     Parameters
     ----------
@@ -521,11 +521,21 @@ def resample(
         Field direction cosines.
     transform_spacing : array_like of float64, shape (3,)
         Field voxel size.
+    interpolation : str, default "lanczos"
+        How the image is interpolated: ``"nearest"``, ``"linear"``, ``"cubic"``
+        (interpolating B-spline) or ``"lanczos"`` (windowed sinc, radius 5). The
+        displacement field is always interpolated linearly.
 
     Returns
     -------
     numpy.ndarray of float64, shape `output_shape`
         Resampled image on the output grid.
+
+    Raises
+    ------
+    ValueError
+        If `interpolation` is not one of the names above, or an array has the
+        wrong shape.
 
     See Also
     --------
