@@ -182,6 +182,7 @@ Apply a MEDIC displacement-map series to the BOLD it was derived from
 wk-apply-warp \
   --input bold.nii.gz \
   --transform sub-01_run-01_displacementmaps.nii \
+  --transform-type map \
   --phase-encoding-axis j \
   --output bold_corrected.nii.gz
 ```
@@ -192,7 +193,7 @@ displacement fields:
 ```bash
 wk-convert-warp \
   --input sub-01_run-01_displacementmaps.nii \
-  --to field --axis j --to-format ants \
+  --from map --to field --axis j --to-format ants \
   --output field_{0..14}.nii.gz
 ```
 
@@ -202,7 +203,7 @@ displacement maps:
 ```bash
 wk-compute-jacobian \
   --input sub-01_run-01_displacementmaps.nii \
-  --axis j \
+  --from map --axis j \
   --output sub-01_run-01_jacobian.nii
 ```
 
@@ -212,7 +213,7 @@ this CLI handles either direction, with maps or fields on the mm side):
 ```bash
 wk-convert-fieldmap \
   --input sub-01_run-01_displacementmaps.nii \
-  --to fieldmap \
+  --from map --to fieldmap \
   --total-readout-time 0.0501 \
   --phase-encoding-direction j- \
   --output sub-01_run-01_fieldmap.nii
