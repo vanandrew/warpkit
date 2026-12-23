@@ -1,7 +1,5 @@
 """Image interpolation modes of the resampler, checked against scipy."""
 
-import os
-import subprocess
 import sys
 from typing import Any
 
@@ -13,6 +11,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from scipy.ndimage import map_coordinates
 
 from warpkit import _core
+from warpkit.concurrency import cpu_limit
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.utilities import INTERPOLATIONS, resample_image
@@ -136,29 +135,18 @@ def test_unknown_mode_is_rejected(tmp_path):
 
 
 def test_results_do_not_depend_on_thread_count():
-    script = """
-import hashlib, sys
-import numpy as np
-from warpkit import _core
-rng = np.random.default_rng(0)
-shape = (21, 18, 15)
-g = (np.zeros(3), np.eye(3), np.ones(3))
-args = (rng.random(shape), *g, np.array(shape, float), *g, rng.uniform(-2, 2, (*shape, 3)), *g)
-for mode in ("nearest", "linear", "cubic", "lanczos"):
-    print(hashlib.sha256(_core.resample(*args, mode).tobytes("F")).hexdigest())
-"""
-    outputs = {
-        subprocess.run(
-            [sys.executable, "-c", script],
-            env={**os.environ, "WARPKIT_NUM_THREADS": threads},
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        for threads in ("1", "3", "8")
-    }
-    assert len(outputs) == 1
-    assert len(outputs.pop().split()) == 4
+    rng = np.random.default_rng(0)
+    shape = (21, 18, 15)
+    g = (np.zeros(3), np.eye(3), np.ones(3))
+    field = rng.uniform(-2, 2, (*shape, 3))
+    args = (rng.random(shape), *g, np.array(shape, float), *g, field, *g)
+    for mode in INTERPOLATIONS:
+        results = []
+        for n_cpus in (1, 3, 8):
+            with cpu_limit(n_cpus):
+                results.append(_core.resample(*args, mode))
+        np.testing.assert_array_equal(results[1], results[0])
+        np.testing.assert_array_equal(results[2], results[0])
 
 
 def test_core_and_python_accept_the_same_modes():

@@ -7,6 +7,7 @@
 pub mod fieldmap;
 pub mod morphology;
 pub mod romeo;
+pub mod threads;
 pub mod warps;
 
 use numpy::ndarray::{Array, IxDyn, ShapeBuilder};

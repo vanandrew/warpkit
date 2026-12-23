@@ -4,52 +4,28 @@
 //! well as on the pool's workers (as ITK's pool multithreader did), so when
 //! Python runs N frames at once on its own threads (each call releases the
 //! GIL) at most N + size() - 1 threads compute, rather than N * size() with a
-//! pool per call.
+//! pool per call. The limits below lower that further.
 //!
-//! Pool size, in order of precedence:
-//!   1. `WARPKIT_NUM_THREADS`
-//!   2. `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS`, then `NSLOTS` (the variables
-//!      the ITK-based kernels honoured, which pipelines may already set)
-//!   3. the CPUs this process may run on (`sched_getaffinity` on Linux, the
-//!      hardware thread count elsewhere)
-//!
-//! clamped to [1, 128].
+//! A call uses at most `thread_count` threads, its own included: the limit of
+//! the calling thread (see `set_thread_limit`), which Python sets from `n_cpus`
+//! (`warpkit.concurrency.cpu_limit`), or else the CPUs this process may run on
+//! (`sched_getaffinity` on Linux, the hardware thread count elsewhere),
+//! clamped to [1, 128]. The pool is only started by a call that may use more
+//! than one thread.
 //!
 //! Work is split into contiguous chunks whose bounds depend only on the
-//! problem size and the pool size, and every kernel either writes each output
+//! problem size and the number of threads, and every kernel either writes each output
 //! element from exactly one chunk or combines per-chunk partials in chunk
 //! order, so results do not depend on scheduling.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
-
-/// C `atoi`: optional leading whitespace and sign, then digits; anything
-/// unparsable reads as 0.
-fn atoi(s: &str) -> i64 {
-    let s = s.trim_start();
-    let (negative, digits) = match s.as_bytes().first() {
-        Some(b'-') => (true, &s[1..]),
-        Some(b'+') => (false, &s[1..]),
-        _ => (false, s),
-    };
-    let mut value: i64 = 0;
-    for b in digits.bytes() {
-        if !b.is_ascii_digit() {
-            break;
-        }
-        value = value.saturating_mul(10).saturating_add(i64::from(b - b'0'));
-    }
-    if negative { -value } else { value }
-}
-
-fn env_thread_count(name: &str) -> i64 {
-    std::env::var_os(name).map_or(0, |v| atoi(&v.to_string_lossy()))
-}
 
 #[cfg(target_os = "linux")]
 fn affinity_cpu_count() -> i64 {
@@ -69,21 +45,36 @@ fn affinity_cpu_count() -> i64 {
     0
 }
 
-fn default_thread_count() -> usize {
-    let mut count = env_thread_count("WARPKIT_NUM_THREADS");
+/// Upper bound of every thread count.
+const MAX_THREADS: usize = 128;
+
+/// The number of CPUs this process may run on.
+fn available_cpu_count() -> usize {
+    let mut count = affinity_cpu_count();
     if count <= 0 {
-        // ITK read these in this order and let the later one win.
-        let nslots = env_thread_count("NSLOTS");
-        let itk = env_thread_count("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS");
-        count = if itk > 0 { itk } else { nslots };
+        count = std::thread::available_parallelism().map_or(1, |n| n.get() as i64);
     }
-    if count <= 0 {
-        count = affinity_cpu_count();
-        if count <= 0 {
-            count = std::thread::available_parallelism().map_or(1, |n| n.get() as i64);
-        }
+    count.clamp(1, MAX_THREADS as i64) as usize
+}
+
+thread_local! {
+    /// Most threads a call made from this thread may use; 0 for no limit.
+    static THREAD_LIMIT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Limit the threads used by later calls from the calling thread, itself
+/// included; 0 removes the limit. Returns the limit it replaces.
+pub fn set_thread_limit(limit: usize) -> usize {
+    THREAD_LIMIT.replace(limit)
+}
+
+/// The number of threads a call from the calling thread uses. `default`
+/// replaces the number of available CPUs if there is no limit.
+pub fn thread_count(default: Option<usize>) -> usize {
+    match THREAD_LIMIT.get() {
+        0 => default.unwrap_or_else(available_cpu_count).max(1),
+        limit => limit,
     }
-    count.clamp(1, 128) as usize
 }
 
 struct Queue {
@@ -180,17 +171,19 @@ impl ThreadPool {
     }
 
     /// Run `body(begin, end)` over `[0, n)` split into contiguous chunks, on
-    /// the pool's workers and the calling thread. Blocks until every chunk is
-    /// done; re-raises the first panic a chunk raised.
-    pub fn parallel_for<F>(&self, n: usize, body: F)
+    /// the calling thread and at most `max_threads - 1` of the pool's workers.
+    /// Blocks until every chunk is done; re-raises the first panic a chunk
+    /// raised.
+    pub fn parallel_for<F>(&self, n: usize, max_threads: usize, body: F)
     where
         F: Fn(usize, usize) + Sync,
     {
         if n == 0 {
             return;
         }
-        let num_chunks = n.min(4 * self.num_threads);
-        if self.num_threads == 1 || num_chunks == 1 {
+        let num_threads = self.num_threads.min(max_threads);
+        let num_chunks = n.min(4 * num_threads);
+        if num_threads <= 1 || num_chunks == 1 {
             body(0, n);
             return;
         }
@@ -212,7 +205,7 @@ impl ThreadPool {
             panic: Mutex::new(None),
         });
 
-        let helpers = (self.num_threads - 1).min(num_chunks - 1);
+        let helpers = (num_threads - 1).min(num_chunks - 1);
         {
             let mut tasks = lock(&self.queue.tasks);
             for _ in 0..helpers {
@@ -263,7 +256,7 @@ fn work(queue: &Queue) {
 
 #[cfg(unix)]
 mod global {
-    use super::{ThreadPool, default_thread_count};
+    use super::{ThreadPool, available_cpu_count};
     use std::cell::UnsafeCell;
     use std::sync::Once;
 
@@ -312,7 +305,7 @@ mod global {
             Some((owner, pool)) if owner == pid => pool,
             _ => {
                 let pool: &'static ThreadPool =
-                    Box::leak(Box::new(ThreadPool::new(default_thread_count())));
+                    Box::leak(Box::new(ThreadPool::new(available_cpu_count())));
                 *slot = Some((pid, pool));
                 pool
             }
@@ -324,25 +317,34 @@ mod global {
 
 #[cfg(not(unix))]
 mod global {
-    use super::{ThreadPool, default_thread_count};
+    use super::{ThreadPool, available_cpu_count};
     use std::sync::OnceLock;
 
     pub fn register_fork_handlers() {}
 
     pub fn pool() -> &'static ThreadPool {
         static POOL: OnceLock<ThreadPool> = OnceLock::new();
-        POOL.get_or_init(|| ThreadPool::new(default_thread_count()))
+        POOL.get_or_init(|| ThreadPool::new(available_cpu_count()))
     }
 }
 
 pub use global::register_fork_handlers;
 
-/// Run `body(begin, end)` over `[0, n)` on the shared pool.
+/// Run `body(begin, end)` over `[0, n)` on the shared pool, with at most
+/// `thread_count` threads.
 pub fn parallel_for<F>(n: usize, body: F)
 where
     F: Fn(usize, usize) + Sync,
 {
-    global::pool().parallel_for(n, body);
+    let max_threads = thread_count(None);
+    if max_threads == 1 {
+        // do not start a pool that will not be used
+        if n > 0 {
+            body(0, n);
+        }
+        return;
+    }
+    global::pool().parallel_for(n, max_threads, body);
 }
 
 /// A slice that parallel chunks write to at disjoint indices.
@@ -391,20 +393,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn atoi_matches_c() {
-        assert_eq!(atoi("  42abc"), 42);
-        assert_eq!(atoi("-3"), -3);
-        assert_eq!(atoi("+7"), 7);
-        assert_eq!(atoi("abc"), 0);
-        assert_eq!(atoi(""), 0);
-    }
-
-    #[test]
     fn chunks_cover_range_once() {
         let pool = ThreadPool::new(4);
         let mut hits = vec![0u32; 1000];
         let shared = SharedMut::new(&mut hits);
-        pool.parallel_for(1000, |b, e| {
+        pool.parallel_for(1000, 4, |b, e| {
             for i in b..e {
                 unsafe { shared.set(i, shared.get(i) + 1) };
             }
@@ -413,10 +406,36 @@ mod tests {
     }
 
     #[test]
+    fn uses_no_more_threads_than_allowed() {
+        let pool = ThreadPool::new(8);
+        for allowed in [1, 2, 3] {
+            let running = AtomicUsize::new(0);
+            let most = AtomicUsize::new(0);
+            pool.parallel_for(64, allowed, |_, _| {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+            assert!(most.load(Ordering::SeqCst) <= allowed);
+        }
+    }
+
+    #[test]
+    fn limit_belongs_to_the_thread() {
+        assert_eq!(set_thread_limit(3), 0);
+        assert_eq!(thread_count(None), 3);
+        assert_eq!(thread_count(Some(5)), 3);
+        let other = std::thread::spawn(|| set_thread_limit(0)).join().unwrap();
+        assert_eq!(other, 0);
+        assert_eq!(set_thread_limit(0), 3);
+    }
+
+    #[test]
     fn panic_propagates() {
         let pool = ThreadPool::new(4);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            pool.parallel_for(100, |b, _| {
+            pool.parallel_for(100, 4, |b, _| {
                 if b > 50 {
                     panic!("boom");
                 }

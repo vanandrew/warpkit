@@ -29,6 +29,7 @@ from test_warp_formats import _load
 
 from warpkit import compose_transforms as compose_kernel
 from warpkit.api import TransformStep, apply_warp
+from warpkit.concurrency import cpu_limit
 from warpkit.scripts._transform_chain import TransformChain
 from warpkit.scripts.apply_warp import main
 from warpkit.transforms import _afni_to_lps, _fsl_to_lps, field_to_itk
@@ -490,29 +491,14 @@ def test_outside_a_field_its_edge_value_holds():
     assert_allclose(compose_transforms(large, [field]).get_fdata(), 1.5)
 
 
-def test_thread_count_does_not_change_the_result(tmp_path):
-    import os
-    import subprocess
-    import sys
-
-    code = (
-        "import sys, hashlib; sys.path.insert(0, sys.argv[1]);"
-        "import test_transform_chains as c;"
-        "f = c.compose_transforms(c.TEMPLATE, [c._random_field(c.T1W),"
-        "c.COREG, c._random_field(c.EPI, 1)]);"
-        "print(hashlib.sha256(f.get_fdata().tobytes()).hexdigest())"
-    )
-    digests = {
-        subprocess.run(
-            [sys.executable, "-c", code, str(Path(__file__).parent)],
-            env={**os.environ, "WARPKIT_NUM_THREADS": threads},
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        for threads in ("1", "3", "8")
-    }
-    assert len(digests) == 1
+def test_thread_count_does_not_change_the_result():
+    chain = [_random_field(T1W), COREG, _random_field(EPI, 1)]
+    results = []
+    for n_cpus in (1, 3, 8):
+        with cpu_limit(n_cpus):
+            results.append(compose_transforms(TEMPLATE, chain).get_fdata())
+    np.testing.assert_array_equal(results[1], results[0])
+    np.testing.assert_array_equal(results[2], results[0])
 
 
 # ---------------------------------------------------------------------------

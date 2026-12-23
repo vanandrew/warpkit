@@ -13,11 +13,13 @@ import numpy.typing as npt
 
 from warpkit._fieldmaps import _validate_acquisition
 from warpkit._inputs import _require_affines, _same_affine
+from warpkit.concurrency import limits_cpus
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
 from warpkit.utilities import reconstruct_displacement_and_field_maps
 
 
+@limits_cpus(default=4)
 def medic(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -28,7 +30,7 @@ def medic(
     border_size: int = 5,
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
@@ -77,9 +79,8 @@ def medic(
         Number of SVD components kept when temporally denoising the field
         maps inside the mask. The filter runs only when at least ``svd_filt``
         frames are processed.
-    n_cpus : int, default 4
-        Number of threads used for phase unwrapping, field-map fitting and
-        displacement-map inversion.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
     debug : bool or warpkit.debug.DebugOptions, default False
         Which intermediate images to save, where, and which stages to skip.
         True saves all of them to the current working directory and skips the

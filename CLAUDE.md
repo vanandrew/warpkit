@@ -59,6 +59,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving
   must never change the results; only skipping a stage may.
+- `python/warpkit/concurrency.py` — the number of CPUs, decided in one place.
+  `cpu_limit` caps the frame threads, the Rust pool and BLAS (`threadpoolctl`)
+  together, and nested limits only lower it. A function with an `n_cpus`
+  argument is decorated with `@limits_cpus(default=...)` and passes
+  `thread_count()` to `run_executor`, which spreads frames first and gives the
+  kernels the CPUs left over. No environment variable sets the number.
 - `python/warpkit/_progress.py` — status messages. Wrap a processing stage in
   `Stage(title, total)` and call `step()` from the thread that collects the
   results (`post_fn`). `TerminalHandler` draws stages in place; log files get
@@ -103,9 +109,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   recorded from the ITK build (`tests/data/itk_reference/`, made by
   `scripts/generate-itk-reference.py`, which only runs on the old build).
   `src/geometry.rs` has the 3x3 matrix and grid helpers; `src/parallel.rs`
-  the process-wide thread pool, sized by `WARPKIT_NUM_THREADS`, else
-  `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS`/`NSLOTS` (honoured for pipelines
-  that set them for the old ITK build), else the CPU affinity count.
+  the process-wide thread pool, sized by the CPU affinity count. A call uses no
+  more threads than the limit of the calling thread (see `concurrency.py`).
   Reductions combine in a fixed order, so results do not depend on the thread
   count. The pool is fork-safe (atfork handlers plus a pid check), and a
   panic in a chunk is re-raised on the calling thread once every chunk is

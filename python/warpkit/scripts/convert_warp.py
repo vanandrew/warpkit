@@ -19,6 +19,7 @@ import nibabel as nib
 import numpy as np
 
 from warpkit._progress import count_of
+from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -33,6 +34,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import (
+    add_n_cpus_arg,
     add_verbose_arg,
     add_version_arg,
     name_frame_flag,
@@ -197,6 +199,7 @@ def _convert_frames(
     return converted
 
 
+@limits_cpus()
 def convert_warp(
     *,
     input: Sequence[PathLike[str] | str | nib.Nifti1Image],
@@ -209,6 +212,7 @@ def convert_warp(
     frame: int | None = None,
     invert: bool = False,
     verbose: bool = False,
+    n_cpus: int | None = None,
 ) -> ConvertWarpResult:
     """Convert displacement warps between types and conventions, optionally inverting.
 
@@ -253,6 +257,8 @@ def convert_warp(
     verbose : bool, default False
         Print diagnostic output from the inverter. Has no effect without
         ``invert``.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
 
     Returns
     -------
@@ -422,6 +428,7 @@ def main() -> None:
             "downstream map output still does."
         ),
     )
+    add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
     args = parser.parse_args()
@@ -439,6 +446,7 @@ def main() -> None:
             frame=args.frame,
             invert=args.invert,
             verbose=args.verbose,
+            n_cpus=args.n_cpus,
         )
     except ValueError as e:
         parser.error(name_frame_flag(str(e)))

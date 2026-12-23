@@ -38,18 +38,24 @@ def add_version_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_n_cpus_arg(parser: argparse.ArgumentParser) -> None:
+def add_n_cpus_arg(parser: argparse.ArgumentParser, default: str = "all") -> None:
     """Add the standard ``-n/--n-cpus`` option to an argument parser.
 
-    The option takes an integer number of CPUs and defaults to 4.
+    The option takes an integer number of CPUs. Without it the value is None, which
+    leaves the number to the Python function.
 
     Parameters
     ----------
     parser : argparse.ArgumentParser
         Parser to add the option to; modified in place.
+    default : str, default "all"
+        The number the Python function uses for None, for the help text.
     """
     parser.add_argument(
-        "-n", "--n-cpus", type=int, default=4, help="Number of CPUs to use."
+        "-n",
+        "--n-cpus",
+        type=int,
+        help=f"Most CPUs to use (default: {default}).",
     )
 
 

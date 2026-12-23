@@ -24,7 +24,7 @@ from ._warp_formats import (
     _store_as_float,
     get_ras_orient_transform,
 )
-from .concurrency import run_executor
+from .concurrency import limits_cpus, run_executor
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +32,13 @@ logger = logging.getLogger(__name__)
 INTERPOLATIONS = ("nearest", "linear", "cubic", "lanczos")
 
 
+@limits_cpus()
 def invert_displacement_maps(
     displacement_maps: nib.Nifti1Image,
     axis: str = "y",
     verbose: bool = False,
     ignore_rotation: bool = False,
-    n_cpus: int = 1,
+    n_cpus: int | None = None,
 ) -> nib.Nifti1Image:
     """Invert a series of 1-channel displacement maps frame by frame.
 
@@ -60,9 +61,9 @@ def invert_displacement_maps(
         to the inverter instead of the rotation from the affine. Use this for
         maps defined along a voxel axis of an oblique acquisition, so the
         inversion is done in the grid frame the maps are defined in.
-    n_cpus : int, default 1
-        Number of frames to invert at once, each on its own thread. The result
-        does not depend on it.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
+        The result does not depend on it.
 
     Returns
     -------
@@ -152,10 +153,11 @@ def invert_displacement_maps(
 
     with Stage("Inverting displacement maps", data.shape[-1]) as stage:
         run_executor(
-            ncpus=n_cpus,
+            ncpus=_core.thread_count(),
             fn=invert_frame,
             iterator=frames(),
             post_fn=store_frame,
+            n_items=data.shape[-1],
         )
 
     # make new image in original orientation

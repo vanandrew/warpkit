@@ -15,6 +15,7 @@ from os import PathLike
 
 import nibabel as nib
 
+from warpkit.concurrency import limits_cpus
 from warpkit.unwrap import compute_field_maps
 from warpkit.utilities import reconstruct_displacement_and_field_maps
 
@@ -33,6 +34,7 @@ from ._outputs import MedicResult, write_medic_outputs
 ComputeFieldmapResult = MedicResult
 
 
+@limits_cpus(default=4)
 def compute_fieldmap(
     *,
     unwrapped: Sequence[PathLike[str] | str | nib.Nifti1Image],
@@ -45,7 +47,7 @@ def compute_fieldmap(
     metadata: Sequence[PathLike[str] | str] | None = None,
     border_filt: Sequence[int] = (1, 5),
     svd_filt: int = 10,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
 ) -> ComputeFieldmapResult:
     """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
@@ -88,8 +90,8 @@ def compute_fieldmap(
         Must have exactly two elements.
     svd_filt : int, default 10
         Number of SVD components for global denoising of the field maps.
-    n_cpus : int, default 4
-        Number of CPUs to use.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
 
     Returns
     -------
@@ -134,7 +136,7 @@ def compute_fieldmap(
     mag_imgs = ensure_images(magnitude)
     unwrapped_imgs = ensure_images(unwrapped)
     masks_img = ensure_image(masks)
-    log_inputs(unwrapped_imgs, n_cpus)
+    log_inputs(unwrapped_imgs)
 
     border_filt_list = list(border_filt)
     if len(border_filt_list) != 2:
@@ -239,7 +241,7 @@ def main() -> None:
         default=10,
         help="SVD components for global denoising (default: 10).",
     )
-    add_n_cpus_arg(parser)
+    add_n_cpus_arg(parser, default="4")
     add_verbose_arg(parser)
 
     args = parser.parse_args()

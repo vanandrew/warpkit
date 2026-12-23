@@ -14,6 +14,7 @@ from nibabel.arrayproxy import ArrayLike
 from ._dataobj import _read_slice
 from ._warp_formats import AXIS_MAP, PE_DIRECTIONS
 from ._warp_kernels import invert_displacement_maps
+from .concurrency import limits_cpus
 
 
 def _validate_acquisition(
@@ -241,11 +242,12 @@ def _same_sign(
     return sxy + n * mx * my >= 0
 
 
+@limits_cpus()
 def reconstruct_displacement_and_field_maps(
     field_maps_native: nib.Nifti1Image,
     total_readout_time: float,
     phase_encoding_direction: str,
-    n_cpus: int = 1,
+    n_cpus: int | None = None,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image]:
     """Compute distortion-correction displacement maps and undistorted field maps.
 
@@ -268,9 +270,9 @@ def reconstruct_displacement_and_field_maps(
     phase_encoding_direction : str
         Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
         (for example ``"j"`` or ``"j-"``).
-    n_cpus : int, default 1
-        Number of frames to invert at once (see
-        :func:`invert_displacement_maps`). The result does not depend on it.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
+        The result does not depend on it.
 
     Returns
     -------

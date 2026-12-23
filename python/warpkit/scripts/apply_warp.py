@@ -20,6 +20,7 @@ import numpy as np
 
 from warpkit._dataobj import _read_slice
 from warpkit._progress import Stage
+from warpkit.concurrency import limits_cpus
 from warpkit.transforms import same_grid
 from warpkit.utilities import (
     AXIS_MAP,
@@ -29,7 +30,7 @@ from warpkit.utilities import (
 )
 
 from . import epilog
-from ._cli import add_verbose_arg, add_version_arg, start_logging
+from ._cli import add_n_cpus_arg, add_verbose_arg, add_version_arg, start_logging
 from ._frame_writer import FrameWriter
 from ._metadata import ensure_image
 from ._transform_chain import TransformChain, TransformStep, build_transform_getter
@@ -56,6 +57,7 @@ class ApplyWarpResult:
     output: Path
 
 
+@limits_cpus()
 def apply_warp(
     *,
     input: PathLike[str] | str | nib.Nifti1Image,
@@ -67,6 +69,7 @@ def apply_warp(
     format: str = "itk",
     interpolation: str = "lanczos",
     steps: Sequence[TransformStep] | None = None,
+    n_cpus: int | None = None,
 ) -> ApplyWarpResult:
     """Resample an image through one transform or a chain of them and write it.
 
@@ -121,6 +124,8 @@ def apply_warp(
         is the first one the data went through. AFNI (``-nwarp``) and ANTs
         (``-t``) list transforms the other way round. A MEDIC map belongs before
         motion correction if it was computed from uncorrected data.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
 
     Returns
     -------
@@ -367,6 +372,7 @@ def main() -> None:
             "'lanczos' and keep less detail."
         ),
     )
+    add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
     args = parser.parse_args()
@@ -386,6 +392,7 @@ def main() -> None:
             format=args.format,
             interpolation=args.interpolation,
             steps=steps,
+            n_cpus=args.n_cpus,
         )
     except ValueError as e:
         msg = str(e)

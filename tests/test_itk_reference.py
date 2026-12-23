@@ -20,6 +20,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit import _core as wk
+from warpkit.concurrency import cpu_limit
 
 REFERENCE = Path(__file__).parent / "data" / "itk_reference" / "reference.npz"
 GEOMETRIES = ("ras", "lps", "perm", "oblique")
@@ -160,41 +161,25 @@ def test_singular_direction_is_rejected(ref):
         wk.invert_displacement_map(ref["ras/map"], origin, np.zeros((3, 3)), spacing)
 
 
-_SUBPROCESS_SCRIPT = """
-import sys
-import numpy as np
-from warpkit import _core as wk
-with np.load(sys.argv[1]) as r:
-    g = (r["oblique/origin"], r["oblique/direction"], r["oblique/spacing"])
-    out = {
-        "map": wk.invert_displacement_map(r["oblique/map"], *g, axis=1),
-        "field": wk.invert_displacement_field(r["oblique/field"], *g),
-        "jacobian": wk.compute_jacobian_determinant(r["oblique/field"], *g),
-        "resample": wk.resample(r["oblique/image"], *g,
-                                np.array(r["oblique/field"].shape[:3], dtype=float), *g,
-                                r["oblique/field"], *g),
-    }
-np.savez(sys.argv[2], **out)
-"""
+def test_results_do_not_depend_on_thread_count():
+    """The kernels reduce in a fixed order, so the thread count cannot change a bit."""
 
+    def run() -> dict[str, np.ndarray]:
+        with np.load(REFERENCE) as r:
+            g = (r["oblique/origin"], r["oblique/direction"], r["oblique/spacing"])
+            image, field = r["oblique/image"], r["oblique/field"]
+            size = np.array(field.shape[:3], dtype=float)
+            return {
+                "map": wk.invert_displacement_map(r["oblique/map"], *g, axis=1),
+                "field": wk.invert_displacement_field(field, *g),
+                "jacobian": wk.compute_jacobian_determinant(field, *g),
+                "resample": wk.resample(image, *g, size, *g, field, *g),
+            }
 
-def test_results_do_not_depend_on_thread_count(tmp_path):
-    """The kernels reduce in a fixed order, so the pool size cannot change a bit."""
     results = []
-    for threads in ("1", "3", "8"):
-        out = tmp_path / f"threads{threads}.npz"
-        env = {**os.environ, "WARPKIT_NUM_THREADS": threads}
-        # `python -c` puts the working directory first on sys.path; run from
-        # tmp_path so a source checkout's warpkit/ (no compiled extension, as
-        # in the wheel and Docker test jobs) can't shadow the installed package
-        subprocess.run(
-            [sys.executable, "-c", _SUBPROCESS_SCRIPT, str(REFERENCE), str(out)],
-            check=True,
-            env=env,
-            cwd=tmp_path,
-        )
-        with np.load(out) as data:
-            results.append(dict(data))
+    for n_cpus in (1, 3, 8):
+        with cpu_limit(n_cpus):
+            results.append(run())
     for other in results[1:]:
         for key in results[0]:
             assert_array_equal(other[key], results[0][key])

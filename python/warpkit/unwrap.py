@@ -28,6 +28,7 @@ from ._core import (
     romeo_voxelquality,
     sum_frames,
     temporal_consistency,
+    thread_count,
 )
 from ._dataobj import _read_slice
 from ._inputs import (
@@ -49,7 +50,7 @@ from ._masks import (
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
 from ._svd_filter import svd_filtering
-from .concurrency import run_executor
+from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
 from .model import weighted_regression
 from .utilities import rescale_phase
@@ -458,6 +459,7 @@ def _phase_range(
     return low, high
 
 
+@limits_cpus(default=4)
 def unwrap_phases(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -466,7 +468,7 @@ def unwrap_phases(
     automask: bool = True,
     automask_dilation: int = 3,
     frames: list[int] | None = None,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
 ) -> tuple[list[nib.Nifti1Image], nib.Nifti1Image]:
@@ -509,9 +511,8 @@ def unwrap_phases(
     frames : list[int] or None, optional
         Indices of the frames to process. If None, all frames are processed
         (a 3D input is treated as a single frame).
-    n_cpus : int, default 4
-        Number of threads. With 1, frames are processed in the calling
-        thread.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
     debug : bool or warpkit.debug.DebugOptions, default False
         Which intermediate images to save, where, and whether to skip the
         temporal consistency step. True saves all of them to the current
@@ -690,7 +691,7 @@ def unwrap_phases(
     # per-frame array pickling and per-worker memory copies.
     with Stage("Unwrapping phase", len(frames)) as stage:
         run_executor(
-            ncpus=n_cpus,
+            ncpus=thread_count(),
             fn=unwrap_phase,
             iterator=phase_iterator(
                 phase, mag, tes, mask, frames, automask, automask_dilation
@@ -722,7 +723,7 @@ def unwrap_phases(
 
         with Stage("Checking consistency", len(frames)) as stage:
             run_executor(
-                ncpus=n_cpus,
+                ncpus=thread_count(),
                 fn=check_frame,
                 iterator=enumerate(frames),
                 post_fn=lambda _idx, _result: stage.step(),
@@ -748,6 +749,7 @@ def unwrap_phases(
     return unwrapped_imgs, masks_img
 
 
+@limits_cpus(default=4)
 def compute_field_maps(
     unwrapped: list[nib.Nifti1Image],
     masks: nib.Nifti1Image,
@@ -755,7 +757,7 @@ def compute_field_maps(
     tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
     filtering: bool = True,
 ) -> nib.Nifti1Image:
     """Compute native-space B0 field maps from unwrapped phase.
@@ -787,9 +789,8 @@ def compute_field_maps(
         filtering passes.
     svd_filt : int, default 10
         Number of SVD components kept in the global denoising stage.
-    n_cpus : int, default 4
-        Number of threads. With 1, frames are processed in the calling
-        thread.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
     filtering : bool, default True
         Whether to denoise the field maps. If False, ``border_filt`` and
         ``svd_filt`` are not used.
@@ -866,7 +867,7 @@ def compute_field_maps(
 
     with Stage("Computing field maps", n_frames) as stage:
         run_executor(
-            ncpus=n_cpus,
+            ncpus=thread_count(),
             fn=compute_field_map,
             iterator=field_map_iterator(unwrapped_arr, mag, tes),
             post_fn=post_field_map,
@@ -887,6 +888,7 @@ def compute_field_maps(
     return nib.Nifti1Image(field_maps, unwrapped[0].affine, unwrapped[0].header)
 
 
+@limits_cpus(default=4)
 def unwrap_and_compute_field_maps(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -898,7 +900,7 @@ def unwrap_and_compute_field_maps(
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
     frames: list[int] | None = None,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
 ) -> nib.Nifti1Image:
@@ -936,8 +938,8 @@ def unwrap_and_compute_field_maps(
         Number of SVD components kept in the global denoising stage.
     frames : list[int] or None, optional
         Indices of the frames to process. If None, all frames are processed.
-    n_cpus : int, default 4
-        Number of threads used by both stages.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
     debug : bool or warpkit.debug.DebugOptions, default False
         Which intermediate images to save, where, and which stages to skip.
         True saves all of them to the current working directory and skips the
@@ -960,7 +962,7 @@ def unwrap_and_compute_field_maps(
     del border_size  # accepted for back-compat; not consumed by either stage
     debug = DebugOptions.resolve(debug, skip=("temporal",))
     n_phase = len(phase)
-    with _decompressed_inputs([*phase, *mag], n_cpus) as imgs:
+    with _decompressed_inputs([*phase, *mag], thread_count()) as imgs:
         phase, mag = imgs[:n_phase], imgs[n_phase:]
         unwrapped_imgs, masks_img = unwrap_phases(
             phase,

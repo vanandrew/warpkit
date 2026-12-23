@@ -16,6 +16,7 @@ from os import PathLike
 import nibabel as nib
 
 from warpkit._progress import count_of
+from warpkit.concurrency import limits_cpus
 from warpkit.debug import DEBUG_STAGES, DebugOptions
 from warpkit.distortion import medic as _medic_distortion
 
@@ -36,6 +37,7 @@ from ._outputs import MedicResult, write_medic_outputs
 logger = logging.getLogger(__name__)
 
 
+@limits_cpus(default=4)
 def medic(
     *,
     phase: Sequence[PathLike[str] | str | nib.Nifti1Image],
@@ -46,7 +48,7 @@ def medic(
     phase_encoding_direction: str | None = None,
     metadata: Sequence[PathLike[str] | str] | None = None,
     noise_frames: int = 0,
-    n_cpus: int = 4,
+    n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
 ) -> MedicResult:
@@ -85,8 +87,8 @@ def medic(
         Number of frames to remove from the end of every phase and magnitude
         image before processing. When greater than 0, every image must be 4D
         with more than ``noise_frames`` frames.
-    n_cpus : int, default 4
-        Number of CPUs to use.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: 4).
     debug : bool or warpkit.api.DebugOptions, default False
         Which intermediate images to save, where, and which stages to skip.
         True saves all of them to the current working directory and skips both
@@ -149,7 +151,7 @@ def medic(
         )
     mag_data = trim_noise_frames(mag_data, noise_frames)
     phase_data = trim_noise_frames(phase_data, noise_frames)
-    log_inputs(phase_data, n_cpus)
+    log_inputs(phase_data)
 
     fmaps_native, dmaps, fmaps = _medic_distortion(
         phase_data,
@@ -207,7 +209,7 @@ def main() -> None:
     parser.add_argument(
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
-    add_n_cpus_arg(parser)
+    add_n_cpus_arg(parser, default="4")
     add_phase_in_radians_arg(parser)
     add_verbose_arg(parser)
     add_debug_args(parser, DEBUG_STAGES)
