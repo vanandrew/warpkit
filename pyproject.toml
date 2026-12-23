@@ -60,6 +60,7 @@ dev = [
   "pytest >= 7.2.2",
   # only references for tests, which skip without them
   "scikit-image >= 0.22.0",
+  "scipy-stubs >= 1.14",
   "transforms3d >= 0.4.1",
 ]
 
@@ -112,19 +113,25 @@ src = ["python"]         # treat python/ as the source root for import sorting
 
 [tool.ruff.lint]
 select = [
+    "ANN", # flake8-annotations (every function outside tests is annotated)
     "E",   # pycodestyle errors
     "W",   # pycodestyle warnings
     "F",   # pyflakes
     "I",   # isort (import ordering)
     "N",   # pep8-naming
+    "PGH", # pygrep-hooks (no blanket type: ignore or noqa)
     "UP",  # pyupgrade (modernize syntax)
     "B",   # flake8-bugbear (common pitfalls)
     "SIM", # flake8-simplify
     "RUF", # Ruff-specific rules
 ]
 ignore = [
+    "ANN401", # Any is fine where a value really can be anything
     "E501", # line too long (handled by the formatter, not the linter)
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -132,16 +139,41 @@ indent-style = "space"
 docstring-code-format = true # format code blocks inside docstrings
 
 [tool.pyright]
-include = ["python/warpkit"]
+include = ["python/warpkit", "build_backend", "scripts", "packaging", "tests"]
 # Resolve warpkit as local source, not as the installed (py.typed) package.
 extraPaths = ["python", "build_backend"]
 exclude = ["**/__pycache__", "tests/data", ".venv", "**/node_modules", "**/.*"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.12"
+typeCheckingMode = "strict"
+# nibabel leaves many parameters unannotated, so every call to such a method
+# (img.to_filename, header.set_intent, ...) would be an error here
+reportUnknownMemberType = false
+# a leading underscore means private to the package, not to the module
+reportPrivateUsage = false
+reportUnusedFunction = false
+# the stub of the compiled extension is checked where the extension is not built
+reportMissingModuleSource = false
+# an ignore must name its rule (pyright: ignore[rule]) and must still be needed
+enableTypeIgnoreComments = false
+reportUnnecessaryTypeIgnoreComment = true
 # Types for the Rust extension live in python/warpkit/_core.pyi, maintained by
 # hand: update it with any change to the #[pyfunction] signatures in
 # src/bindings/.
+
+# Tests are checked, but need no annotations: fixtures and parametrized
+# arguments would repeat what is a few lines away.
+[[tool.pyright.executionEnvironments]]
+root = "tests"
+extraPaths = ["python", "build_backend"]
+reportMissingParameterType = false
+reportMissingTypeArgument = false
+reportMissingTypeStubs = false
+reportUnknownArgumentType = false
+reportUnknownLambdaType = false
+reportUnknownParameterType = false
+reportUnknownVariableType = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

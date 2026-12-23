@@ -12,8 +12,9 @@ the handling of input files (``_inputs``) are in private modules.
 """
 
 import logging
+from collections.abc import Iterator, Sequence
 from types import SimpleNamespace
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -28,6 +29,7 @@ from ._core import (
     sum_frames,
     temporal_consistency,
 )
+from ._dataobj import _read_slice
 from ._inputs import (
     _decompressed_inputs,
     _require_affines,
@@ -118,7 +120,9 @@ def unwrap_phase(
     brain_mask_base = _brain_mask_base(mag_data[..., echo_idx])
 
     # if automask is True, generate a mask for the frame, instead of using mask_data
-    if automask:
+    if not automask:
+        final_mask = mask_data.astype(np.int8)
+    else:
         # the magnitude/otsu base mask can occasionally be too aggressive, and
         # the voxel quality mask picks up extra non-brain voxels but is noisy,
         # so the two masks are combined
@@ -148,12 +152,12 @@ def unwrap_phase(
         )
 
         # get sum of masks (we can select dilated vs original version by indexing)
-        mask_data_select = combined_mask.astype(np.int8) + combined_mask_dilated.astype(
+        final_mask = combined_mask.astype(np.int8) + combined_mask_dilated.astype(
             np.int8
         )
 
         # let mask_data be the dilated version
-        mask_data = mask_data_select > 0
+        mask_data = final_mask > 0
 
     # Do MCPC-3D-S algo to compute phase offset
     phase_offset, unwrapped_diff, unwrapped_pair = _mcpc_3d_s(
@@ -212,15 +216,14 @@ def unwrap_phase(
     # set anything outside of mask_data to 0
     unwrapped[~mask_data] = 0
 
-    # set final mask to return
-    final_mask = mask_data_select if automask else mask_data.astype(np.int8)  # type: ignore
-
     # return the unwrapped data
     return unwrapped, final_mask
 
 
 def _regression_precision(
-    weights: npt.NDArray, x: npt.NDArray, y: npt.NDArray
+    weights: npt.NDArray[np.floating[Any]],
+    x: npt.NDArray[np.floating[Any]],
+    y: npt.NDArray[np.floating[Any]],
 ) -> dict[str, bool]:
     """Say which products :func:`weighted_regression` would form in float32.
 
@@ -235,16 +238,16 @@ def _regression_precision(
 
 
 def check_temporal_consistency_corr(
-    unwrapped_data: npt.NDArray,
-    unwrapped_echo_1: npt.NDArray,
-    tes,
+    unwrapped_data: npt.NDArray[np.floating[Any]],
+    unwrapped_echo_1: npt.NDArray[np.floating[Any]],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     mag: list[nib.Nifti1Image],
-    t,
-    frame_idx,
-    masks: npt.NDArray,
+    t: int,
+    frame_idx: int,
+    masks: npt.NDArray[Any],
     threshold: float = 0.98,
-    echo_1_sum: npt.NDArray | None = None,
-):
+    echo_1_sum: npt.NDArray[np.floating[Any]] | None = None,
+) -> None:
     """Make one frame's unwrapping solution temporally consistent.
 
     The first echo of frame ``t`` is compared, by spatial correlation over a
@@ -268,7 +271,7 @@ def check_temporal_consistency_corr(
         the voxelwise average; not modified. Pass it Fortran-ordered (as
         :func:`numpy.asfortranarray` makes it) when calling this for many
         frames: any other layout is copied on every call.
-    tes : numpy.ndarray
+    tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one 4D image per echo, in the same order as
@@ -295,11 +298,11 @@ def check_temporal_consistency_corr(
 
     # generate brain mask (with 1 voxel erosion)
     echo_idx = np.argmin(tes)
-    mag_shortest = mag[echo_idx].dataobj[..., frame_idx]
+    mag_shortest = _read_slice(mag[echo_idx].dataobj, (..., frame_idx))
     brain_mask = create_brain_mask(mag_shortest, -1)
 
     # weights for the regression through the earlier echoes
-    weights = np.stack([m.dataobj[..., frame_idx] for m in mag], axis=-1)
+    weights = np.stack([_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1)
     tes = np.asarray(tes)
     frame = unwrapped_data[..., t]
     unwrapped_data[..., t] = temporal_consistency(
@@ -317,12 +320,12 @@ def check_temporal_consistency_corr(
 
 
 def compute_field_map(
-    unwrapped_mat: npt.NDArray,
+    unwrapped_mat: npt.NDArray[np.floating[Any]],
     mag: list[nib.Nifti1Image],
     num_echos: int,
-    tes_mat: npt.NDArray,
+    tes_mat: npt.NDArray[np.floating[Any]],
     frame_num: int,
-) -> npt.NDArray:
+) -> npt.NDArray[np.floating[Any]]:
     """Compute the field map for one frame from its unwrapped phase.
 
     In each voxel, the unwrapped phase is fit against echo time with a
@@ -352,9 +355,9 @@ def compute_field_map(
         Field map in Hz, shape ``(x, y, z)``.
     """
     logging.info(f"Computing field map for frame: {frame_num}")
-    mag_data = np.stack([m.dataobj[..., frame_num] for m in mag], axis=-1).astype(
-        np.float32
-    )
+    mag_data = np.stack(
+        [_read_slice(m.dataobj, (..., frame_num)) for m in mag], axis=-1
+    ).astype(np.float32)
     unwrapped_mat = np.reshape(unwrapped_mat, (*mag_data.shape[:3], num_echos))
     tes = np.asarray(tes_mat).ravel()
     b0 = phase_slopes(
@@ -368,8 +371,11 @@ def compute_field_map(
 
 
 def compute_offset(
-    echo_ind: int, w_mat: npt.NDArray, x_mat: npt.NDArray, y_mat: npt.NDArray
-) -> int:
+    echo_ind: int,
+    w_mat: npt.NDArray[np.floating[Any]],
+    x_mat: npt.NDArray[np.floating[Any]],
+    y_mat: npt.NDArray[np.floating[Any]],
+) -> np.integer[Any]:
     """Compute the global 2*pi offset of one echo relative to the earlier echoes.
 
     A weighted, through-origin linear fit of phase against echo time over
@@ -392,7 +398,7 @@ def compute_offset(
 
     Returns
     -------
-    int
+    numpy.integer
         Number of 2*pi wraps to add to echo ``echo_ind`` to bring it in line
         with the fit through the earlier echoes.
     """
@@ -402,25 +408,22 @@ def compute_offset(
     )
 
     # compute the predicted phase for the current echo
-    y_pred = x_mat[echo_ind] * coefficients
+    y_pred: npt.NDArray[np.floating[Any]] = x_mat[echo_ind] * coefficients
 
     # compute the difference between the predicted phase and the unwrapped phase
-    y_diff = y_pred - y_mat[echo_ind]
+    y_diff: npt.NDArray[np.floating[Any]] = y_pred - y_mat[echo_ind]
 
     # compute closest multiple of 2pi to the difference
     int_map = np.round(y_diff / (2 * np.pi)).astype(int)
 
     # compute the most often occurring multiple
-    best_offset = mode(int_map, axis=0, keepdims=False).mode
-    best_offset = cast(int, best_offset)
-
-    return best_offset
+    return mode(int_map, axis=0, keepdims=False).mode
 
 
 def unwrap_phases(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
-    tes: list[float] | tuple[float] | npt.NDArray[np.float32],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     mask: nib.Nifti1Image | SimpleNamespace | None = None,
     automask: bool = True,
     automask_dilation: int = 3,
@@ -448,7 +451,7 @@ def unwrap_phases(
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one per echo, in the same order and with the same
         shape and affine as ``phase``.
-    tes : list[float] or tuple[float] or numpy.ndarray
+    tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo. A warning is logged if any
         echo time is below 0.1. Echoes may be given in any order: they are
         processed in ascending echo-time order and the outputs are returned
@@ -502,7 +505,7 @@ def unwrap_phases(
         )
 
     # convert tes to np array
-    tes = cast(npt.NDArray[np.float32], np.array(tes))
+    tes = np.array(tes)
 
     # make sure affines/shapes are all correct
     _require_affines((*phase, *mag))
@@ -540,7 +543,7 @@ def unwrap_phases(
     else:
         raise ValueError("Data must be 3D or 4D.")
     # frames should be a list at this point
-    frames = cast(list[int], frames)
+    frames = frames
 
     # check echo times = number of mag and phase images
     if len(tes) != len(phase) or len(tes) != len(mag):
@@ -579,44 +582,62 @@ def unwrap_phases(
             mask.dataobj = np.ones(phase[0].shape)
 
     # write a function to iterate over each frame for phase unwrapping
-    def phase_iterator(phase, mag, tes, mask, frames, automask, automask_dilation):
+    def phase_iterator(
+        phase: list[nib.Nifti1Image],
+        mag: list[nib.Nifti1Image],
+        tes: npt.NDArray[np.float32],
+        mask: nib.Nifti1Image | SimpleNamespace,
+        frames: list[int],
+        automask: bool,
+        automask_dilation: int,
+    ) -> Iterator[
+        tuple[
+            npt.NDArray[np.float32],
+            npt.NDArray[np.float32],
+            npt.NDArray[np.float32],
+            npt.NDArray[np.bool_],
+            bool,
+            int,
+            int,
+            DebugWriter,
+        ]
+    ]:
         # note that I separate out idx and frame_idx for the case when the user wants to process a subset of
         # non-contiguous frames
         # this will always reindex the frames to be contiguous however
         # e.g. if the user passes in frames [3, 5, 13] it will be reindexed to [0, 1, 2]
 
         # estimate the min and max phase values, we assume the phase ranges from -pi to pi
-        min_phases = []
-        max_phases = []
+        min_phases: list[Any] = []
+        max_phases: list[Any] = []
         for phase_echo in phase:
             # only look at the first frame
-            phase_data = phase_echo.dataobj[..., frames[0]]
+            first_frame = _read_slice(phase_echo.dataobj, (..., frames[0]))
             # get the min and max phase value
-            min_phases.append(phase_data.min())
-            max_phases.append(phase_data.max())
-        min_phase = mode(min_phases, keepdims=False).mode
-        max_phase = mode(max_phases, keepdims=False).mode
+            min_phases.append(first_frame.min())
+            max_phases.append(first_frame.max())
+        min_phase = float(mode(min_phases, keepdims=False).mode)
+        max_phase = float(mode(max_phases, keepdims=False).mode)
         logging.info("Estimated min phase: %f", min_phase)
         logging.info("Estimated max phase: %f", max_phase)
 
         for idx, frame_idx in enumerate(frames):
             # get the phase and magnitude data from each echo
             phase_data: npt.NDArray[np.float32] = rescale_phase(
-                np.stack([p.dataobj[..., frame_idx] for p in phase], axis=-1),
+                np.stack(
+                    [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
+                ),
                 min=min_phase,
                 max=max_phase,
             ).astype(np.float32)
             mag_data: npt.NDArray[np.float32] = np.stack(
-                [m.dataobj[..., frame_idx] for m in mag], axis=-1
+                [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
             ).astype(np.float32)
-            mask_data = cast(
-                npt.NDArray[np.bool_], mask.dataobj[..., frame_idx].astype(bool)
-            )
-            tes = tes.astype(np.float32)
+            mask_data = _read_slice(mask.dataobj, (..., frame_idx)).astype(bool)
             yield (
                 phase_data,
                 mag_data,
-                tes,
+                tes.astype(np.float32),
                 mask_data,
                 automask,
                 automask_dilation,
@@ -624,7 +645,9 @@ def unwrap_phases(
                 debug_writer,
             )
 
-    def save_unwrapped_and_mask(idx, result):
+    def save_unwrapped_and_mask(
+        idx: int, result: tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]
+    ) -> None:
         # get the unwrapped image
         logging.info(f"Collecting frame: {idx}")
         # store in the captured unwrapped and new_mask_data arrays
@@ -642,22 +665,7 @@ def unwrap_phases(
         post_fn=save_unwrapped_and_mask,
     )
 
-    def temporal_consistency_iterator(
-        unwrapped, unwrapped_echo_1, tes, mag, frames, masks
-    ):
-        logging.info("Computing temporal consistency...")
-        for t, frame_idx in enumerate(frames):
-            yield (
-                unwrapped,
-                unwrapped_echo_1,
-                tes,
-                mag,
-                t,
-                frame_idx,
-                cast(npt.NDArray, masks),
-            )
-
-    def post_temporal_consistency_check(idx, result):
+    def post_temporal_consistency_check(idx: int, result: None) -> None:
         logging.info(f"Temporal consistency check for frame {idx} complete.")
 
     if "temporal" not in options.skip:
@@ -670,15 +678,23 @@ def unwrap_phases(
         # once rather than once per frame.
         echo_1_sum = sum_frames(unwrapped_echo_1)
 
-        def check_frame(*args):
-            return check_temporal_consistency_corr(*args, echo_1_sum=echo_1_sum)
+        def check_frame(t: int, frame_idx: int) -> None:
+            check_temporal_consistency_corr(
+                unwrapped,
+                unwrapped_echo_1,
+                tes,
+                mag,
+                t,
+                frame_idx,
+                new_masks,
+                echo_1_sum=echo_1_sum,
+            )
 
+        logging.info("Computing temporal consistency...")
         run_executor(
             ncpus=n_cpus,
             fn=check_frame,
-            iterator=temporal_consistency_iterator(
-                unwrapped, unwrapped_echo_1, tes, mag, frames, new_masks
-            ),
+            iterator=enumerate(frames),
             post_fn=post_temporal_consistency_check,
         )
 
@@ -706,7 +722,7 @@ def compute_field_maps(
     unwrapped: list[nib.Nifti1Image],
     masks: nib.Nifti1Image,
     mag: list[nib.Nifti1Image],
-    tes: list[float] | tuple[float] | npt.NDArray[np.float32],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
     n_cpus: int = 4,
@@ -734,7 +750,7 @@ def compute_field_maps(
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one 4D image per echo, used as regression weights.
         Frame ``i`` of the output uses frame ``i`` of these images.
-    tes : list[float] or tuple[float] or numpy.ndarray
+    tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     border_filt : tuple[int, int], default (1, 5)
         Number of SVD components kept in the first and second border
@@ -767,7 +783,7 @@ def compute_field_maps(
             "times must all match."
         )
 
-    tes = cast(npt.NDArray[np.float32], np.array(tes, dtype=np.float32))
+    tes = np.array(tes, dtype=np.float32)
 
     # stack per-echo 4D unwrapped images into (x, y, z, n_echoes, n_frames)
     # Fortran order keeps each frame contiguous for the per-frame fits
@@ -797,13 +813,25 @@ def compute_field_maps(
     # allocate output
     field_maps = np.zeros((*unwrapped_arr.shape[:3], n_frames), dtype=np.float32)
 
-    def field_map_iterator(unwrapped_arr, mag, tes):
+    def field_map_iterator(
+        unwrapped_arr: npt.NDArray[np.float32],
+        mag: list[nib.Nifti1Image],
+        tes: npt.NDArray[np.float32],
+    ) -> Iterator[
+        tuple[
+            npt.NDArray[np.float32],
+            list[nib.Nifti1Image],
+            int,
+            npt.NDArray[np.float32],
+            int,
+        ]
+    ]:
         logging.info("Running field map computation...")
         tes_mat = tes[:, np.newaxis]
         for frame_num in range(unwrapped_arr.shape[-1]):
             yield (unwrapped_arr[..., frame_num], mag, tes.shape[0], tes_mat, frame_num)
 
-    def post_field_map(idx, result):
+    def post_field_map(idx: int, result: npt.NDArray[np.floating[Any]]) -> None:
         logging.info(f"Field map computation for frame {idx} complete.")
         field_maps[..., idx] = result
 
@@ -819,7 +847,7 @@ def compute_field_maps(
         svd_filtering(
             field_maps,
             new_masks,
-            unwrapped[0].header.get_zooms()[0],  # type: ignore
+            unwrapped[0].header.get_zooms()[0],
             n_frames,
             border_filt,
             svd_filt,
@@ -831,7 +859,7 @@ def compute_field_maps(
 def unwrap_and_compute_field_maps(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
-    tes: list[float] | tuple[float] | npt.NDArray[np.float32],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     mask: nib.Nifti1Image | SimpleNamespace | None = None,
     automask: bool = True,
     automask_dilation: int = 3,
@@ -857,7 +885,7 @@ def unwrap_and_compute_field_maps(
         Magnitude images, one per echo, in the same order and with the same
         shape and affine as ``phase``. The magnitude frames selected by
         ``frames`` weight the field-map fit for the matching phase frames.
-    tes : list[float] or tuple[float] or numpy.ndarray
+    tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo, in any order.
     mask : nibabel.Nifti1Image or types.SimpleNamespace or None, optional
         Unwrapping mask of shape ``(x, y, z, n_frames)``. Ignored when

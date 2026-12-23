@@ -2,7 +2,6 @@
 
 import argparse
 import sys
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -56,7 +55,7 @@ def _names(folder):
 
 
 def _load(path):
-    return cast(nib.Nifti1Image, nib.load(path))
+    return nib.Nifti1Image.from_filename(path)
 
 
 def _file_names(images):

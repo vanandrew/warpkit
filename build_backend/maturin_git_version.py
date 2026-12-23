@@ -52,7 +52,7 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -234,7 +234,7 @@ def compute_version(root: Path = Path()) -> str | None:
 
 
 @contextmanager
-def stamped_pyproject(root: Path = Path()) -> Iterator[str | None]:
+def stamped_pyproject(root: Path = Path()) -> Generator[str | None]:
     """Stamp the version into pyproject.toml for the duration of a build.
 
     The file gets back its original bytes *and* timestamps: installers decide

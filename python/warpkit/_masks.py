@@ -4,7 +4,7 @@ The morphology runs in the compiled kernels for 3D masks with a standard
 neighbourhood, and in scipy otherwise, with the same result.
 """
 
-from typing import cast
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -20,7 +20,7 @@ from . import _core
 
 
 def _structure_connectivity(
-    mask_data: npt.NDArray, structure: npt.ArrayLike
+    mask_data: npt.NDArray[Any], structure: npt.ArrayLike
 ) -> int | None:
     """Return ``c`` if ``structure`` is ``generate_binary_structure(3, c)``.
 
@@ -38,7 +38,7 @@ def _structure_connectivity(
 
 
 def _binary_erosion(
-    mask_data: npt.NDArray,
+    mask_data: npt.NDArray[Any],
     structure: npt.NDArray[np.bool_],
     iterations: int = 1,
     border_value: int = 0,
@@ -51,14 +51,11 @@ def _binary_erosion(
     """
     connectivity = _structure_connectivity(mask_data, structure)
     if connectivity is None or iterations < 1:
-        return cast(
-            npt.NDArray[np.bool_],
-            binary_erosion(
-                mask_data,
-                structure=structure,
-                iterations=iterations,
-                border_value=border_value,
-            ),
+        return binary_erosion(
+            mask_data,
+            structure=structure,
+            iterations=iterations,
+            border_value=border_value,
         )
     return _core.binary_erosion(
         mask_data,
@@ -69,7 +66,7 @@ def _binary_erosion(
 
 
 def _binary_dilation(
-    mask_data: npt.NDArray,
+    mask_data: npt.NDArray[Any],
     structure: npt.NDArray[np.bool_],
     iterations: int = 1,
 ) -> npt.NDArray[np.bool_]:
@@ -81,17 +78,14 @@ def _binary_dilation(
     """
     connectivity = _structure_connectivity(mask_data, structure)
     if connectivity is None or iterations < 1:
-        return cast(
-            npt.NDArray[np.bool_],
-            binary_dilation(mask_data, structure=structure, iterations=iterations),
-        )
+        return binary_dilation(mask_data, structure=structure, iterations=iterations)
     return _core.binary_dilation(
         mask_data, connectivity=connectivity, iterations=iterations
     )
 
 
 def fill_holes(
-    mask_data: npt.NDArray, structure: npt.NDArray[np.bool_]
+    mask_data: npt.NDArray[Any], structure: npt.NDArray[np.bool_]
 ) -> npt.NDArray[np.bool_]:
     """Fill the holes in a binary mask.
 
@@ -127,12 +121,10 @@ def fill_holes(
     if structure.shape != (3,) * mask_data.ndim or not np.array_equal(
         structure, np.flip(structure)
     ):
-        return cast(npt.NDArray[np.bool_], binary_fill_holes(mask_data, structure))
+        return binary_fill_holes(mask_data, structure)
 
     background = np.logical_not(mask_data)
-    labels = cast(
-        npt.NDArray[np.int32], cast(tuple, nd_label(background, structure))[0]
-    )
+    labels, _ = nd_label(background, structure)
     # A background component reaches outside the array when it has a voxel
     # on a face that the structure connects across: only voxels on a face have
     # neighbours outside, and only if the structure has an offset across that
@@ -146,18 +138,19 @@ def fill_holes(
             reaches_edge[np.take(labels, end, axis=axis)] = True
     # label 0 is the foreground itself, which stays set
     reaches_edge[0] = False
-    return cast(npt.NDArray[np.bool_], np.logical_not(reaches_edge[labels]))
+    return np.logical_not(reaches_edge[labels])
 
 
 def get_largest_connected_component(
-    mask_data: npt.NDArray[np.bool_],
+    mask_data: npt.NDArray[Any],
 ) -> npt.NDArray[np.bool_]:
     """Keep only the largest connected component of a binary mask.
 
     Parameters
     ----------
-    mask_data : numpy.ndarray of bool
-        Binary mask.
+    mask_data : numpy.ndarray
+        Binary mask. In a label map, touching voxels with different nonzero
+        values belong to different components.
 
     Returns
     -------
@@ -176,10 +169,10 @@ def get_largest_connected_component(
     # order
     values = np.asarray(mask_data).astype(np.intp)
     structure = generate_binary_structure(values.ndim, values.ndim)
-    largest = np.zeros(values.shape, dtype=np.bool_)
+    largest: npt.NDArray[np.bool_] = np.zeros(values.shape, dtype=np.bool_)
     best = (0, 0)
     for value in np.unique(values[values != 0]):
-        labels = cast(tuple, nd_label(values == value, structure))[0]
+        labels, _ = nd_label(values == value, structure)
         # voxel count of each component (label 0 is everything else); argmax
         # takes the lowest label, the one that starts first
         areas = np.bincount(labels.ravel())[1:]
@@ -190,7 +183,7 @@ def get_largest_connected_component(
     return largest
 
 
-def _otsu_threshold(image: npt.NDArray) -> np.number:
+def _otsu_threshold(image: npt.NDArray[Any]) -> np.number:
     """Return the threshold that best splits an image in two (Otsu's method).
 
     The threshold is the histogram bin centre that maximises the variance
@@ -257,7 +250,7 @@ def create_brain_mask(
     return _finish_brain_mask(_brain_mask_base(mag_shortest), extra_dilation)
 
 
-def _brain_mask_base(mag_shortest: npt.NDArray) -> npt.NDArray[np.bool_]:
+def _brain_mask_base(mag_shortest: npt.NDArray[Any]) -> npt.NDArray[np.bool_]:
     """Compute the brain mask before any extra dilation or erosion.
 
     This is the shared first part of :func:`create_brain_mask`. Callers that

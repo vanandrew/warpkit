@@ -1,10 +1,9 @@
+import shutil
 from json import load
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
-from nibabel.nifti1 import Nifti1Image
-from pytest import fixture
+from pytest import fixture, skip
 
 # get this directory
 THISDIR = Path(__file__).parent
@@ -24,8 +23,8 @@ def test_data():
         with s.open() as f:
             metadata.append(load(f))
     return {
-        "phase": [cast(Nifti1Image, nib.load(str(p))) for p in phase],
-        "mag": [cast(Nifti1Image, nib.load(str(m))) for m in mag],
+        "phase": [nib.Nifti1Image.from_filename(str(p)) for p in phase],
+        "mag": [nib.Nifti1Image.from_filename(str(m)) for m in mag],
         "tes": [m["EchoTime"] * 1000 for m in metadata],
         "total_readout_time": metadata[0]["TotalReadoutTime"],
         "phase_encoding_direction": metadata[0]["PhaseEncodingDirection"],
@@ -55,8 +54,8 @@ def branch_flip_data():
         with s.open() as f:
             metadata.append(load(f))
     return {
-        "phase": [cast(Nifti1Image, nib.load(str(p))) for p in phase],
-        "mag": [cast(Nifti1Image, nib.load(str(m))) for m in mag],
+        "phase": [nib.Nifti1Image.from_filename(str(p)) for p in phase],
+        "mag": [nib.Nifti1Image.from_filename(str(m)) for m in mag],
         "tes": [m["EchoTime"] * 1000 for m in metadata],
         # frame index -> branch the selector must choose
         "expected_branch": {0: 0, 1: 1},
@@ -72,3 +71,15 @@ def test_data_paths():
         "phase": [str(p) for p in sorted(TEST_DATA_DIR.glob("*phase*.nii.gz"))],
         "metadata": [str(p) for p in sorted(TEST_DATA_DIR.glob("*mag*.json"))],
     }
+
+
+@fixture
+def needs():
+    """Skip the test unless the given programs are installed."""
+
+    def check(*programs: str) -> None:
+        missing = [p for p in programs if shutil.which(p) is None]
+        if missing:
+            skip(f"{', '.join(missing)} not installed")
+
+    return check

@@ -132,7 +132,7 @@ def compute_jacobian(
     return ComputeJacobianResult(output=out_paths_resolved)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-compute-jacobian`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`compute_jacobian`

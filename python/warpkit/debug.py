@@ -9,6 +9,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -118,7 +119,7 @@ class DebugWriter:
         if options.save:
             Path(options.directory).mkdir(parents=True, exist_ok=True)
 
-    def save(self, name: str, data: npt.NDArray, index: int | None = None) -> None:
+    def save(self, name: str, data: npt.NDArray[Any], index: int | None = None) -> None:
         """Save one image, unless the options leave it out.
 
         Parameters

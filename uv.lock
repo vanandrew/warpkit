@@ -481,6 +481,36 @@ wheels = [
 ]
 
 [[package]]
+name = "numpy-typing-compat"
+version = "20261209.2.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c2/6d/5a634bada36125d8880d1fdca96fc08985f58172b842ee67fc12ced10716/numpy_typing_compat-20261209.2.5.tar.gz", hash = "sha256:f9d55e8a49c379beed886cd653300a140bd6f65d536ef2d72faba24fdaa6c966", size = 5081, upload-time = "2026-12-09T00:08:10.732Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ec/b0/50d39b3796f04d299d0167b97b6d0a6afee849adb780f25ce1e5a5d6e8cf/numpy_typing_compat-20261209.2.5-py3-none-any.whl", hash = "sha256:abb5b397cb1440f3d92368a08abd3ca5c52aa10a77e543cb78e2846021df77e5", size = 5894, upload-time = "2026-12-09T00:08:05.143Z" },
+]
+
+[[package]]
+name = "optype"
+version = "0.20.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b9/d9/c94b0041ad15e64d1fea0797cbdf7915fed9eab79b192eda8000093c703f/optype-0.20.0.tar.gz", hash = "sha256:6b4db663c10a503564f9a6d68e770c3abaf446cbb1c8fe8288bdede36ab35a74", size = 121088, upload-time = "2026-12-14T14:08:31.998Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/94/31/d8e7caee2f25bfa6fc62771fa7928089761de3d471665d605de394afdd95/optype-0.20.0-py3-none-any.whl", hash = "sha256:c940ef7eae29d5fb9c0a17424f460814682ef00c6070fac7f761bc81ae5a6e10", size = 142322, upload-time = "2026-12-14T14:08:30.621Z" },
+]
+
+[package.optional-dependencies]
+numpy = [
+    { name = "numpy" },
+    { name = "numpy-typing-compat" },
+]
+
+[[package]]
 name = "packaging"
 version = "26.4"
 source = { registry = "https://pypi.org/simple" }
@@ -908,6 +938,18 @@ wheels = [
 ]
 
 [[package]]
+name = "scipy-stubs"
+version = "1.18.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "optype", extra = ["numpy"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ce/2f/f37a7d2d6a3d91ca2f80b1efdce34f9e08d5bbd4b0b61eef9fb037cda4bb/scipy_stubs-1.18.1.2.tar.gz", hash = "sha256:c3868c0166bcde24604230c95861add0625788b37b203fab2faf894b54d0208c", size = 501677, upload-time = "2026-12-22T23:51:24.101Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/f6/7f500f1b1fb7ae50537334465f6bc2dd896f85ca9c01ce5d38078eaa45f9/scipy_stubs-1.18.1.2-py3-none-any.whl", hash = "sha256:fd32d79fa085b9c643619ed4a85c308325955b03a15e31505ca1923f8b75cb21", size = 680710, upload-time = "2026-12-22T23:51:22.476Z" },
+]
+
+[[package]]
 name = "six"
 version = "1.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1050,6 +1092,7 @@ dev = [
     { name = "pybids" },
     { name = "pytest" },
     { name = "scikit-image" },
+    { name = "scipy-stubs" },
     { name = "transforms3d" },
 ]
 
@@ -1068,6 +1111,7 @@ dev = [
     { name = "pybids", specifier = ">=0.15.1" },
     { name = "pytest", specifier = ">=7.2.2" },
     { name = "scikit-image", specifier = ">=0.22.0" },
+    { name = "scipy-stubs", specifier = ">=1.14" },
     { name = "transforms3d", specifier = ">=0.4.1" },
 ]
 

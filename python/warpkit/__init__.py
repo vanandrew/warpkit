@@ -16,4 +16,4 @@ try:
 except PackageNotFoundError:
     __version__ = "0.0.0+unknown"
 
-from ._core import *  # noqa: F403  # pyright: ignore[reportMissingModuleSource]
+from ._core import *  # noqa: F403

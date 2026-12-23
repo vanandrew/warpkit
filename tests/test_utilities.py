@@ -1,7 +1,6 @@
 import logging
 import subprocess
 import sys
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -10,7 +9,7 @@ from numpy.testing import assert_allclose
 from scipy.ndimage import binary_fill_holes, generate_binary_structure
 
 from warpkit._masks import _otsu_threshold
-from warpkit._warp_formats import _split_affine
+from warpkit._warp_formats import _reorient, _split_affine
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -49,7 +48,7 @@ def test_rescale_phase_wide_int16_range_does_not_overflow():
     """int16 phase spanning more than 32767 must be rescaled in float, not in
     the input dtype (where data - min and max - min overflow)."""
     data = np.array([-32000, -16000, 0, 16000, 32000], dtype=np.int16)
-    low, high = cast(float, data.min()), cast(float, data.max())
+    low, high = float(data.min()), float(data.max())
     out = rescale_phase(data, min=low, max=high)
     assert_allclose(out, [-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi], atol=1e-12)
 
@@ -138,7 +137,7 @@ def test_get_x_orient_transform_roundtrip_lps():
     affine = np.diag([-1.0, -1.0, 1.0, 1.0])
     img = nib.Nifti1Image(np.zeros((3, 3, 3), dtype=np.float32), affine)
     to_canonical, from_canonical = get_x_orient_transform(img, "RAS")
-    reoriented = img.as_reoriented(to_canonical).as_reoriented(from_canonical)
+    reoriented = _reorient(_reorient(img, to_canonical), from_canonical)
     # nibabel types affine as Optional[ndarray]; we know both inputs are real.
     assert reoriented.affine is not None and img.affine is not None
     assert_allclose(reoriented.affine, img.affine)
@@ -480,7 +479,7 @@ def test_convert_warp_does_not_modify_input(file_backed, tmp_path):
     warp = nib.Nifti1Image(data.copy(), np.eye(4))
     if file_backed:
         warp.to_filename(tmp_path / "warp.nii")
-        warp = cast(nib.Nifti1Image, nib.load(tmp_path / "warp.nii"))
+        warp = nib.Nifti1Image.from_filename(tmp_path / "warp.nii")
         warp.get_fdata()  # populate nibabel's cache
     first = convert_warp(warp, in_type="fsl", out_type="itk").get_fdata().copy()
     assert_allclose(warp.get_fdata(), data)  # input untouched after one call
@@ -634,7 +633,7 @@ def test_same_sign_matches_reference(seed, tmp_path):
         b[...] = rng.choice([-5.0, 5.0])
     assert _same_sign(a, b) == _reference_same_sign(a, b)
     nib.Nifti1Image(b, np.eye(4)).to_filename(tmp_path / "b.nii")
-    lazy = cast(nib.Nifti1Image, nib.load(tmp_path / "b.nii")).dataobj
+    lazy = nib.Nifti1Image.from_filename(tmp_path / "b.nii").dataobj
     assert _same_sign(a, lazy) == _reference_same_sign(a, b)
 
 
@@ -1043,7 +1042,7 @@ def test_largest_connected_component_matches_skimage(connectivity):
     from warpkit._core import largest_connected_component
 
     def reference(mask):
-        labels = cast(np.ndarray, label(mask, connectivity=connectivity))
+        labels = np.asarray(label(mask, connectivity=connectivity))
         areas = np.bincount(labels.ravel())
         if areas.size <= 1:
             return np.zeros(mask.shape, dtype=bool)
@@ -1098,8 +1097,7 @@ def test_get_largest_connected_component_keeps_labels_apart():
     in separate components."""
     labels = np.zeros((1, 1, 5), dtype=np.int8)
     labels[0, 0] = [2, 2, 1, 1, 1]
-    # off the bool annotation on purpose: main accepted label maps here
-    out = get_largest_connected_component(labels)  # pyright: ignore[reportArgumentType]
+    out = get_largest_connected_component(labels)
     np.testing.assert_array_equal(out[0, 0], [False, False, True, True, True])
 
 
@@ -1119,10 +1117,10 @@ def test_get_largest_connected_component_matches_skimage(dtype, ndim):
         mask = (values * (rng.random(shape) < rng.random())).astype(dtype)
         if dtype == np.float32:
             mask += rng.random(shape).astype(dtype) - 0.5
-        labels = cast(np.ndarray, label(mask))
+        labels = np.asarray(label(mask))
         areas = np.bincount(labels.ravel())
         want = labels == np.argmax(areas[1:]) + 1 if areas.size > 1 else labels > 0
-        got = get_largest_connected_component(cast(np.ndarray, mask))
+        got = get_largest_connected_component(mask)
         assert got.dtype == np.bool_
         np.testing.assert_array_equal(got, want)
 

@@ -96,7 +96,7 @@ def setup_logging(log_file: str | None = None) -> None:
         only to standard output.
     """
     # create handlers list
-    handlers = list()
+    handlers: list[logging.Handler] = []
 
     # create file write handler if log file specified
     if log_file:

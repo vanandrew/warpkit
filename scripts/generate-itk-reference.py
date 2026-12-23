@@ -14,13 +14,16 @@ build it, and run (that build named the extension ``warpkit_cpp``)::
     uv run python scripts/generate-itk-reference.py
 """
 
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from transforms3d.euler import euler2mat
+import numpy.typing as npt
 
+euler2mat = import_module("transforms3d.euler").euler2mat
 # The ITK build's extension; it does not exist in the current package.
-from warpkit import warpkit_cpp as wk  # pyright: ignore[reportAttributeAccessIssue]
+wk = import_module("warpkit.warpkit_cpp")
 
 OUT = (
     Path(__file__).parent.parent / "tests" / "data" / "itk_reference" / "reference.npz"
@@ -28,7 +31,10 @@ OUT = (
 SHAPE = (12, 14, 10)
 
 
-def geometries():
+def geometries() -> dict[
+    str,
+    tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]],
+]:
     """Image grids covering the orientation cases: RAS, an LPS-style flip, a
     permutation with a flip, and an oblique rotation with flips."""
     perm = np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -45,13 +51,13 @@ def geometries():
     }
 
 
-def grid_coords(shape):
+def grid_coords(shape: tuple[int, ...]) -> tuple[npt.NDArray[np.float64], ...]:
     """Voxel coordinates normalised to [-1, 1] along each axis."""
     axes = [np.linspace(-1.0, 1.0, n) for n in shape]
     return np.meshgrid(*axes, indexing="ij")
 
 
-def smooth_map(shape, amplitude):
+def smooth_map(shape: tuple[int, ...], amplitude: float) -> npt.NDArray[np.float64]:
     x, y, z = grid_coords(shape)
     return amplitude * (
         np.sin(2.1 * x + 0.3) * np.cos(1.7 * y)
@@ -59,7 +65,7 @@ def smooth_map(shape, amplitude):
     )
 
 
-def smooth_field(shape, amplitude):
+def smooth_field(shape: tuple[int, ...], amplitude: float) -> npt.NDArray[np.float64]:
     x, y, z = grid_coords(shape)
     u = np.stack(
         [
@@ -72,26 +78,28 @@ def smooth_field(shape, amplitude):
     return amplitude * u
 
 
-def test_image(shape):
+def test_image(shape: tuple[int, ...]) -> npt.NDArray[np.float64]:
     x, y, z = grid_coords(shape)
     return 100.0 * np.exp(-(x**2 + y**2 + z**2) / 0.4) + 20.0 * np.cos(
         3.0 * x
     ) * np.sin(2.0 * y + z)
 
 
-def blob(shape, center, radius):
+def blob(
+    shape: tuple[int, ...], center: tuple[float, float, float], radius: float
+) -> npt.NDArray[np.float64]:
     x, y, z = grid_coords(shape)
     return (
         ((x - center[0]) ** 2 + (y - center[1]) ** 2 + (z - center[2]) ** 2) < radius**2
     ).astype(np.float64)
 
 
-def f(a):
+def f(a: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
     return np.asfortranarray(a, dtype=np.float64)
 
 
-def main():
-    ref = {}
+def main() -> None:
+    ref: dict[str, Any] = {}
     geoms = geometries()
     for name, (origin, direction, spacing) in geoms.items():
         ref[f"{name}/origin"] = origin

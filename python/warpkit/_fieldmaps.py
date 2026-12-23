@@ -8,7 +8,10 @@ from typing import Any
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
+from nibabel.arrayproxy import ArrayLike
 
+from ._dataobj import _read_slice
 from ._warp_formats import AXIS_MAP, PE_DIRECTIONS
 from ._warp_kernels import invert_displacement_maps
 
@@ -68,7 +71,7 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
     # (invert_displacement_maps / displacement_map_to_field /
     # displacement_field_to_map), after reorienting to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
-    voxel_size = img.header.get_zooms()[axis_code]  # type: ignore
+    voxel_size = img.header.get_zooms()[axis_code]
     if "-" in phase_encoding_direction:
         voxel_size *= -1
     return voxel_size
@@ -151,7 +154,13 @@ def displacement_maps_to_field_maps(
     return nib.Nifti1Image(new_data, displacement_maps.affine, displacement_maps.header)
 
 
-def _same_sign(undistorted: Any, native: Any) -> bool:
+# count, means, centered sums of squares and cross-products of two field maps
+type _FrameStats = tuple[float, float, float, float, float, float]
+
+
+def _same_sign(
+    undistorted: ArrayLike | npt.NDArray[Any], native: ArrayLike | npt.NDArray[Any]
+) -> bool:
     """Return whether undistorted and native field maps have the same sign.
 
     Uses the correlation of the first frames. If that is undefined (a frame
@@ -175,10 +184,10 @@ def _same_sign(undistorted: Any, native: Any) -> bool:
         False if the maps are anti-correlated, True otherwise.
     """
 
-    def frame_stats(t: int) -> tuple[float, float, float, float, float, float]:
+    def frame_stats(t: int) -> _FrameStats:
         # count, means, centered sums of squares and cross-products of frame t
-        x = np.asarray(undistorted[..., t], dtype=np.float64)
-        y = np.asarray(native[..., t], dtype=np.float64)
+        x = np.asarray(_read_slice(undistorted, (..., t)), dtype=np.float64)
+        y = np.asarray(_read_slice(native, (..., t)), dtype=np.float64)
         finite = np.isfinite(x) & np.isfinite(y)
         x, y = x[finite], y[finite]
         if x.size == 0:
@@ -194,7 +203,7 @@ def _same_sign(undistorted: Any, native: Any) -> bool:
             float(dx @ dy),
         )
 
-    def merge(s1, s2):
+    def merge(s1: _FrameStats, s2: _FrameStats) -> _FrameStats:
         n1, mx1, my1, sxx1, syy1, sxy1 = s1
         n2, mx2, my2, sxx2, syy2, sxy2 = s2
         n = n1 + n2
@@ -212,7 +221,7 @@ def _same_sign(undistorted: Any, native: Any) -> bool:
             sxy1 + sxy2 + dx * dy * w,
         )
 
-    def correlation_sign(s) -> bool | None:
+    def correlation_sign(s: _FrameStats) -> bool | None:
         n, _, _, sxx, syy, sxy = s
         if n < 2 or sxx <= 0 or syy <= 0:
             return None  # correlation undefined

@@ -5,18 +5,20 @@ Each function reorients its images to RAS, hands them to a compiled kernel of
 """
 
 import logging
-from collections.abc import Sequence
-from typing import cast
+from collections.abc import Iterator, Sequence
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
 from . import _core
+from ._dataobj import _read_slice
 from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
     _finish_warp,
+    _reorient,
     _split_affine,
     _store_as_float,
     get_ras_orient_transform,
@@ -84,7 +86,7 @@ def invert_displacement_maps(
     to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
 
     # get to RAS orientation
-    displacement_maps_ras = displacement_maps.as_reoriented(to_canonical)
+    displacement_maps_ras = _reorient(displacement_maps, to_canonical)
 
     # as_reoriented moves the grid to RAS but carries neither the PE axis index
     # nor the sign of the (scalar, data-space) displacement values with it.
@@ -118,13 +120,13 @@ def invert_displacement_maps(
     new_data = np.zeros(data.shape, dtype=np.float32)
     logging.info("Inverting displacement maps...")
 
-    def frames():
+    def frames() -> Iterator[tuple[npt.NDArray[Any]]]:
         for i_vol in range(data.shape[-1]):
             # convert the values to the sampling-offset, +RAS-axis convention
             # the inverter expects, and pad to avoid edge effects of the inverse
             yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
 
-    def invert_frame(mod_data):
+    def invert_frame(mod_data: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
         # the Rust inverter releases the GIL, so frames run in parallel threads
         return _core.invert_displacement_map(
             mod_data,
@@ -135,7 +137,7 @@ def invert_displacement_maps(
             verbose=verbose,
         )
 
-    def store_frame(i_vol, inverted):
+    def store_frame(i_vol: int, inverted: npt.NDArray[np.float64]) -> None:
         logging.info(f"Inverted frame: {i_vol}")
         # crop the padding and convert back to the native data-space convention
         new_data[..., i_vol] = (
@@ -153,12 +155,15 @@ def invert_displacement_maps(
     )
 
     # make new image in original orientation
-    inv_displacement_maps = nib.Nifti1Image(
-        new_data, displacement_maps_ras.affine, displacement_maps_ras.header
-    ).as_reoriented(from_canonical)
+    inv_displacement_maps = _reorient(
+        nib.Nifti1Image(
+            new_data, displacement_maps_ras.affine, displacement_maps_ras.header
+        ),
+        from_canonical,
+    )
 
     # return inverted maps
-    return cast(nib.Nifti1Image, inv_displacement_maps)
+    return inv_displacement_maps
 
 
 def invert_displacement_field(
@@ -197,7 +202,7 @@ def invert_displacement_field(
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 
     # get to RAS orientation
-    displacement_field_ras = displacement_field.as_reoriented(to_canonical)
+    displacement_field_ras = _reorient(displacement_field, to_canonical)
 
     # get data
     data = displacement_field_ras.get_fdata()
@@ -222,17 +227,29 @@ def invert_displacement_field(
     )[1 : data.shape[0] + 1, 1 : data.shape[1] + 1, 1 : data.shape[2] + 1, :]
 
     # make new image
-    inv_displacement_field = nib.Nifti1Image(
-        new_data, displacement_field_ras.affine, displacement_field_ras.header
-    ).as_reoriented(from_canonical)
+    inv_displacement_field = _reorient(
+        nib.Nifti1Image(
+            new_data, displacement_field_ras.affine, displacement_field_ras.header
+        ),
+        from_canonical,
+    )
 
     # return inverted maps
-    return cast(nib.Nifti1Image, inv_displacement_field)
+    return inv_displacement_field
+
+
+# a field as the kernels take it: data, origin, axis directions, spacing
+type _KernelField = tuple[
+    npt.NDArray[np.inexact[Any]],
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+]
 
 
 def _kernel_field(
     transform: nib.Nifti1Image,
-) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+) -> _KernelField:
     """An ITK-format field as the kernels take it, in RAS orientation.
 
     Parameters
@@ -251,7 +268,7 @@ def _kernel_field(
         If the last axis of ``transform`` does not have size 3.
     """
     to_canonical, _ = get_ras_orient_transform(transform)
-    transform_ras = transform.as_reoriented(to_canonical)
+    transform_ras = _reorient(transform, to_canonical)
     data = transform_ras.get_fdata()
 
     # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
@@ -269,7 +286,7 @@ def _kernel_field(
 
 def compose_transforms(
     reference_image: nib.Nifti1Image,
-    transforms: Sequence[npt.NDArray | nib.Nifti1Image],
+    transforms: Sequence[npt.NDArray[np.floating[Any]] | nib.Nifti1Image],
 ) -> nib.Nifti1Image:
     """Combine a chain of transforms into one displacement field.
 
@@ -312,7 +329,10 @@ def compose_transforms(
     affine = reference_image.affine @ nib.orientations.inv_ornt_aff(
         to_canonical, reference_image.shape[:3]
     )
-    chain = []
+    chain: list[
+        tuple[npt.NDArray[np.floating[Any]], npt.NDArray[np.floating[Any]]]
+        | _KernelField
+    ] = []
     for transform in transforms:
         if isinstance(transform, np.ndarray):
             if transform.shape != (4, 4) or not np.array_equal(
@@ -323,9 +343,12 @@ def compose_transforms(
         else:
             chain.append(_kernel_field(transform))
     origin, rotations, zooms = _split_affine(affine)
-    field = nib.Nifti1Image(
-        _core.compose_transforms(shape, origin, rotations, zooms, chain), affine
-    ).as_reoriented(from_canonical)
+    field = _reorient(
+        nib.Nifti1Image(
+            _core.compose_transforms(shape, origin, rotations, zooms, chain), affine
+        ),
+        from_canonical,
+    )
     return _finish_warp(field, "itk")
 
 
@@ -382,13 +405,13 @@ def resample_image(
     in_to_canonical, _ = get_ras_orient_transform(input_image)
 
     # get to RAS orientation
-    reference_image_ras = reference_image.as_reoriented(ref_to_canonical)
-    input_image_ras = input_image.as_reoriented(in_to_canonical)
+    reference_image_ras = _reorient(reference_image, ref_to_canonical)
+    input_image_ras = _reorient(input_image, in_to_canonical)
 
     # get data
     ref_shape = reference_image_ras.shape
     # Nearest only repeats input values, so integers stay integers
-    in_dtype = np.asarray(input_image.dataobj[:1, :1, :1]).dtype
+    in_dtype = np.asarray(_read_slice(input_image.dataobj, (slice(1),) * 3)).dtype
     keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
     labels = None
     if keep_integers:
@@ -428,9 +451,12 @@ def resample_image(
     )
 
     # make new image
-    resampled_image = nib.Nifti1Image(
-        resampled_data, reference_image_ras.affine, reference_image_ras.header
-    ).as_reoriented(ref_from_canonical)
+    resampled_image = _reorient(
+        nib.Nifti1Image(
+            resampled_data, reference_image_ras.affine, reference_image_ras.header
+        ),
+        ref_from_canonical,
+    )
 
     # The header comes from the reference: its data type may not hold integer
     # labels, and saving floats to an integer type would rescale them.
@@ -446,7 +472,7 @@ def resample_image(
         _store_as_float(resampled_image)
 
     # return resampled image
-    return cast(nib.Nifti1Image, resampled_image)
+    return resampled_image
 
 
 def compute_hausdorff_distance(
@@ -472,8 +498,8 @@ def compute_hausdorff_distance(
     """
     # get each image in RAS orientation with its own transform, so two images
     # on the same grid line up voxel for voxel however each one is stored
-    image1_ras = image1.as_reoriented(get_ras_orient_transform(image1)[0])
-    image2_ras = image2.as_reoriented(get_ras_orient_transform(image2)[0])
+    image1_ras = _reorient(image1, get_ras_orient_transform(image1)[0])
+    image2_ras = _reorient(image2, get_ras_orient_transform(image2)[0])
 
     # get data
     image1_data = image1_ras.get_fdata()
@@ -519,7 +545,7 @@ def compute_jacobian_determinant(
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 
     # get to RAS orientation
-    displacement_field_ras = displacement_field.as_reoriented(to_canonical)
+    displacement_field_ras = _reorient(displacement_field, to_canonical)
 
     # get data
     data = displacement_field_ras.get_fdata()
@@ -533,11 +559,14 @@ def compute_jacobian_determinant(
     )
 
     # make new image
-    jacobian_determinant_image = nib.Nifti1Image(
-        jacobian_determinant,
-        displacement_field_ras.affine,
-        displacement_field_ras.header,
-    ).as_reoriented(from_canonical)
+    jacobian_determinant_image = _reorient(
+        nib.Nifti1Image(
+            jacobian_determinant,
+            displacement_field_ras.affine,
+            displacement_field_ras.header,
+        ),
+        from_canonical,
+    )
 
     # return jacobian determinant
-    return cast(nib.Nifti1Image, jacobian_determinant_image)
+    return jacobian_determinant_image

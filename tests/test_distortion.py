@@ -95,7 +95,7 @@ def test_medic_rejects_none_affine():
     img_a = _img(affine)
     img_b = _img(affine)
     # nibabel exposes affine as a property; we patch the underlying _affine
-    # attribute that backs it. type:ignore because we're poking past the API.
-    img_b._affine = None  # type: ignore[attr-defined]
+    # attribute that backs it, which is past the API.
+    img_b._affine = None  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(ValueError, match="non-None affine"):
         medic([img_a, img_b], [img_a, img_b], [14.0, 38.0], 0.05, "j")

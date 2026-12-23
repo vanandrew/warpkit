@@ -205,7 +205,7 @@ def convert_fieldmap(
     return ConvertFieldmapResult(output=out_paths_resolved)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-convert-fieldmap`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`convert_fieldmap`

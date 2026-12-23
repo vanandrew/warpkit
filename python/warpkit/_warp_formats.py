@@ -7,12 +7,14 @@ are described at :func:`_ras_to_format_matrix`.
 
 import itertools
 import math
-from collections.abc import Sequence
-from typing import cast
+from collections.abc import Callable
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
+
+from ._dataobj import _read_slice
 
 # map axis names to axis codes
 AXIS_MAP = {
@@ -60,10 +62,15 @@ WARP_ITK_FLIPS = {
 # not one of the formats convert_warp accepts.
 _GRID_FRAME = "grid"
 
+# nibabel's function, with the types it does not declare
+_ornt_transform: Callable[  # pyright: ignore[reportUnknownVariableType]
+    [npt.NDArray[Any], npt.NDArray[Any]], npt.NDArray[Any]
+] = nib.orientations.ornt_transform
+
 
 def get_x_orient_transform(
     img: nib.Nifti1Image, x: str
-) -> tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]:
+) -> tuple[npt.NDArray[Any], npt.NDArray[Any]]:
     """Compute the reorientation to a target axis orientation and back.
 
     Parameters
@@ -76,26 +83,23 @@ def get_x_orient_transform(
 
     Returns
     -------
-    to_canonical : Sequence[Sequence[int]]
-        Orientation transform from the image orientation to ``x``, in the form
-        accepted by :meth:`nibabel.Nifti1Image.as_reoriented` (an
-        ``(N, 2)`` array at runtime).
-    from_canonical : Sequence[Sequence[int]]
+    to_canonical : numpy.ndarray
+        Orientation transform from the image orientation to ``x``, an
+        ``(N, 2)`` array for :meth:`nibabel.Nifti1Image.as_reoriented`.
+    from_canonical : numpy.ndarray
         Orientation transform from ``x`` back to the image orientation.
     """
     img_orientation = nib.orientations.io_orientation(img.affine)
     x_orientation = nib.orientations.axcodes2ornt(x)
-    to_canonical = nib.orientations.ornt_transform(img_orientation, x_orientation)
-    from_canonical = nib.orientations.ornt_transform(x_orientation, img_orientation)
     return (
-        cast(Sequence[Sequence[int]], to_canonical),
-        cast(Sequence[Sequence[int]], from_canonical),
+        _ornt_transform(img_orientation, x_orientation),
+        _ornt_transform(x_orientation, img_orientation),
     )
 
 
 def get_ras_orient_transform(
     img: nib.Nifti1Image,
-) -> tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]:
+) -> tuple[npt.NDArray[Any], npt.NDArray[Any]]:
     """Compute the reorientation to RAS and back.
 
     Parameters
@@ -105,10 +109,10 @@ def get_ras_orient_transform(
 
     Returns
     -------
-    to_canonical : Sequence[Sequence[int]]
-        Orientation transform from the image orientation to RAS, in the form
-        accepted by :meth:`nibabel.Nifti1Image.as_reoriented`.
-    from_canonical : Sequence[Sequence[int]]
+    to_canonical : numpy.ndarray
+        Orientation transform from the image orientation to RAS, an
+        ``(N, 2)`` array for :meth:`nibabel.Nifti1Image.as_reoriented`.
+    from_canonical : numpy.ndarray
         Orientation transform from RAS back to the image orientation.
 
     See Also
@@ -121,7 +125,13 @@ def get_ras_orient_transform(
     return get_x_orient_transform(img, "RAS")
 
 
-def afni_orientation(affine: npt.NDArray) -> npt.NDArray[np.float64]:
+def _reorient(img: nib.Nifti1Image, transform: npt.NDArray[Any]) -> nib.Nifti1Image:
+    """Return ``img`` with its axes reordered and flipped by ``transform``."""
+    # nibabel's hint asks for nested sequences, but it indexes this as an array
+    return img.as_reoriented(transform)  # pyright: ignore[reportArgumentType]
+
+
+def afni_orientation(affine: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float64]:
     """Scanner axes AFNI takes the voxel axes of a grid to run along.
 
     AFNI ignores obliquity by straightening a grid onto these axes. They follow
@@ -162,8 +172,12 @@ def afni_orientation(affine: npt.NDArray) -> npt.NDArray[np.float64]:
 
 
 def _split_affine(
-    affine: npt.NDArray | None,
-) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray]:
+    affine: npt.NDArray[np.floating[Any]] | None,
+) -> tuple[
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+]:
     """Split an affine into the origin, axis directions and spacing of its grid.
 
     These describe a grid to the compiled kernels. The axes are made orthogonal
@@ -194,7 +208,10 @@ def _split_affine(
     """
     if affine is None:
         raise ValueError("The image has no affine.")
-    x, y, z = np.array(affine[:3, :3]).T
+    axes = np.array(affine[:3, :3]).T
+    x: npt.NDArray[np.floating[Any]] = axes[0]
+    y: npt.NDArray[np.floating[Any]] = axes[1]
+    z: npt.NDArray[np.floating[Any]] = axes[2]
     size_x = math.sqrt(np.sum(x**2))
     x /= size_x
     y -= np.dot(x, y) * x
@@ -211,7 +228,9 @@ def _split_affine(
     return affine[:3, 3], directions, np.array([size_x, size_y, size_z])
 
 
-def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.float64]:
+def _ras_to_format_matrix(
+    affine: npt.NDArray[np.floating[Any]], format: str
+) -> npt.NDArray[np.floating[Any]]:
     """Matrix from world (RAS) vector components to a warp format's components.
 
     ``"itk"`` and ``"ants"`` fields hold world components. The other formats
@@ -233,7 +252,7 @@ def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.fl
 
     Returns
     -------
-    numpy.ndarray of float64, shape (3, 3)
+    numpy.ndarray, shape (3, 3)
         ``M`` such that ``M @ ras_vector`` gives the components in ``format``.
 
     Raises
@@ -357,13 +376,12 @@ def displacement_map_to_field(
     """
     # the (data-space) axis the scalar map is composed along
     axis_code = AXIS_MAP[axis]
-    displacement_map = cast(nib.Nifti1Image, displacement_map)
 
     # select the frame before anything else: reorienting a 4D image reads all of
     # it, which made converting a series frame by frame quadratic in its length
     if displacement_map.ndim == 4:
         displacement_map = nib.Nifti1Image(
-            np.asarray(displacement_map.dataobj[..., frame]),
+            np.asarray(_read_slice(displacement_map.dataobj, (..., frame))),
             displacement_map.affine,
             displacement_map.header,
         )
@@ -372,7 +390,7 @@ def displacement_map_to_field(
     # the channel its voxel axis maps to, negated from the map's content-shift
     # convention to the field's sampling convention (_MAP_FIELD_SIGN).
     to_canonical, from_canonical = get_ras_orient_transform(displacement_map)
-    displacement_map_ras = displacement_map.as_reoriented(to_canonical)
+    displacement_map_ras = _reorient(displacement_map, to_canonical)
 
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
@@ -386,13 +404,16 @@ def displacement_map_to_field(
 
     # insert the scalar into the channel for the PE axis, carrying the
     # reorient flip and the map -> field sign
-    new_data[..., ras_axis_code] = data * (reorient_sign * map_field_sign)  # type: ignore
+    new_data[..., ras_axis_code] = data * (reorient_sign * map_field_sign)
 
     # form the RAS field, then return it to the map's original orientation (a
     # relabelling of the grid, which leaves the vector components alone)
-    warp = nib.Nifti1Image(
-        new_data, displacement_map_ras.affine, displacement_map_ras.header
-    ).as_reoriented(from_canonical)
+    warp = _reorient(
+        nib.Nifti1Image(
+            new_data, displacement_map_ras.affine, displacement_map_ras.header
+        ),
+        from_canonical,
+    )
 
     _check_warp(warp, format, "Output")
 
@@ -450,7 +471,7 @@ def displacement_field_to_map(
     # reorient that scalar to the field's original grid.
     field_grid = _convert_components(displacement_field, format, _GRID_FRAME)
     to_canonical, from_canonical = get_ras_orient_transform(field_grid)
-    field_ras = field_grid.as_reoriented(to_canonical)
+    field_ras = _reorient(field_grid, to_canonical)
 
     to_canonical_arr = np.asarray(to_canonical)
     ras_axis_code = int(to_canonical_arr[axis_code, 0])
@@ -461,10 +482,10 @@ def displacement_field_to_map(
     map_data = data[..., ras_axis_code] * (reorient_sign * map_field_sign)
     # Drop the vector intent so downstream tools don't misread the 1-channel
     # result as a field.
-    map_header = cast(nib.Nifti1Header, field_ras.header.copy())
+    map_header = field_ras.header.copy()
     map_header.set_intent("none", (), "")
     map_ras = nib.Nifti1Image(map_data, field_ras.affine, map_header)
-    return cast(nib.Nifti1Image, map_ras.as_reoriented(from_canonical))
+    return _reorient(map_ras, from_canonical)
 
 
 def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
@@ -540,7 +561,7 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
         data = data[..., np.newaxis, :]
     out = nib.Nifti1Image(data, warp.affine, warp.header)
     # ANTs needs the vector intent; it has no effect on FSL/AFNI
-    cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
+    out.header.set_intent("vector", (), "")
     _store_as_float(out)
     return out
 

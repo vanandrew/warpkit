@@ -22,10 +22,11 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from os import PathLike
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 
+from warpkit._dataobj import _read_slice
 from warpkit._fieldmaps import _validate_acquisition
 
 
@@ -45,7 +46,9 @@ def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
     """
     if isinstance(x, nib.Nifti1Image):
         return x
-    return cast(nib.Nifti1Image, nib.load(str(x)))
+    img = nib.load(str(x))
+    # other formats (a .hdr/.img pair, MGH) become a NIfTI-1 image of the same data
+    return img if isinstance(img, nib.Nifti1Image) else nib.Nifti1Image.from_image(img)
 
 
 def ensure_images(
@@ -106,7 +109,7 @@ def load_acquisition_from_metadata(
         and the first sidecar lacks ``TotalReadoutTime`` or
         ``PhaseEncodingDirection`` or has an invalid value for either.
     """
-    metadatas = []
+    metadatas: list[dict[str, Any]] = []
     for j in metadata_paths:
         with open(j) as f:
             metadatas.append(json.load(f))
@@ -273,5 +276,8 @@ def trim_noise_frames(images: list[nib.Nifti1Image], n: int) -> list[nib.Nifti1I
                 f"(has {n_frames} frame(s))."
             )
     return [
-        nib.Nifti1Image(img.dataobj[..., :-n], img.affine, img.header) for img in images
+        nib.Nifti1Image(
+            _read_slice(img.dataobj, (..., slice(-n))), img.affine, img.header
+        )
+        for img in images
     ]

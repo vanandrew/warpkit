@@ -204,9 +204,19 @@ uv run pre-commit install
   `debug_assert` and a `SAFETY` comment, after the lengths are checked once.
 - The CLI keeps `--TEs` as the user-facing flag for MR convention, but the
   argparse `dest=` is `tes` so internal Python is lowercase.
-- Don't add blanket `# type: ignore` on imports or function bodies. Fix the
-  type, narrow with `cast`, or pin the ignore to a specific rule
-  (`# pyright: ignore[reportAttributeAccessIssue]`).
+- Annotate every function, including `-> None` and nested ones (ruff's `ANN`
+  rules). pyright runs in strict mode on the package, `build_backend/`,
+  `scripts/` and `packaging/`; `tests/` need no annotations. Give arrays a
+  dtype (`npt.NDArray[np.float32]`, or `npt.NDArray[Any]` if any will do).
+- Don't use `typing.cast`: nothing checks it, and it has hidden wrong types
+  here. Correct the annotation, narrow with `isinstance` or `is None`, or
+  `assert` what an earlier check guarantees. nibabel leaves much untyped: read
+  image data with `_dataobj._read_slice`, and describe other untyped parts with
+  a small `Protocol`, as `_dataobj.py` does.
+- `# type: ignore` is switched off. Where a library's types are wrong, pin the
+  ignore to its rule and say why (`# pyright: ignore[reportArgumentType]`).
+  Ignores that are no longer needed are errors. `scipy-stubs` (dev only) gives
+  scipy its types.
 
 ## Commit and PR style
 
