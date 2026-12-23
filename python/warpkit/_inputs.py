@@ -16,7 +16,6 @@ import numpy as np
 import numpy.typing as npt
 from nibabel.arrayproxy import ArrayProxy
 
-from ._dataobj import _read_slice
 from ._progress import Stage
 
 logger = logging.getLogger(__name__)
@@ -78,43 +77,16 @@ def _check_frames(frames: Sequence[int] | None, img: nib.Nifti1Image) -> None:
         )
 
 
-def _select_frames(
-    imgs: list[nib.Nifti1Image], frames: list[int] | None
-) -> list[nib.Nifti1Image]:
-    """Return images holding only the requested frames, as 4D.
-
-    A 3D image is treated as a single frame and gains a trailing frame axis
-    of length 1. With ``frames`` None, every frame is kept and 4D images are
-    returned unchanged.
-
-    Parameters
-    ----------
-    imgs : list[nibabel.Nifti1Image]
-        3D ``(x, y, z)`` or 4D ``(x, y, z, n_frames)`` images.
-    frames : list[int] or None
-        Indices of the frames to keep, in output order. None keeps every
-        frame.
-
-    Returns
-    -------
-    list[nibabel.Nifti1Image]
-        4D images whose frame ``i`` is input frame ``frames[i]``.
-    """
-    selected: list[nib.Nifti1Image] = []
-    data: npt.NDArray[Any]
-    for img in imgs:
-        if img.ndim == 3:
-            frame_list = frames if frames is not None else [0]
-            data = np.asanyarray(img.dataobj)[..., np.newaxis][..., frame_list]
-        elif frames is None:
-            selected.append(img)
-            continue
-        else:
-            data = np.stack(
-                [_read_slice(img.dataobj, (..., f)) for f in frames], axis=-1
-            )
-        selected.append(nib.Nifti1Image(data, img.affine, img.header))
-    return selected
+def _as_series(imgs: list[nib.Nifti1Image]) -> list[nib.Nifti1Image]:
+    """Return 3D images as 4D ones of a single frame, and 4D images unchanged."""
+    return [
+        nib.Nifti1Image(
+            np.asanyarray(img.dataobj)[..., np.newaxis], img.affine, img.header
+        )
+        if img.ndim == 3
+        else img
+        for img in imgs
+    ]
 
 
 def _gzipped_source(img: nib.Nifti1Image) -> tuple[str | Path, _FileData] | None:

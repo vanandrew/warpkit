@@ -40,7 +40,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
   and argument checks used by the `wk-convert-*`, `wk-compute-jacobian` and
   `wk-apply-warp` scripts live in
-  `python/warpkit/scripts/_warp_io.py` (private; not a CLI). `wk-apply-warp`
+  `python/warpkit/scripts/_warp_io.py` (private; not a CLI). There, a
+  `FrameSeries` reads or computes a frame each time it is asked for: go through
+  it once, keep no frame, and let `write_output` write them as they come. Only a
+  series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
+  whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
+  a float64 copy stays on the image. `wk-apply-warp`
   reads, resamples and writes one frame at a time through `_frame_writer.py`:
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
   both of which read (and may cache) the whole series.

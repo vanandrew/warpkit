@@ -180,44 +180,29 @@ def convert_fieldmap(
         f"(trt={total_readout_time}s, pe={phase_encoding_direction})"
     )
 
-    converted: list[nib.Nifti1Image] = []
-    for img in frames:
+    def convert(img: nib.Nifti1Image) -> nib.Nifti1Image:
         if to_type == "fieldmap":
             # mm side -> Hz fieldmap
             if from_type == "field":
-                map_img = displacement_field_to_map(
+                img = displacement_field_to_map(
                     img, axis=phase_encoding_direction, format=from_format
                 )
-            else:
-                map_img = img
-            converted.append(
-                displacement_maps_to_field_maps(
-                    map_img,
-                    total_readout_time,
-                    phase_encoding_direction,
-                    flip_sign=flip_sign,
-                )
+            return displacement_maps_to_field_maps(
+                img, total_readout_time, phase_encoding_direction, flip_sign=flip_sign
             )
-        else:
-            # Hz fieldmap -> mm side
-            map_img = field_maps_to_displacement_maps(
-                img, total_readout_time, phase_encoding_direction
-            )
-            if to_type == "field":
-                converted.append(
-                    displacement_map_to_field(
-                        map_img,
-                        axis=phase_encoding_direction,
-                        format=to_format,
-                        frame=0,
-                    )
-                )
-            else:
-                converted.append(map_img)
+        # Hz fieldmap -> mm side
+        map_img = field_maps_to_displacement_maps(
+            img, total_readout_time, phase_encoding_direction
+        )
+        if to_type == "map":
+            return map_img
+        return displacement_map_to_field(
+            map_img, axis=phase_encoding_direction, format=to_format, frame=0
+        )
 
     out_writer_type = "field" if to_type == "field" else "map"
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
-    write_output(converted, [str(p) for p in out_paths_resolved], out_writer_type)
+    write_output(frames.map(convert), out_paths_resolved, out_writer_type)
     for path in out_paths_resolved:
         logger.info("Saved %s", path)
     return ConvertFieldmapResult(output=out_paths_resolved)

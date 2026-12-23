@@ -14,11 +14,15 @@ errors are raised as :class:`ValueError`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from functools import partial
 from os import PathLike
+from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 
 from warpkit._dataobj import _read_slice
 from warpkit._warp_formats import (
@@ -27,6 +31,7 @@ from warpkit._warp_formats import (
     displacement_map_to_field,
 )
 
+from ._frame_writer import FrameWriter
 from ._metadata import ensure_image
 
 
@@ -52,14 +57,56 @@ def check_choice(name: str, value: str, choices: Iterable[str]) -> None:
         raise ValueError(f"{name} must be one of {accepted}; got {value!r}")
 
 
+class FrameSeries:
+    """Single-frame images that are read or computed when they are asked for.
+
+    A long series does not fit in memory in float64, so go through it once and
+    keep no frame.
+
+    Parameters
+    ----------
+    n_frames : int
+        Number of frames.
+    get : Callable[[int], nibabel.Nifti1Image]
+        Returns a frame, given its index.
+    files : Sequence[pathlib.Path], optional
+        Files the frames are read from.
+    """
+
+    def __init__(
+        self,
+        n_frames: int,
+        get: Callable[[int], nib.Nifti1Image],
+        files: Sequence[Path] = (),
+    ) -> None:
+        self._n_frames = n_frames
+        self._get = get
+        self.files = tuple(files)
+
+    def __len__(self) -> int:
+        return self._n_frames
+
+    def __getitem__(self, index: int) -> nib.Nifti1Image:
+        if not 0 <= index < self._n_frames:
+            raise IndexError(index)
+        return self._get(index)
+
+    def __iter__(self) -> Iterator[nib.Nifti1Image]:
+        return (self._get(i) for i in range(self._n_frames))
+
+    def map(self, fn: Callable[[nib.Nifti1Image], nib.Nifti1Image]) -> FrameSeries:
+        """Return the series of ``fn(frame)``, computed when asked for."""
+        return FrameSeries(self._n_frames, lambda i: fn(self._get(i)), self.files)
+
+
 def read_input_frames(
     inputs: Sequence[PathLike[str] | str | nib.Nifti1Image],
     from_type: str,
-) -> list[nib.Nifti1Image]:
-    """Load displacement maps or fields and split them into single-frame images.
+) -> FrameSeries:
+    """Split displacement maps or fields into single-frame images.
 
-    Frames are returned in input order, and within each input in frame
-    order.
+    Frames are in input order, and within each input in frame order. Only the
+    headers are read here.
 
     Parameters
     ----------
@@ -76,7 +123,7 @@ def read_input_frames(
 
     Returns
     -------
-    list[nibabel.Nifti1Image]
+    FrameSeries
         One image per frame: 3D ``(X, Y, Z)`` for maps and 4D
         ``(X, Y, Z, 3)`` for fields. Split frames keep the affine and header
         of the image they came from.
@@ -87,52 +134,59 @@ def read_input_frames(
         If an input does not have one of the accepted shapes for
         ``from_type``.
     """
-    frames: list[nib.Nifti1Image] = []
-    for idx, p in enumerate(inputs):
-        img = ensure_image(p)
-        label = str(p) if not isinstance(p, nib.Nifti1Image) else f"input #{idx}"
+    getters: list[Callable[[], nib.Nifti1Image]] = []
+    files: list[Path] = []
+
+    def read(img: nib.Nifti1Image, index: tuple[Any, ...]) -> nib.Nifti1Image:
+        data = np.asarray(_read_slice(img.dataobj, index))
+        return nib.Nifti1Image(data, img.affine, img.header)
+
+    for idx, source in enumerate(inputs):
+        img = ensure_image(source)
+        label = (
+            str(source) if not isinstance(source, nib.Nifti1Image) else f"input #{idx}"
+        )
+        if (filename := img.get_filename()) is not None:
+            files.append(Path(filename))
         if from_type == "map":
-            if img.ndim == 3:
-                frames.append(img)
-            elif img.ndim == 4:
-                for i in range(img.shape[-1]):
-                    fd = np.asarray(_read_slice(img.dataobj, (..., i)))
-                    frames.append(nib.Nifti1Image(fd, img.affine, img.header))
-            else:
+            if img.ndim not in (3, 4):
                 raise ValueError(
                     f"map input must be 3D or 4D; got shape {img.shape} for {label}"
                 )
+            series = img.ndim == 4
         else:  # field
-            if img.ndim == 4 and img.shape[-1] == 3:
-                frames.append(img)
-            elif img.ndim == 5 and img.shape[-1] == 3:
-                # ANTs/AFNI single = (X, Y, Z, 1, 3); series = (X, Y, Z, T, 3)
-                for i in range(img.shape[3]):
-                    fd = np.asarray(_read_slice(img.dataobj, (..., i, slice(None))))
-                    frames.append(nib.Nifti1Image(fd, img.affine, img.header))
-            else:
+            if img.ndim not in (4, 5) or img.shape[-1] != 3:
                 raise ValueError(
                     "field input must be 4D (X,Y,Z,3) or 5D (X,Y,Z,T,3); "
                     f"got shape {img.shape} for {label}"
                 )
-    return frames
+            # ANTs/AFNI single = (X, Y, Z, 1, 3); series = (X, Y, Z, T, 3)
+            series = img.ndim == 5
+        if series:
+            last = () if from_type == "map" else (slice(None),)
+            getters += [
+                partial(read, img, (..., i, *last)) for i in range(img.shape[3])
+            ]
+        else:
+            # opened again when it is needed: an open compressed file has a
+            # buffer of several MB, and there can be one file per frame
+            getters.append(partial(ensure_image, source))
+    return FrameSeries(len(getters), lambda i: getters[i](), files)
 
 
-def select_frame(
-    frames: list[nib.Nifti1Image], frame: int | None
-) -> list[nib.Nifti1Image]:
+def select_frame(frames: FrameSeries, frame: int | None) -> FrameSeries:
     """Keep a single frame, or all of them.
 
     Parameters
     ----------
-    frames : list[nibabel.Nifti1Image]
+    frames : FrameSeries
         One image per frame.
     frame : int or None
         Index of the frame to keep. None keeps every frame.
 
     Returns
     -------
-    list[nibabel.Nifti1Image]
+    FrameSeries
         The selected frame, or ``frames`` itself.
 
     Raises
@@ -146,7 +200,7 @@ def select_frame(
         raise ValueError(
             f"frame {frame} is out of range; input has {len(frames)} frame(s)"
         )
-    return [frames[frame]]
+    return FrameSeries(1, lambda _i: frames[frame], frames.files)
 
 
 def frame_to_itk_field(
@@ -184,43 +238,16 @@ def frame_to_itk_field(
     return convert_warp(img, in_type=in_format, out_type="itk")
 
 
-def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
-    """Stack 3D scalar frames into a 4D ``(X, Y, Z, T)`` series.
-
-    Used for both 1-channel displacement maps and scalar Jacobian
-    determinants.
-
-    Parameters
-    ----------
-    frames : list[nibabel.Nifti1Image]
-        Non-empty list of 3D images with identical shapes.
-
-    Returns
-    -------
-    nibabel.Nifti1Image
-        4D float32 image with the frames stacked along the last axis, using
-        the affine and a copy of the header of the first frame with its
-        intent code set to none.
-    """
-    # The frame headers may have inherited a vector intent code from an
-    # upstream field operation; clear it so downstream tools don't misread the
-    # bundled scalar series as a field.
-    data = np.stack([f.get_fdata() for f in frames], axis=-1).astype(np.float32)
-    header = frames[0].header.copy()
-    header.set_intent("none", (), "")
-    out = nib.Nifti1Image(data, frames[0].affine, header)
-    _store_as_float(out)
-    return out
-
-
-def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
+def bundle_frames_to_field_series(
+    frames: FrameSeries | Sequence[nib.Nifti1Image],
+) -> nib.Nifti1Image:
     """Stack displacement-field frames into a 5D ``(X, Y, Z, T, 3)`` series.
 
     Parameters
     ----------
-    frames : list[nibabel.Nifti1Image]
-        Non-empty list of field frames with identical shapes, each
-        ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+    frames : FrameSeries or Sequence[nibabel.Nifti1Image]
+        At least one field frame, all of the same shape, ``(X, Y, Z, 3)`` or
+        ``(X, Y, Z, 1, 3)``. Only one at a time is held in memory.
 
     Returns
     -------
@@ -228,39 +255,102 @@ def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Im
         5D float32 image with the frames stacked along axis 3, using the
         affine and header of the first frame with its intent code set to
         vector.
+
+    Raises
+    ------
+    ValueError
+        If the frames differ in shape.
     """
-    arrs: list[np.ndarray] = []
-    for f in frames:
-        a = f.get_fdata()
-        if a.ndim == 5 and a.shape[3] == 1:
-            a = a[..., 0, :]
-        arrs.append(a)
-    data = np.stack(arrs, axis=-2).astype(np.float32)
-    out = nib.Nifti1Image(data, frames[0].affine, frames[0].header)
+
+    def vectors(frame: nib.Nifti1Image) -> npt.NDArray[Any]:
+        data = np.asarray(frame.dataobj)
+        return data[..., 0, :] if data.ndim == 5 and data.shape[3] == 1 else data
+
+    remaining = iter(frames)
+    first = next(remaining)
+    x, y, z, _ = shape = vectors(first).shape
+    # Held as a whole: a NIfTI file has all of the first component before the
+    # second, so the frames cannot be appended to it one after the other.
+    data = np.empty((x, y, z, len(frames), 3), dtype=np.float32, order="F")
+    data[:, :, :, 0] = vectors(first)
+    for t, frame in enumerate(remaining, 1):
+        values = vectors(frame)
+        if values.shape != shape:
+            raise ValueError(
+                f"all frames must have the same shape; got {shape} and {values.shape}"
+            )
+        data[:, :, :, t] = values
+    out = nib.Nifti1Image(data, first.affine, first.header)
     out.header.set_intent("vector", (), "")
     _store_as_float(out)
     return out
 
 
+def _write_map_series(
+    frames: FrameSeries | Sequence[nib.Nifti1Image], path: str
+) -> None:
+    """Write 3D frames as a 4D float32 ``(X, Y, Z, T)`` series, one at a time.
+
+    The affine and header are those of the first frame.
+    """
+    remaining = iter(frames)
+    first = next(remaining)
+    writer = FrameWriter(
+        path,
+        (*first.shape, len(frames)),
+        np.asarray(first.affine),
+        _without_intent(first.header),
+        np.float32,
+    )
+    with writer:
+        writer.write(np.asarray(first.dataobj))
+        for frame in remaining:
+            writer.write(np.asarray(frame.dataobj))
+
+
+def _without_intent(header: nib.Nifti1Header) -> nib.Nifti1Header:
+    """Return a copy of a header with its intent code set to none.
+
+    Maps may have inherited a vector intent from an upstream field operation,
+    and other tools would misread them as a field.
+    """
+    header = header.copy()
+    header.set_intent("none", (), "")
+    return header
+
+
+def _overwrites_input(
+    frames: FrameSeries | Sequence[nib.Nifti1Image],
+    out_paths: Sequence[PathLike[str] | str],
+) -> bool:
+    """Return whether an output path is a file that ``frames`` are read from."""
+    if not isinstance(frames, FrameSeries):
+        return False
+    inputs = {file.resolve() for file in frames.files}
+    return any(Path(path).resolve() in inputs for path in out_paths)
+
+
 def write_output(
-    frames: list[nib.Nifti1Image],
-    out_paths: list[str] | list[PathLike[str]],
+    frames: FrameSeries | Sequence[nib.Nifti1Image],
+    out_paths: Sequence[PathLike[str] | str],
     out_type: str,
 ) -> None:
     """Write frames either bundled into one file or as one file per frame.
 
     If a single output path is given for more than one frame, the frames are
-    bundled into one series (see :func:`bundle_frames_to_3d_series` and
-    :func:`bundle_frames_to_field_series`). If the number of output paths
-    equals the number of frames, frame ``i`` is written to ``out_paths[i]``;
-    per-frame map outputs have their header intent code set to none. Everything
-    is saved as floating point.
+    bundled into one series. If the number of output paths equals the number of
+    frames, frame ``i`` is written to ``out_paths[i]``. Maps have their header
+    intent code set to none. Everything is saved as floating point.
+
+    Each frame is read once and let go when it is written, except that a series
+    of fields is put together in memory, and that everything is read before
+    anything is written if a frame's file replaces an input.
 
     Parameters
     ----------
-    frames : list[nibabel.Nifti1Image]
+    frames : FrameSeries or Sequence[nibabel.Nifti1Image]
         Images to write, one per frame.
-    out_paths : list[str] or list[os.PathLike[str]]
+    out_paths : Sequence[os.PathLike[str] or str]
         Output file paths: either one path, or one path per frame.
     out_type : str
         Output type: ``"map"`` for scalar outputs (1-channel displacement
@@ -270,33 +360,32 @@ def write_output(
     Raises
     ------
     ValueError
-        If the number of output paths is neither 1 nor the number of frames.
+        If the number of output paths is neither 1 nor the number of frames, or
+        if the frames of a series differ in shape.
     """
-    n = len(frames)
-    n_out = len(out_paths)
-    if n_out == 1 and n > 1:
-        bundled = (
-            bundle_frames_to_3d_series(frames)
-            if out_type == "map"
-            else bundle_frames_to_field_series(frames)
-        )
-        bundled.to_filename(str(out_paths[0]))
-    elif n_out == n:
-        for path, img in zip(out_paths, frames, strict=True):
-            # Per-frame map outputs may carry a vector intent inherited from an
-            # upstream field operation — drop it so downstream tools don't
-            # misread the file as a field.
-            if out_type == "map":
-                header = img.header.copy()
-                header.set_intent("none", (), "")
-                img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, header)
-            else:
-                # a copy: the frame may be the caller's own image
-                img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
-            _store_as_float(img)
-            img.to_filename(str(path))
-    else:
+    n, n_out = len(frames), len(out_paths)
+    if n_out != n and not (n_out == 1 and n > 1):
         raise ValueError(
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
+    if n_out == 1 and n > 1:
+        if out_type == "map":
+            _write_map_series(frames, str(out_paths[0]))
+        else:
+            bundle_frames_to_field_series(frames).to_filename(str(out_paths[0]))
+        return
+
+    if _overwrites_input(frames, out_paths):
+        # copies: an uncompressed file is mapped into memory, and
+        # the data of a mapped file is gone once the file is opened for writing
+        frames = [
+            nib.Nifti1Image(np.asarray(img.dataobj).copy(), img.affine, img.header)
+            for img in frames
+        ]
+    for path, img in zip(out_paths, frames, strict=True):
+        header = _without_intent(img.header) if out_type == "map" else img.header
+        # a copy: the frame may be the caller's own image
+        img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, header)
+        _store_as_float(img)
+        img.to_filename(str(path))

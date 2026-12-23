@@ -125,7 +125,7 @@ def field_maps_to_displacement_maps(
     voxel_size = _signed_pe_voxel_size(field_maps, phase_encoding_direction)
 
     # convert field maps to displacement maps
-    data = field_maps.get_fdata()
+    data = field_maps.get_fdata(caching="unchanged")
 
     new_data = data * total_readout_time * voxel_size
 
@@ -166,7 +166,7 @@ def displacement_maps_to_field_maps(
     voxel_size = _signed_pe_voxel_size(displacement_maps, phase_encoding_direction)
 
     # convert displacement maps to field maps
-    data = displacement_maps.get_fdata()
+    data = displacement_maps.get_fdata(caching="unchanged")
     new_data = data / (total_readout_time * voxel_size)
     if flip_sign:
         new_data *= -1

@@ -322,7 +322,7 @@ def _convert_components(
     if np.abs(matrix - rounded).max() < 1e-6:
         matrix = rounded
 
-    data = np.asarray(warp.get_fdata())
+    data = np.asarray(warp.get_fdata(caching="unchanged"))
     # drop only the singleton frame axis of a 5D warp, so a spatial axis of
     # size 1 (a single-slice image) is kept
     if data.ndim == 5:
@@ -485,7 +485,7 @@ def displacement_field_to_map(
     reorient_sign = float(to_canonical_arr[axis_code, 1])
     map_field_sign = _MAP_FIELD_SIGN
 
-    data = field_ras.get_fdata()
+    data = field_ras.get_fdata(caching="unchanged")
     map_data = data[..., ras_axis_code] * (reorient_sign * map_field_sign)
     # Drop the vector intent so downstream tools don't misread the 1-channel
     # result as a field.

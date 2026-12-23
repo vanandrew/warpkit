@@ -134,15 +134,16 @@ def compute_jacobian(
         f"{count_of(len(frames), 'frames')}: {from_type}({in_fmt_label}) -> jacobian"
     )
 
-    jacobians: list[nib.Nifti1Image] = []
-    with Stage("Computing Jacobians", len(frames)) as stage:
-        for img in frames:
-            field_itk = frame_to_itk_field(img, from_type, from_format, axis)
-            jacobians.append(compute_jacobian_determinant(field_itk))
-            stage.step()
-
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
-    write_output(jacobians, [str(p) for p in out_paths_resolved], "map")
+    with Stage("Computing Jacobians", len(frames)) as stage:
+
+        def jacobian(img: nib.Nifti1Image) -> nib.Nifti1Image:
+            field_itk = frame_to_itk_field(img, from_type, from_format, axis)
+            result = compute_jacobian_determinant(field_itk)
+            stage.step()
+            return result
+
+        write_output(frames.map(jacobian), out_paths_resolved, "map")
     for path in out_paths_resolved:
         logger.info("Saved %s", path)
     return ComputeJacobianResult(output=out_paths_resolved)

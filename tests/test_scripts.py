@@ -1812,11 +1812,12 @@ def _vector_intent_frame(shape=(4, 4, 4)) -> nib.Nifti1Image:
     return img
 
 
-def test_bundle_frames_to_3d_series_clears_vector_intent():
-    from warpkit.scripts._warp_io import bundle_frames_to_3d_series
+def test_write_output_map_series_clears_vector_intent(tmp_path):
+    from warpkit.scripts._warp_io import write_output
 
-    frames = [_vector_intent_frame() for _ in range(3)]
-    bundled = bundle_frames_to_3d_series(frames)
+    path = str(tmp_path / "series.nii")
+    write_output([_vector_intent_frame() for _ in range(3)], [path], "map")
+    bundled = _load(path)
     assert bundled.shape == (4, 4, 4, 3)
     assert bundled.header.get_intent()[0] != "vector"
 

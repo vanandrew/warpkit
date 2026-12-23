@@ -33,12 +33,12 @@ from ._core import (
 )
 from ._dataobj import _read_slice, _zero_non_finite
 from ._inputs import (
+    _as_series,
     _check_echo_times,
     _check_frames,
     _decompressed_inputs,
     _require_affines,
     _same_affine,
-    _select_frames,
 )
 from ._masks import (
     _binary_dilation,
@@ -560,11 +560,15 @@ def _unwrap_frames(
     if len(phase[0].shape) == 3:
         # convert data to 4D
         phase = [
-            nib.Nifti1Image(p.get_fdata()[..., np.newaxis], p.affine, p.header)
+            nib.Nifti1Image(
+                p.get_fdata(caching="unchanged")[..., np.newaxis], p.affine, p.header
+            )
             for p in phase
         ]
         mag = [
-            nib.Nifti1Image(m.get_fdata()[..., np.newaxis], m.affine, m.header)
+            nib.Nifti1Image(
+                m.get_fdata(caching="unchanged")[..., np.newaxis], m.affine, m.header
+            )
             for m in mag
         ]
         if frames is None:
@@ -604,15 +608,10 @@ def _unwrap_frames(
     echoes = [np.zeros(shape, dtype=np.float32, order="F") for _ in tes]
     new_masks = np.zeros(shape, dtype=np.int8, order="F")
 
-    # allocate mask if needed
+    # with no mask, every voxel is unwrapped (automasking ignores the mask)
     if not mask:
         mask = SimpleNamespace()
-        if (
-            automask
-        ):  # if we are automasking use a fake array that plays nice with the logic
-            mask.dataobj = np.ones((1, 1, 1, phase[0].shape[-1]))
-        else:
-            mask.dataobj = np.ones(phase[0].shape)
+        mask.dataobj = np.broadcast_to(np.True_, phase[0].shape)
 
     # frames with NaN or infinite values, to warn about once
     non_finite: list[int] = []
@@ -922,6 +921,35 @@ def compute_field_maps(
         ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
         is negative.
     """
+    return _fit_unwrapped(
+        unwrapped,
+        masks,
+        mag,
+        tes,
+        border_filt,
+        svd_filt,
+        filtering,
+        border_fwhm,
+        mag_frames=None,
+    )
+
+
+def _fit_unwrapped(
+    unwrapped: list[nib.Nifti1Image],
+    masks: nib.Nifti1Image,
+    mag: list[nib.Nifti1Image],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+    border_filt: tuple[int, int],
+    svd_filt: int,
+    filtering: bool,
+    border_fwhm: float,
+    mag_frames: list[int] | None,
+) -> nib.Nifti1Image:
+    """Do the work of :func:`compute_field_maps`.
+
+    ``mag_frames`` says which frame of ``mag`` belongs to each frame of
+    ``unwrapped``; None stands for the same one.
+    """
     _check_filter_settings(border_filt, svd_filt, border_fwhm)
     if len(unwrapped) != len(mag) or len(unwrapped) != len(tes):
         raise ValueError(
@@ -948,7 +976,8 @@ def compute_field_maps(
 
     def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
         frame = np.stack([echo[..., t] for echo in echoes], axis=-1)
-        return compute_field_map(frame, mag, len(tes), tes_mat, t)
+        mag_frame = t if mag_frames is None else mag_frames[t]
+        return compute_field_map(frame, mag, len(tes), tes_mat, mag_frame)
 
     _fill_field_maps(field_maps, fit_frame)
     # read from a file, they are not needed again: make room for the filters
@@ -1196,17 +1225,14 @@ def unwrap_and_compute_field_maps(
             debug=debug,
             phase_in_radians=phase_in_radians,
         )
-        # compute_field_maps pairs output frame i with magnitude frame i, so
-        # give it the magnitude frames that were unwrapped (as 4D, for 3D
-        # input) rather than the full input series.
-        return compute_field_maps(
+        return _fit_unwrapped(
             unwrapped_imgs,
             masks_img,
-            _select_frames(mag, frames),
+            _as_series(mag),
             tes,
-            border_filt=border_filt,
-            svd_filt=svd_filt,
-            n_cpus=n_cpus,
-            filtering="filtering" not in debug.skip,
-            border_fwhm=border_fwhm,
+            border_filt,
+            svd_filt,
+            "filtering" not in debug.skip,
+            border_fwhm,
+            mag_frames=frames,
         )
