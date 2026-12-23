@@ -158,7 +158,7 @@ def main():
     status 2).
     """
     parser = argparse.ArgumentParser(
-        description="Multi-Echo DIstortion Correction", epilog=f"{epilog}"
+        description="Multi-Echo DIstortion Correction", epilog=epilog
     )
     add_version_arg(parser)
     parser.add_argument("--magnitude", nargs="+", required=True, help="Magnitude data")

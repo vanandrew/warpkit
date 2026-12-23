@@ -3,7 +3,7 @@
 Provides builders for options that are defined identically in several
 ``wk-*`` scripts: ``--version``, ``-n/--n-cpus``, the EPI
 ``--total-readout-time`` / ``--phase-encoding-direction`` pair, and the
-``--debug`` family.
+``--debug`` family. Also words errors about ``--frame`` for the command line.
 """
 
 # Args whose help text is worded per script (``--magnitude``, ``--metadata``,
@@ -153,3 +153,19 @@ def debug_from_args(args: argparse.Namespace, stages: Sequence[str]) -> DebugOpt
     else:
         skip = stages if args.debug else ()
     return DebugOptions(directory=args.debug_dir or ".", save=save, skip=skip)
+
+
+def name_frame_flag(message: str) -> str:
+    """Name the ``--frame`` flag in an error that starts with ``frame``.
+
+    Parameters
+    ----------
+    message : str
+        Error message of a Python entry point.
+
+    Returns
+    -------
+    str
+        The message, worded for the command line.
+    """
+    return f"--{message}" if message.startswith("frame ") else message

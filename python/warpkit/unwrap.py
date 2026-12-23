@@ -29,7 +29,12 @@ from ._core import (
     sum_frames,
     temporal_consistency,
 )
-from ._inputs import _decompressed_inputs, _select_frames
+from ._inputs import (
+    _decompressed_inputs,
+    _require_affines,
+    _same_affine,
+    _select_frames,
+)
 from ._masks import (
     _binary_dilation,
     _binary_erosion,
@@ -60,7 +65,7 @@ def unwrap_phase(
     """Unwrap the phase of a single frame of multi-echo EPI data.
 
     The per-voxel phase offset is estimated from the first two echoes with
-    :func:`mcpc_3d_s` and subtracted from every echo. All echoes are then
+    MCPC-3D-S and subtracted from every echo. All echoes are then
     unwrapped jointly with ROMEO, and each echo after the first is shifted by
     the global multiple of 2*pi (see :func:`compute_offset`) that best matches
     a magnitude-weighted linear fit through the preceding echoes, evaluated
@@ -500,23 +505,17 @@ def unwrap_phases(
     tes = cast(npt.NDArray[np.float32], np.array(tes))
 
     # make sure affines/shapes are all correct
-    for img in (*phase, *mag):
-        if img.affine is None:
-            raise ValueError("All input images must have a non-None affine.")
+    _require_affines((*phase, *mag))
     for p1, m1 in zip(phase, mag, strict=True):
-        p1_aff = cast(np.ndarray, p1.affine)
-        m1_aff = cast(np.ndarray, m1.affine)
         for p2, m2 in zip(phase, mag, strict=True):
-            p2_aff = cast(np.ndarray, p2.affine)
-            m2_aff = cast(np.ndarray, m2.affine)
             if not (
-                np.allclose(p1_aff, p2_aff, rtol=1e-3, atol=1e-3)
+                _same_affine(p1, p2)
                 and np.allclose(p1.shape, p2.shape, rtol=1e-3, atol=1e-3)
-                and np.allclose(m1_aff, m2_aff, rtol=1e-3, atol=1e-3)
+                and _same_affine(m1, m2)
                 and np.allclose(m1.shape, m2.shape, rtol=1e-3, atol=1e-3)
-                and np.allclose(p1_aff, m1_aff, rtol=1e-3, atol=1e-3)
+                and _same_affine(p1, m1)
                 and np.allclose(p1.shape, m1.shape, rtol=1e-3, atol=1e-3)
-                and np.allclose(p2_aff, m2_aff, rtol=1e-3, atol=1e-3)
+                and _same_affine(p2, m2)
                 and np.allclose(p2.shape, m2.shape, rtol=1e-3, atol=1e-3)
             ):
                 raise ValueError("Affines/Shapes of images do not all match.")

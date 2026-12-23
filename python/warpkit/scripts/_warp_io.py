@@ -2,9 +2,10 @@
 
 ``wk-convert-warp`` and ``wk-compute-jacobian`` accept one or more input files
 of displacement maps or displacement fields, and write either one bundled
-output file or one file per frame. This module provides the frame splitting,
-bundling and writing helpers they share. Validation errors are raised as
-:class:`ValueError`.
+output file or one file per frame; ``wk-convert-fieldmap`` does the same with
+field maps. This module provides the argument checks and the frame splitting,
+selection, conversion, bundling and writing helpers they share. Validation
+errors are raised as :class:`ValueError`.
 """
 
 # The CLI shims catch ``ValueError`` and forward it to ``parser.error`` so the
@@ -13,16 +14,42 @@ bundling and writing helpers they share. Validation errors are raised as
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from os import PathLike
 from typing import cast
 
 import nibabel as nib
 import numpy as np
 
-from warpkit._warp_formats import _store_as_float
+from warpkit._warp_formats import (
+    _store_as_float,
+    convert_warp,
+    displacement_map_to_field,
+)
 
 from ._metadata import ensure_image
+
+
+def check_choice(name: str, value: str, choices: Iterable[str]) -> None:
+    """Check that an argument has one of its accepted values.
+
+    Parameters
+    ----------
+    name : str
+        Name of the argument, for the error message.
+    value : str
+        Value given.
+    choices : Iterable[str]
+        Accepted values.
+
+    Raises
+    ------
+    ValueError
+        If ``value`` is not in ``choices``.
+    """
+    accepted = tuple(choices)
+    if value not in accepted:
+        raise ValueError(f"{name} must be one of {accepted}; got {value!r}")
 
 
 def read_input_frames(
@@ -89,6 +116,72 @@ def read_input_frames(
                     f"got shape {img.shape} for {label}"
                 )
     return frames
+
+
+def select_frame(
+    frames: list[nib.Nifti1Image], frame: int | None
+) -> list[nib.Nifti1Image]:
+    """Keep a single frame, or all of them.
+
+    Parameters
+    ----------
+    frames : list[nibabel.Nifti1Image]
+        One image per frame.
+    frame : int or None
+        Index of the frame to keep. None keeps every frame.
+
+    Returns
+    -------
+    list[nibabel.Nifti1Image]
+        The selected frame, or ``frames`` itself.
+
+    Raises
+    ------
+    ValueError
+        If ``frame`` is negative or beyond the last frame.
+    """
+    if frame is None:
+        return frames
+    if frame < 0 or frame >= len(frames):
+        raise ValueError(
+            f"frame {frame} is out of range; input has {len(frames)} frame(s)"
+        )
+    return [frames[frame]]
+
+
+def frame_to_itk_field(
+    img: nib.Nifti1Image,
+    in_type: str,
+    in_format: str,
+    axis: str | None,
+) -> nib.Nifti1Image:
+    """Convert a single displacement frame to an ITK-format displacement field.
+
+    Parameters
+    ----------
+    img : nib.Nifti1Image
+        Single-frame displacement map (3D) or field (4D ``(X, Y, Z, 3)``).
+    in_type : str
+        Type of ``img``: ``"map"`` or ``"field"``.
+    in_format : str
+        Convention of ``img`` when it is a field: ``"itk"``, ``"fsl"``,
+        ``"ants"`` or ``"afni"``.
+    axis : str or None
+        Axis the map is along (a key of :data:`warpkit.utilities.AXIS_MAP`).
+        Required when ``in_type`` is ``"map"``.
+
+    Returns
+    -------
+    nib.Nifti1Image
+        ITK-format 3-channel displacement field. An ITK-format field input is
+        returned unchanged.
+    """
+    if in_type == "map":
+        assert axis is not None
+        return displacement_map_to_field(img, axis=axis, format="itk", frame=0)
+    if in_format == "itk":
+        return img
+    return cast(nib.Nifti1Image, convert_warp(img, in_type=in_format, out_type="itk"))
 
 
 def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:

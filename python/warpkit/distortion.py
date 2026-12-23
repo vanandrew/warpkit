@@ -4,12 +4,10 @@ Provides :func:`medic`, which computes framewise B0 field maps and
 displacement maps from multi-echo phase and magnitude images.
 """
 
-from typing import cast
-
 import nibabel as nib
-import numpy as np
 
 from warpkit._fieldmaps import _validate_acquisition
+from warpkit._inputs import _require_affines, _same_affine
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
 from warpkit.utilities import reconstruct_displacement_and_field_maps
@@ -128,28 +126,18 @@ def medic(
     _validate_acquisition(phase_encoding_direction, total_readout_time)
 
     # make sure affines/shapes are all correct
-    for img in (*phase, *mag):
-        if img.affine is None:
-            raise ValueError("All input images must have a non-None affine.")
-    for p1, m1 in zip(phase, mag, strict=True):
-        p1_aff = cast(np.ndarray, p1.affine)
-        m1_aff = cast(np.ndarray, m1.affine)
-        for p2, m2 in zip(phase, mag, strict=True):
-            p2_aff = cast(np.ndarray, p2.affine)
-            m2_aff = cast(np.ndarray, m2.affine)
+    _require_affines((*phase, *mag))
+    for i, (p1, m1) in enumerate(zip(phase, mag, strict=True), 1):
+        for j, (p2, m2) in enumerate(zip(phase, mag, strict=True), 1):
             if not (
-                np.allclose(p1_aff, p2_aff, rtol=1e-3, atol=1e-3)
-                and np.allclose(m1_aff, m2_aff, rtol=1e-3, atol=1e-3)
+                _same_affine(p1, p2)
+                and _same_affine(m1, m2)
                 and p1.shape == p2.shape
                 and m1.shape == m2.shape
             ):
-                print(p1_aff, p2_aff)
-                print(p1_aff - p2_aff)
-                print(p1.shape, p2.shape)
-                print(m1_aff, m2_aff)
-                print(m1_aff - m2_aff)
-                print(m1.shape, m2.shape)
-                raise ValueError("Affines and shapes must match")
+                raise ValueError(
+                    f"Affines and shapes must match; echoes {i} and {j} differ"
+                )
 
     # unwrap phase and compute field maps
     try:

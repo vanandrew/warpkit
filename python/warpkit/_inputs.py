@@ -1,4 +1,4 @@
-"""Prepare the input images of MEDIC: frame selection and decompression."""
+"""Prepare the input images of MEDIC: checks, frame selection, decompression."""
 
 import gzip
 import logging
@@ -13,6 +13,19 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 from nibabel.arrayproxy import ArrayProxy
+
+
+def _require_affines(imgs: Sequence[nib.Nifti1Image]) -> None:
+    """Raise a :class:`ValueError` if an image has no affine."""
+    if any(img.affine is None for img in imgs):
+        raise ValueError("All input images must have a non-None affine.")
+
+
+def _same_affine(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
+    """Return whether two images have the same affine, to within 1e-3."""
+    return np.allclose(
+        cast(np.ndarray, a.affine), cast(np.ndarray, b.affine), rtol=1e-3, atol=1e-3
+    )
 
 
 def _select_frames(

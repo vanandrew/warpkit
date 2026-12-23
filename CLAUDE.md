@@ -38,11 +38,27 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   `wk-convert-warp`, `wk-convert-fieldmap`, `wk-compute-jacobian`. Adding a
   new CLI means adding a new file under `python/warpkit/scripts/` *and* a new
   line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
-  used by the `wk-convert-*` and `wk-compute-jacobian` scripts live in
+  and argument checks used by the `wk-convert-*`, `wk-compute-jacobian` and
+  `wk-apply-warp` scripts live in
   `python/warpkit/scripts/_warp_io.py` (private; not a CLI). `wk-apply-warp`
   reads, resamples and writes one frame at a time through `_frame_writer.py`:
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
   both of which read (and may cache) the whole series.
+- `python/warpkit/utilities.py` is only the public door to the helpers, which
+  live by subject in private modules: `_masks.py` (brain masks, morphology),
+  `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions),
+  `_warp_kernels.py` (inversion, composition, resampling, Jacobian) and
+  `_fieldmaps.py` (Hz to mm and back). A new public helper needs a line in
+  its `__all__`. Inside the package, import private names from the module that
+  defines them.
+- `python/warpkit/unwrap.py` — the MEDIC steps up to the native field maps.
+  Its parts are `_phase_offset.py` (MCPC-3D-S and branch selection),
+  `_svd_filter.py` and `_inputs.py` (affine checks, frame selection,
+  decompression). Frames run on threads (`concurrency.run_executor`).
+- `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
+  save, where, and which stages to skip), passed down as an argument; there is
+  no global debug state. `debug=True` and `--debug` are shorthands. Saving
+  must never change the results; only skipping a stage may.
 - `python/warpkit/transforms.py` — `read_affines`, for affine files from AFNI,
   FSL and ANTs/ITK. The tools are the reference for these conventions:
   `tests/data/affines/` holds files they wrote and a record of where they
@@ -92,7 +108,7 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   scikit-image calls behind every frame's brain mask. Results are sets of
   voxels, so they equal scipy's and skimage's exactly; the one choice, the
   winner among equally large components, follows skimage's C-order
-  labelling. `warpkit.utilities` dispatches to them for 3D masks with a
+  labelling. `python/warpkit/_masks.py` dispatches to them for 3D masks with a
   `generate_binary_structure(3, c)` structure and falls back to scipy
   otherwise.
 - `src/fieldmap.rs` — the per-frame field-map fit and temporal-consistency

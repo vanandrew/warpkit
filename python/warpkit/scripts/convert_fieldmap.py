@@ -27,8 +27,8 @@ from warpkit.utilities import (
 )
 
 from . import epilog
-from ._cli import add_version_arg
-from ._warp_io import read_input_frames, write_output
+from ._cli import add_version_arg, name_frame_flag
+from ._warp_io import check_choice, read_input_frames, select_frame, write_output
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,19 +134,9 @@ def convert_fieldmap(
         raise ValueError(
             f"to_type must be 'map', 'field' or 'fieldmap'; got {to_type!r}"
         )
-    if phase_encoding_direction not in PE_DIRECTIONS:
-        raise ValueError(
-            f"phase_encoding_direction must be one of {PE_DIRECTIONS}; "
-            f"got {phase_encoding_direction!r}"
-        )
-    if from_format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"from_format must be one of {tuple(WARP_ITK_FLIPS)}; got {from_format!r}"
-        )
-    if to_format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"to_format must be one of {tuple(WARP_ITK_FLIPS)}; got {to_format!r}"
-        )
+    check_choice("phase_encoding_direction", phase_encoding_direction, PE_DIRECTIONS)
+    check_choice("from_format", from_format, WARP_ITK_FLIPS)
+    check_choice("to_format", to_format, WARP_ITK_FLIPS)
 
     if from_type == to_type:
         raise ValueError(
@@ -165,14 +155,7 @@ def convert_fieldmap(
     # _warp_io.read_input_frames knows about map/field only; remap "fieldmap"
     # to "map" since on disk a Hz field map is shaped like a 1-channel map.
     from_io = "map" if from_type == "fieldmap" else from_type
-    frames = read_input_frames(list(input), from_io)
-
-    if frame is not None:
-        if frame < 0 or frame >= len(frames):
-            raise ValueError(
-                f"frame {frame} is out of range; input has {len(frames)} frame(s)"
-            )
-        frames = [frames[frame]]
+    frames = select_frame(read_input_frames(list(input), from_io), frame)
 
     print(
         f"wk-convert-fieldmap: {len(frames)} frame(s); "
@@ -241,7 +224,7 @@ def main():
             "input frame (bundled into a single file if given one --output, "
             "or one per frame if given N)."
         ),
-        epilog=f"{epilog} 04/25/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument(
@@ -345,5 +328,4 @@ def main():
         msg = msg.replace("to_type=", "--to=")
         msg = msg.replace("convert_fieldmap converts", "wk-convert-fieldmap converts")
         msg = msg.replace("Use convert_warp", "Use wk-convert-warp")
-        msg = msg.replace("frame ", "--frame ", 1) if msg.startswith("frame ") else msg
-        parser.error(msg)
+        parser.error(name_frame_flag(msg))

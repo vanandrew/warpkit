@@ -182,7 +182,7 @@ def main():
             "automask. Pair with `wk-compute-fieldmap` to obtain a "
             "native-space B0 field map."
         ),
-        epilog=f"{epilog} 04/24/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument("--magnitude", nargs="+", required=True, help="Magnitude data")
