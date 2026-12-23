@@ -1,6 +1,10 @@
 """``wk-apply-warp`` holds a few frames at a time, never the whole series."""
 
+import bz2
+import gzip
 import tracemalloc
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import nibabel as nib
@@ -75,6 +79,47 @@ def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_p
     written, expected = _load(path), _load(tmp_path / f"whole{extension}")
     assert_array_equal(np.asarray(written.dataobj), np.asarray(expected.dataobj))
     assert written.header == expected.header
+
+
+@pytest.mark.parametrize("shape", [(5, 4, 3), (5, 4, 3, 1), (40, 30, 20, 7)])
+def test_gzipped_file_is_one_valid_stream(shape, tmp_path):
+    """Frames compressed on other threads, in any order, are written in order."""
+    data = np.random.default_rng(0).normal(size=shape).astype(np.float32)
+    data[2:4] = 0
+    header = nib.Nifti1Image(data, AFFINE).header
+    frames = [data[..., i] for i in range(shape[3])] if len(shape) > 3 else [data]
+    files = []
+    for name in ("out.nii", "out.nii.gz"):
+        with (
+            FrameWriter(tmp_path / name, shape, AFFINE, header, np.float32) as writer,
+            ThreadPoolExecutor(4) as pool,
+        ):
+            encoded = list(pool.map(writer.encode, frames[::-1]))[::-1]
+            for i, frame in enumerate(encoded):
+                # arrays can be mixed in
+                writer.write(frames[i] if i == 1 else frame)
+        files.append((tmp_path / name).read_bytes())
+    plain, gzipped = files
+    # a decompressor for a single stream checks the checksum and size at its end
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    assert stream.decompress(gzipped) == plain
+    assert stream.eof
+    assert stream.unused_data == b""
+    assert gzip.decompress(gzipped) == plain
+    loaded = _load(tmp_path / "out.nii.gz")
+    for i in reversed(range(len(frames))):
+        index = (..., i) if len(shape) > 3 else ...
+        assert_array_equal(np.asarray(loaded.dataobj[index]), frames[i])
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+def test_compressed_output_holds_the_same_data(n_cpus, tmp_path):
+    outputs = [tmp_path / "out.nii", tmp_path / "out.nii.gz", tmp_path / "out.nii.bz2"]
+    for output in outputs:
+        _apply(_bold(9), [_maps(9)], output, n_cpus=n_cpus)
+    plain, gzipped, bzipped = (path.read_bytes() for path in outputs)
+    assert gzip.decompress(gzipped) == plain
+    assert bz2.decompress(bzipped) == plain
 
 
 def test_writer_keeps_header_extensions(tmp_path):

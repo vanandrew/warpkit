@@ -52,7 +52,9 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   a float64 copy stays on the image. `wk-apply-warp` resamples
   several frames at a time and writes them in order through `_frame_writer.py`
   (`run_executor(in_order=True)`, at most two frames per CPU in memory). A call
-  handles frame `i` of every input, with one displacement field for all. Read
+  handles frame `i` of every input, with one displacement field for all, and also
+  encodes it (`FrameWriter.encode`): compressing a `.nii.gz` takes longer than
+  resampling, so it must not be left to the thread that writes. Read
   frames through `_dataobj.FrameReader`: threads share it, and it decompresses a
   `.nii.gz` once from start to end with `gzip`, which takes less than half the
   time of the `indexed_gzip` that nibabel uses. Slice the frame out of `dataobj`

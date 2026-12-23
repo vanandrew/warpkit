@@ -15,11 +15,9 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import Any
 
 import nibabel as nib
 import numpy as np
-import numpy.typing as npt
 
 from warpkit._dataobj import FrameReader, _read_slice
 from warpkit._progress import Stage
@@ -35,7 +33,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import add_n_cpus_arg, add_verbose_arg, add_version_arg, start_logging
-from ._frame_writer import FrameWriter
+from ._frame_writer import EncodedFrame, FrameWriter
 from ._metadata import ensure_image, ensure_images
 from ._transform_chain import (
     ImageSource,
@@ -79,7 +77,6 @@ class _Job:
     input_grid: _RasGrid
     output_grid: _RasGrid
     writer: FrameWriter
-    dtype: np.dtype[Any]
 
 
 def _prepare(
@@ -122,7 +119,6 @@ def _prepare(
         _ras_grid(input_img),
         _ras_grid(grid_img),
         writer,
-        dtype,
     )
 
 
@@ -322,29 +318,27 @@ def apply_warp(
         for img, path in zip(input_imgs, output_paths, strict=True)
     ]
 
-    def resample(i: int) -> list[npt.NDArray[Any]]:
-        """Return frame ``i`` of every image."""
+    def resample(i: int) -> list[EncodedFrame]:
+        """Return frame ``i`` of every image, ready to be written."""
         field = get_transform(i if n_transform > 1 else 0)
-        return [
-            # in the output's data type, so that waiting frames take less memory
-            _apply_orientation(
-                _resample_frame(
-                    job.output_grid,
-                    job.frames.read(i),
-                    job.input_grid,
-                    field,
-                    interpolation,
-                ).astype(job.dtype, copy=False),
-                job.output_grid.from_ras,
+        encoded: list[EncodedFrame] = []
+        for job in jobs:
+            frame = _resample_frame(
+                job.output_grid,
+                job.frames.read(i),
+                job.input_grid,
+                field,
+                interpolation,
             )
-            for job in jobs
-        ]
+            frame = _apply_orientation(frame, job.output_grid.from_ras)
+            encoded.append(job.writer.encode(frame))
+        return encoded
 
     with ExitStack() as writers, Stage("Resampling", n_input) as stage:
         for job in jobs:
             writers.enter_context(job.writer)
 
-        def write(_i: int, frames: list[npt.NDArray[Any]]) -> None:
+        def write(_i: int, frames: list[EncodedFrame]) -> None:
             for job, frame in zip(jobs, frames, strict=True):
                 job.writer.write(frame)
             stage.step()

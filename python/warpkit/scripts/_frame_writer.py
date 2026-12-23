@@ -3,16 +3,25 @@
 nibabel saves an image from an array that holds all of it. ``wk-apply-warp``
 makes its output frame by frame, and a long run does not fit in memory, so it
 appends each frame to the file as it is finished.
+
+Compressing a ``.nii.gz`` takes far longer than resampling the frames in it, so
+each frame can be compressed on the thread that made it. The pieces add up to one
+ordinary gzip stream: every piece ends on a whole byte and refers to no other.
 """
 
 from __future__ import annotations
 
+import io
+import math
 import os
 import secrets
+import struct
+import zlib
+from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import IO, Any
 
 import nibabel as nib
 import numpy as np
@@ -20,6 +29,65 @@ import numpy.typing as npt
 from nibabel.openers import ImageOpener
 
 from warpkit._dataobj import _data_dtype
+
+# magic number, deflate, no name or time, fastest compression, unknown system
+_GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
+# an empty deflate block marked as the last
+_GZIP_LAST_BLOCK = b"\x03\x00"
+
+
+@dataclass(frozen=True, slots=True)
+class EncodedFrame:
+    """A frame as :class:`FrameWriter` puts it in the file.
+
+    Attributes
+    ----------
+    data : bytes
+        The bytes to write.
+    checksum : int
+        CRC-32 of the uncompressed frame, for a gzipped file.
+    """
+
+    data: bytes
+    checksum: int = 0
+
+
+class _GzipFile:
+    """Write a gzip file from pieces that are already compressed."""
+
+    def __init__(self, file: IO[bytes]) -> None:
+        self._file = file
+        self._checksum = 0
+        self._size = 0
+        file.write(_GZIP_HEADER)
+
+    @staticmethod
+    def compress(data: bytes) -> EncodedFrame:
+        """Compress a piece. Any thread may call this."""
+        level = ImageOpener.default_compresslevel
+        compressor = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+        compressed = compressor.compress(data) + compressor.flush(zlib.Z_SYNC_FLUSH)
+        return EncodedFrame(compressed, zlib.crc32(data))
+
+    def append(self, piece: EncodedFrame, size: int) -> None:
+        """Append a piece that has ``size`` bytes uncompressed."""
+        self._file.write(piece.data)
+        # The checksum of two pieces together, from that of each. The effect of the
+        # first on the result depends only on the size of the second, so zeros
+        # show it: they give this effect XOR their own checksum.
+        zeros = bytes(size)
+        effect = zlib.crc32(zeros, self._checksum) ^ zlib.crc32(zeros)
+        self._checksum = effect ^ piece.checksum
+        self._size += size
+
+    def close(self) -> None:
+        """Write the end of the stream and close the file."""
+        try:
+            size = self._size % 2**32
+            self._file.write(_GZIP_LAST_BLOCK)
+            self._file.write(struct.pack("<II", self._checksum, size))
+        finally:
+            self._file.close()
 
 
 class FrameWriter:
@@ -76,8 +144,15 @@ class FrameWriter:
         self._header.set_slope_inter(1, 0)
         if zoom_t is not None and len(shape) == 4:
             self._header.set_zooms((*self._header.get_zooms()[:3], zoom_t))
+        # get_data_dtype carries the header's byte order
+        self._dtype = _data_dtype(self._header)
+        self._frame_size = math.prod(self._frame_shape) * self._dtype.itemsize
+        self._is_gzip = self.path.suffix.lower() == ".gz"
 
     def __enter__(self) -> FrameWriter:
+        start = io.BytesIO()
+        self._header.write_to(start)
+        start.write(bytes(self._header.get_data_offset() - start.tell()))
         # the name must keep its extension, which selects the compression
         self._temporary = self.path.with_name(
             f".tmp-{secrets.token_hex(8)}-{self.path.name}"
@@ -86,23 +161,52 @@ class FrameWriter:
         # somewhere else. Unlike tempfile's, it gets the usual permissions.
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
         os.close(os.open(self._temporary, flags, 0o666))
-        self._file = ImageOpener(str(self._temporary), "wb")
+        self._file: _GzipFile | ImageOpener
+        if self._is_gzip:
+            self._file = _GzipFile(open(self._temporary, "wb"))
+        else:
+            self._file = ImageOpener(str(self._temporary), "wb")
         try:
-            self._header.write_to(self._file)
-            padding = self._header.get_data_offset() - self._file.tell()
-            self._file.write(b"\0" * padding)
+            self._append(self._encode(start.getvalue()), len(start.getvalue()))
         except BaseException:
             self._discard()
             raise
         return self
 
-    def write(self, frame: npt.NDArray[Any]) -> None:
-        """Append the next frame.
+    def encode(self, frame: npt.NDArray[Any]) -> EncodedFrame:
+        """Convert a frame to the bytes of the file, compressed if that is gzipped.
+
+        Any thread may call this, for frames in any order.
 
         Parameters
         ----------
         frame : numpy.ndarray
             Data of the frame, shape ``(X, Y, Z)``.
+
+        Returns
+        -------
+        EncodedFrame
+            The frame, for :meth:`write`.
+
+        Raises
+        ------
+        ValueError
+            If the frame has the wrong shape.
+        """
+        if frame.shape != self._frame_shape:
+            raise ValueError(
+                f"frame has shape {frame.shape}; expected {self._frame_shape}"
+            )
+        return self._encode(frame.astype(self._dtype, copy=False).tobytes("F"))
+
+    def write(self, frame: npt.NDArray[Any] | EncodedFrame) -> None:
+        """Append the next frame.
+
+        Parameters
+        ----------
+        frame : numpy.ndarray or EncodedFrame
+            Data of the frame, shape ``(X, Y, Z)``, or what :meth:`encode` made of
+            it.
 
         Raises
         ------
@@ -110,16 +214,21 @@ class FrameWriter:
             If the frame has the wrong shape, or the image already has all its
             frames.
         """
-        if frame.shape != self._frame_shape:
-            raise ValueError(
-                f"frame has shape {frame.shape}; expected {self._frame_shape}"
-            )
+        if not isinstance(frame, EncodedFrame):
+            frame = self.encode(frame)
         if self._frames_left == 0:
             raise ValueError("the image already has all its frames")
         self._frames_left -= 1
-        # get_data_dtype carries the header's byte order
-        dtype = _data_dtype(self._header)
-        self._file.write(frame.astype(dtype).tobytes("F"))
+        self._append(frame, self._frame_size)
+
+    def _encode(self, data: bytes) -> EncodedFrame:
+        return _GzipFile.compress(data) if self._is_gzip else EncodedFrame(data)
+
+    def _append(self, piece: EncodedFrame, size: int) -> None:
+        if isinstance(self._file, _GzipFile):
+            self._file.append(piece, size)
+        else:
+            self._file.write(piece.data)
 
     def __exit__(
         self,
