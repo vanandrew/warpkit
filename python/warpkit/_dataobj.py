@@ -81,7 +81,9 @@ def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:
     if type(dataobj) is not ArrayProxy:
         return None
     file_like = dataobj.file_like
-    if not isinstance(file_like, str | Path) or not str(file_like).endswith(".gz"):
+    if not isinstance(file_like, str | Path):
+        return None
+    if not str(file_like).lower().endswith(".gz"):
         return None
     return file_like, dataobj
 

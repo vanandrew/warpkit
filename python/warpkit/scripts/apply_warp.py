@@ -33,7 +33,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import add_n_cpus_arg, add_verbose_arg, add_version_arg, start_logging
-from ._frame_writer import EncodedFrame, FrameWriter
+from ._frame_writer import EncodedFrame, FrameWriter, write_together
 from ._metadata import ensure_image, ensure_images
 from ._transform_chain import (
     ImageSource,
@@ -383,9 +383,8 @@ def apply_warp(
                 encoded.append(job.writer.encode(frame))
             return encoded
 
-        with ExitStack() as writers, Stage("Resampling", n_input) as stage:
-            for job in jobs:
-                writers.enter_context(job.writer)
+        writers = [job.writer for job in jobs]
+        with write_together(writers), Stage("Resampling", n_input) as stage:
 
             def write(_i: int, frames: list[EncodedFrame]) -> None:
                 for job, frame in zip(jobs, frames, strict=True):

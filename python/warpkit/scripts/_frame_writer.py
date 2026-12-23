@@ -17,7 +17,10 @@ import os
 import secrets
 import struct
 import zlib
+from collections.abc import Generator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import combinations
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -81,7 +84,9 @@ class _GzipFile:
         self._size += size
 
     def close(self) -> None:
-        """Write the end of the stream and close the file."""
+        """Write the end of the stream and close the file, unless it is closed."""
+        if self._file.closed:
+            return
         try:
             size = self._size % 2**32
             self._file.write(_GZIP_LAST_BLOCK)
@@ -243,22 +248,66 @@ class FrameWriter:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        if exc_type is not None:
-            self._discard()
-            return
-        if self._frames_left:
-            self._discard()
-            raise ValueError(f"{self._frames_left} frame(s) were not written")
         try:
-            self._file.close()
-            os.replace(self._temporary, self.path)
-        except BaseException:
-            self._temporary.unlink(missing_ok=True)
-            raise
+            if exc_type is None:
+                self._finish()
+                self._publish()
+        finally:
+            self._discard()
+
+    def _finish(self) -> None:
+        """Complete the temporary file."""
+        if self._frames_left:
+            raise ValueError(f"{self._frames_left} frame(s) were not written")
+        self._file.close()
+
+    def _publish(self) -> None:
+        """Put the finished file in place."""
+        os.replace(self._temporary, self.path)
+
+    def _is_same_file(self, other: FrameWriter) -> bool:
+        """Whether two open writers have the same output, however it is spelled.
+
+        Some file systems ignore case. The temporary file shows what this one does:
+        it is only found under the other's name if the two names are the same.
+        """
+        prefix = self._temporary.name.removesuffix(self.path.name)
+        return os.path.lexists(other.path.with_name(prefix + other.path.name))
 
     def _discard(self) -> None:
-        """Close and remove the temporary file."""
+        """Close and remove the temporary file, if it is still there."""
         try:
             self._file.close()
         finally:
             self._temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def write_together(writers: Sequence[FrameWriter]) -> Generator[None]:
+    """Open several writers, and replace their outputs only when all are complete.
+
+    If the block raises, or one of the files cannot be completed, every existing
+    output is left as it was.
+
+    Parameters
+    ----------
+    writers : Sequence[FrameWriter]
+        Writers that are not open yet. They are closed when the block ends.
+
+    Raises
+    ------
+    ValueError
+        If two of them have the same output, or one was not given all its frames.
+    """
+    with ExitStack() as opened:
+        for writer in writers:
+            writer.__enter__()
+            opened.callback(writer._discard)
+        for a, b in combinations(writers, 2):
+            if a._is_same_file(b):
+                raise ValueError(f"outputs {a.path} and {b.path} are the same file")
+        yield
+        for writer in writers:
+            writer._finish()
+        for writer in writers:
+            writer._publish()

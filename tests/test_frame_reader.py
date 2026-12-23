@@ -39,7 +39,7 @@ def opened(monkeypatch):
 
 @pytest.mark.parametrize("order", ["forward", "shuffled", "backward"])
 @pytest.mark.parametrize("scaled", [False, True])
-@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz", ".nii.GZ"])
 def test_frames_are_the_ones_nibabel_reads(extension, scaled, order, tmp_path, opened):
     img = _save(tmp_path / f"a{extension}", scaled)
     frames = list(range(N_FRAMES))
@@ -54,7 +54,7 @@ def test_frames_are_the_ones_nibabel_reads(extension, scaled, order, tmp_path, o
         assert frame.dtype == expected.dtype
         assert_array_equal(frame, expected)
     # once, whatever the order, and closed after the last frame
-    assert [file.closed for file in opened] == [True] * (extension == ".nii.gz")
+    assert [file.closed for file in opened] == [True] * (extension != ".nii")
     assert not reader._passed
 
 

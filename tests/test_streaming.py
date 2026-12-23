@@ -471,6 +471,44 @@ def test_outputs_that_become_the_same_file_are_refused(names, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("names", [("echo.nii", "Echo.nii"), ("a/e.nii", "A/e.nii")])
+def test_outputs_that_differ_in_case(names, tmp_path):
+    """They are one file or two, depending on the file system."""
+    outputs = [tmp_path / name for name in names]
+    for output in outputs:
+        output.parent.mkdir(exist_ok=True)
+    (tmp_path / "probe").touch()
+    if (tmp_path / "PROBE").exists():
+        with pytest.raises(ValueError, match="same file"):
+            _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+        assert not list(tmp_path.rglob("*.nii"))
+    else:
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+        assert len(list(tmp_path.rglob("*.nii"))) == 2
+
+
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("failing", [0, 1])
+def test_no_output_is_replaced_if_one_cannot_be_completed(
+    failing, extension, monkeypatch, tmp_path
+):
+    outputs = [tmp_path / f"{name}{extension}" for name in "ab"]
+    for output in outputs:
+        output.write_bytes(b"previous result")
+    finish = FrameWriter._finish
+
+    def disk_full(writer):
+        if writer.path == outputs[failing]:
+            raise OSError("no space left")
+        finish(writer)
+
+    monkeypatch.setattr(FrameWriter, "_finish", disk_full)
+    with pytest.raises(OSError, match="no space left"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+    assert [output.read_bytes() for output in outputs] == [b"previous result"] * 2
+    assert sorted(tmp_path.iterdir()) == outputs
+
+
 @pytest.mark.parametrize("folder", [0, 1])
 def test_a_folder_as_output_leaves_the_others_alone(folder, tmp_path):
     outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
