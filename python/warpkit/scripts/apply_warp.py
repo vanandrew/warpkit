@@ -9,7 +9,7 @@ interface.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -18,12 +18,11 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
+from warpkit.transforms import same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     INTERPOLATIONS,
     WARP_ITK_FLIPS,
-    convert_warp,
-    displacement_map_to_field,
     resample_image,
     setup_logging,
 )
@@ -31,7 +30,8 @@ from warpkit.utilities import (
 from . import epilog
 from ._cli import add_version_arg
 from ._frame_writer import FrameWriter
-from ._metadata import ensure_image, ensure_images
+from ._metadata import ensure_image
+from ._transform_chain import TransformChain, TransformStep, build_transform_getter
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,146 +52,29 @@ class ApplyWarpResult:
     output: Path
 
 
-def _build_transform_getter(
-    sources: Sequence[PathLike[str] | str | nib.Nifti1Image],
-    transform_type: str,
-    phase_encoding_axis: str | None,
-    in_format: str,
-) -> tuple[int, str, Callable[[int], nib.Nifti1Image]]:
-    """Validate the transforms and return a per-frame accessor for them.
-
-    Parameters
-    ----------
-    sources : Sequence[PathLike[str] or str or nib.Nifti1Image]
-        Transforms, as file paths or loaded images. More than one is a per-frame
-        series of 4D ``(X, Y, Z, 3)`` displacement fields.
-    transform_type : str
-        ``"map"`` for a 1-channel displacement map or ``"field"`` for a
-        3-channel displacement field.
-    phase_encoding_axis : str or None
-        Axis a displacement map is along (a key of
-        :data:`warpkit.utilities.AXIS_MAP`). Required when
-        ``transform_type`` is ``"map"``.
-    in_format : str
-        Convention of 3-channel fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
-        ``"afni"``.
-
-    Returns
-    -------
-    n_frames : int
-        Number of transform frames. 1 means a single transform to apply to
-        every input frame.
-    transform_type : str
-        ``"map"`` or ``"field"``, describing the input transform.
-    get_transform : Callable[[int], nib.Nifti1Image]
-        Function that takes a 0-based frame index and returns that frame as an
-        ITK-format displacement field ready for
-        :func:`warpkit.utilities.resample_image`.
-
-    Raises
-    ------
-    ValueError
-        If several transform files are given with ``transform_type="map"`` or
-        any of them is not 4D with 3 channels; if ``phase_encoding_axis`` is
-        missing for a map; or if a map is not 3D/4D or a field is not
-        ``(X, Y, Z, 3)`` or ``(X, Y, Z, T, 3)``.
-    """
-    transforms = ensure_images(sources)
-    # Single-frame transforms are converted to ITK once, up front. The frames of
-    # a series are read and converted on each call, so only one is in memory.
-    if len(transforms) > 1:
-        if transform_type != "field":
-            raise ValueError(
-                "transform_type='map' is incompatible with a multi-file "
-                "transform series (each file must be a 3-channel field). "
-                "Pass a single 4D map series or use transform_type='field'."
-            )
-        for t in transforms:
-            if t.ndim != 4 or t.shape[-1] != 3:
-                raise ValueError(
-                    "when transform is a series, each file must be a 4D "
-                    f"3-channel field (X,Y,Z,3); got shape {t.shape}"
-                )
-
-        def get_series(i: int) -> nib.Nifti1Image:
-            # Load the file again rather than reading through transforms[i],
-            # which would keep hold of its data and, for a compressed file, of
-            # a buffer of several MB.
-            t = ensure_image(sources[i])
-            frame_img = nib.Nifti1Image(np.asarray(t.dataobj), t.affine, t.header)
-            return convert_warp(frame_img, in_type=in_format, out_type="itk")
-
-        return len(transforms), "field", get_series
-
-    t = transforms[0]
-
-    if transform_type == "map":
-        if not phase_encoding_axis:
-            raise ValueError(
-                "phase_encoding_axis is required when the transform is a "
-                "1-channel displacement map."
-            )
-        axis = cast(str, phase_encoding_axis)
-        if t.ndim == 3:
-            cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
-            return 1, "map", lambda _i: cached
-        if t.ndim == 4:
-            n = t.shape[-1]
-            if n == 1:
-                cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
-                return 1, "map", lambda _i: cached
-            return (
-                n,
-                "map",
-                lambda i: displacement_map_to_field(
-                    t, axis=axis, format="itk", frame=i
-                ),
-            )
-        raise ValueError(
-            f"displacement map must be 3D or 4D; got {t.ndim}D shape {t.shape}"
-        )
-
-    # field
-    if t.ndim == 4 and t.shape[-1] == 3:
-        cached = convert_warp(t, in_type=in_format, out_type="itk")
-        return 1, "field", lambda _i: cached
-    if t.ndim == 5 and t.shape[-1] == 3:
-        if t.shape[3] == 1:
-            # ANTs / AFNI single-field convention (X,Y,Z,1,3)
-            cached = convert_warp(t, in_type=in_format, out_type="itk")
-            return 1, "field", lambda _i: cached
-        n = t.shape[3]
-
-        def get_5d_frame(i: int) -> nib.Nifti1Image:
-            frame_data = np.asarray(t.dataobj[..., i, :])
-            frame_img = nib.Nifti1Image(frame_data, t.affine, t.header)
-            return convert_warp(frame_img, in_type=in_format, out_type="itk")
-
-        return n, "field", get_5d_frame
-    raise ValueError(
-        "displacement field must be 4D (X,Y,Z,3) or 5D (X,Y,Z,T,3); "
-        f"got shape {t.shape}"
-    )
-
-
 def apply_warp(
     *,
     input: PathLike[str] | str | nib.Nifti1Image,
-    transform: Sequence[PathLike[str] | str | nib.Nifti1Image],
+    transform: Sequence[PathLike[str] | str | nib.Nifti1Image] | None = None,
     output: PathLike[str] | str,
-    transform_type: str,
+    transform_type: str | None = None,
     reference: PathLike[str] | str | nib.Nifti1Image | None = None,
     phase_encoding_axis: str | None = None,
     format: str = "itk",
     interpolation: str = "lanczos",
+    steps: Sequence[TransformStep] | None = None,
 ) -> ApplyWarpResult:
-    """Resample an image through a displacement transform and write it.
+    """Resample an image through one transform or a chain of them and write it.
 
     A 3D input is resampled once. A 4D input is resampled frame by frame:
     with an N-frame transform, input frame i uses transform frame i; a
     single-frame transform is applied to every input frame. Frames are read,
     resampled and written one at a time, so memory use does not grow with the
     length of a series given as files.
+
+    Give either ``transform``, for one displacement transform, or ``steps``, for a
+    chain that may mix displacement maps, fields and affines. A chain is combined
+    first, so the image is interpolated only once.
 
     Parameters
     ----------
@@ -203,6 +86,7 @@ def apply_warp(
         along the last axis) or a displacement field (4D ``(X, Y, Z, 3)``,
         or 5D ``(X, Y, Z, T, 3)`` for a series). Several transforms form a
         per-frame series and must each be a 4D ``(X, Y, Z, 3)`` field.
+        Not used with ``steps``.
     output : PathLike[str] or str
         Path of the output NIfTI. It is written under a temporary name in the
         same folder and put in place when complete. Saved as float32, except for
@@ -211,21 +95,28 @@ def apply_warp(
         ``"map"`` for 1-channel displacement maps (mm) along
         ``phase_encoding_axis``, or ``"field"`` for 3-channel displacement
         fields (mm). Must be ``"field"`` when several transforms are given.
+        Required with ``transform``.
     reference : PathLike[str] or str or nib.Nifti1Image or None, optional
         Image that defines the output grid. Defaults to ``input`` (its first
-        frame if ``input`` is 4D).
+        frame if ``input`` is 4D). Required when ``steps`` lead to another grid.
     phase_encoding_axis : str or None, optional
         Axis the displacement maps are along: one of ``i``, ``j``, ``k``,
         ``x``, ``y``, ``z``, optionally followed by ``-``. Required when
         ``transform_type`` is ``"map"``.
     format : str, default "itk"
         Convention of 3-channel displacement fields: ``"itk"``, ``"fsl"``,
-        ``"ants"`` or ``"afni"``. Not used for displacement maps.
+        ``"ants"`` or ``"afni"``. Not used for displacement maps. FSL and AFNI
+        fields are taken to lead to the grid of ``input``, as in those tools.
     interpolation : str, default "lanczos"
         How the input image is interpolated: ``"nearest"``, ``"linear"``,
         ``"cubic"`` or ``"lanczos"``; see
         :func:`warpkit.utilities.resample_image`. Use ``"nearest"`` for label
         images and masks: integer labels are then saved exactly.
+    steps : Sequence[TransformStep] or None, optional
+        Transforms in processing order, from ``input`` to the output: the first
+        is the first one the data went through. AFNI (``-nwarp``) and ANTs
+        (``-t``) list transforms the other way round. A MEDIC map belongs before
+        motion correction if it was computed from uncorrected data.
 
     Returns
     -------
@@ -237,12 +128,21 @@ def apply_warp(
     ------
     ValueError
         If ``transform_type``, ``format``, ``phase_encoding_axis`` or
-        ``interpolation`` is not an accepted value; if ``phase_encoding_axis`` is missing for a map;
+        ``interpolation`` is not an accepted value; if ``phase_encoding_axis`` is
+        missing for a map; if both or neither of ``transform`` and ``steps`` are
+        given; if a step cannot be used;
         if the input or a transform has an unsupported shape; or if a
         multi-frame transform is applied to a 3D input or its frame count
         differs from the input's.
     """
-    if transform_type not in ("map", "field"):
+    if (transform is None) == (steps is None):
+        raise ValueError("give either transform or steps, and not both")
+    if steps is not None and (transform_type or phase_encoding_axis):
+        raise ValueError(
+            "transform_type and phase_encoding_axis do not apply to steps, which "
+            "each have their own"
+        )
+    if transform is not None and transform_type not in ("map", "field"):
         raise ValueError(
             f"transform_type must be 'map' or 'field'; got {transform_type!r}"
         )
@@ -262,6 +162,27 @@ def apply_warp(
 
     input_img = ensure_image(input)
 
+    if input_img.ndim == 3:
+        n_input = 1
+    elif input_img.ndim == 4:
+        n_input = input_img.shape[-1]
+    else:
+        raise ValueError(
+            f"input image must be 3D or 4D; got {input_img.ndim}D shape "
+            f"{input_img.shape}"
+        )
+
+    chain = None
+    if steps is not None:
+        chain = TransformChain(steps, input_img, n_input)
+        if reference is None and (
+            chain.grid is None or not same_grid(chain.grid, input_img)
+        ):
+            raise ValueError(
+                "the steps lead to another grid than the input's; give a reference "
+                "image for the output grid"
+            )
+
     reference_img: nib.Nifti1Image
     if reference is not None:
         reference_img = ensure_image(reference)
@@ -274,21 +195,17 @@ def apply_warp(
             input_img.header,
         )
 
-    n_transform, post_transform_type, get_transform = _build_transform_getter(
-        transform,
-        transform_type=transform_type,
-        phase_encoding_axis=phase_encoding_axis,
-        in_format=format,
-    )
-
-    if input_img.ndim == 3:
-        n_input = 1
-    elif input_img.ndim == 4:
-        n_input = input_img.shape[-1]
+    if chain is not None:
+        n_transform, kind = chain.n_frames, "steps"
+        print(f"  steps, from input to output:\n{chain.describe()}")
+        get_transform = chain.displacements(reference_img)
     else:
-        raise ValueError(
-            f"input image must be 3D or 4D; got {input_img.ndim}D shape "
-            f"{input_img.shape}"
+        n_transform, kind, get_transform = build_transform_getter(
+            cast(Sequence[PathLike[str] | str | nib.Nifti1Image], transform),
+            transform_type=cast(str, transform_type),
+            phase_encoding_axis=phase_encoding_axis,
+            in_format=format,
+            moving=input_img,
         )
 
     if n_transform > 1 and n_input == 1:
@@ -304,7 +221,7 @@ def apply_warp(
 
     print(
         f"  input frames: {n_input}; transform frames: {n_transform} "
-        f"(type={post_transform_type}); interpolation: {interpolation}"
+        f"(type={kind}); interpolation: {interpolation}"
     )
 
     is_series = input_img.ndim == 4
@@ -363,7 +280,9 @@ def main():
             "encoding axis) or 3-channel displacement fields "
             "(ITK/FSL/ANTs/AFNI). When the transform has N frames, frame i "
             "of the input is resampled with frame i of the transform; a "
-            "single-frame transform broadcasts across all input frames."
+            "single-frame transform broadcasts across all input frames. Give "
+            "--step repeatedly instead of --transform to combine displacements "
+            "with AFNI, FSL or ANTs affines and fields in a single resampling."
         ),
         epilog=f"{epilog} 04/24/2026",
     )
@@ -380,7 +299,6 @@ def main():
     parser.add_argument(
         "--transform",
         nargs="+",
-        required=True,
         help=(
             "One or more displacement transforms. A single file may be a "
             "displacement map (1-channel along --phase-encoding-axis) or a "
@@ -397,9 +315,8 @@ def main():
     parser.add_argument(
         "--transform-type",
         choices=("map", "field"),
-        required=True,
         help=(
-            "Transform type. 'map' = 1-channel displacement magnitudes along "
+            "Transform type, required with --transform. 'map' = 1-channel displacement magnitudes along "
             "--phase-encoding-axis. 'field' = 3-channel displacement vectors. "
             "Multi-file --transform must be 'field'."
         ),
@@ -421,6 +338,25 @@ def main():
         help="Format of the input transform when it is a 3-channel field (default: itk).",
     )
     parser.add_argument(
+        "--step",
+        nargs="+",
+        action="append",
+        metavar=("KIND", "FILE|NAME=VALUE"),
+        help=(
+            "One transform of a chain; repeat it for each, in processing order "
+            "from input to output (AFNI -nwarp and ANTs -t list them the other "
+            "way round). 'map FILE axis=AXIS' is a displacement map; 'field FILE "
+            "format=itk|fsl|ants|afni' a displacement field; 'affine FILE "
+            "format=afni|fsl|ants [ref=IMAGE] [invert=true]' an AFNI .aff12.1D, a "
+            "FLIRT .mat or mcflirt folder, or an ANTs .mat/.txt. Each has one "
+            "transform or one per input frame. ref= is the image an affine leads "
+            "to: required for a single AFNI or FSL affine, and by default the "
+            "grid is unchanged for one affine per frame. Put a MEDIC map before "
+            "motion correction if it was computed from uncorrected data, and "
+            "after it otherwise."
+        ),
+    )
+    parser.add_argument(
         "--interpolation",
         choices=INTERPOLATIONS,
         default="lanczos",
@@ -438,6 +374,7 @@ def main():
     # Map ValueError messages onto the dash-form CLI flags so existing
     # parser.error-style error text continues to make sense to CLI users.
     try:
+        steps = args.step and [TransformStep.parse(words) for words in args.step]
         apply_warp(
             input=args.input,
             transform=args.transform,
@@ -447,6 +384,7 @@ def main():
             phase_encoding_axis=args.phase_encoding_axis,
             format=args.format,
             interpolation=args.interpolation,
+            steps=steps,
         )
     except ValueError as e:
         msg = str(e)

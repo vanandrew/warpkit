@@ -49,6 +49,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   sample, remade by `python tests/test_transforms.py` with the tools installed.
   AFNI's nearest axes come from `utilities.afni_orientation`, not nibabel's
   `io_orientation`, which differs on grids tilted by nearly 45 degrees.
+- `python/warpkit/scripts/_transform_chain.py` — `--step` chains for
+  `wk-apply-warp`. Steps are listed input to output; the kernel and
+  `utilities.compose_transforms` take them output side first. FSL and AFNI
+  affines *and fields* depend on the grid they lead from as well as their own
+  (`transforms.field_to_itk`), so the chain tracks it from step to step.
+  `tests/test_transform_chains.py` compares whole chains with the three tools.
 - The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
   maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
   `py.typed` carry its types. **The stub is maintained by hand**: when a

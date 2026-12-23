@@ -14,6 +14,7 @@ copying when necessary.
 
 from __future__ import annotations
 
+import collections.abc
 import typing
 
 import numpy
@@ -24,6 +25,7 @@ __all__: list[str] = [
     "binary_erosion",
     "binary_fill_holes",
     "calculate_weights",
+    "compose_transforms",
     "compute_hausdorff_distance",
     "compute_jacobian_determinant",
     "invert_displacement_field",
@@ -467,6 +469,63 @@ def phase_slopes(
     ------
     ValueError
         If the shapes do not match or `tes` is empty.
+    """
+
+def compose_transforms(
+    output_shape: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    output_origin: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    output_direction: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    output_spacing: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    transforms: collections.abc.Iterable[
+        tuple[numpy.typing.ArrayLike, numpy.typing.ArrayLike]
+        | tuple[
+            numpy.typing.ArrayLike,
+            numpy.typing.ArrayLike,
+            numpy.typing.ArrayLike,
+            numpy.typing.ArrayLike,
+        ]
+    ],
+) -> numpy.typing.NDArray[numpy.float64]:
+    """
+    Combine a chain of transforms into one displacement field.
+
+    Each transform takes a point of its output space to the point of its input space
+    it samples. They are applied to every output voxel in the order given, so the
+    first is the one nearest the output. All points and displacements are in the one
+    physical space.
+
+    Parameters
+    ----------
+    output_shape : array_like of float64, shape (3,)
+        Number of voxels along each axis of the output grid (integer values).
+    output_origin : array_like of float64, shape (3,)
+        Physical coordinates of the output's voxel ``(0, 0, 0)``.
+    output_direction : array_like of float64, shape (3, 3)
+        Output direction cosines; column ``j`` is the physical direction of voxel
+        axis ``j``.
+    output_spacing : array_like of float64, shape (3,)
+        Output voxel size.
+    transforms : sequence of tuple
+        Each is either an affine ``(matrix, offset)``, of shapes (3, 3) and (3,), or
+        a displacement field ``(field, origin, direction, spacing)``, with ``field``
+        of shape (tx, ty, tz, 3). A field is linearly interpolated between its
+        voxels; points outside it take the value at its nearest edge.
+
+    Returns
+    -------
+    numpy.ndarray of float64, shape (nx, ny, nz, 3)
+        Displacement from each output voxel to the point the whole chain samples,
+        ready to be the ``transform`` of :func:`resample`.
+
+    Raises
+    ------
+    ValueError
+        If a transform is not one of the two kinds of tuple, or an array has the
+        wrong shape.
+
+    See Also
+    --------
+    warpkit.utilities.compose_transforms : NIfTI-aware wrapper.
     """
 
 def resample(

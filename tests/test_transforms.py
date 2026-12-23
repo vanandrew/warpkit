@@ -201,11 +201,10 @@ def needs():
     return check
 
 
-def _run(command: str, cwd: Path) -> str:
+def _run(command: str | list[str], cwd: Path) -> str:
     env = {**os.environ, "FSLOUTPUTTYPE": "NIFTI"}
-    done = subprocess.run(
-        command.split(), cwd=cwd, env=env, capture_output=True, text=True
-    )
+    words = command.split() if isinstance(command, str) else command
+    done = subprocess.run(words, cwd=cwd, env=env, capture_output=True, text=True)
     assert done.returncode == 0, f"{command}\n{done.stdout}{done.stderr}"
     return done.stdout
 

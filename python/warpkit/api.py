@@ -22,6 +22,7 @@ underscores (``--total-readout-time`` -> ``total_readout_time``). The one
 exception is ``--TEs``, whose keyword argument is ``tes``.
 """
 
+from .scripts._transform_chain import TransformStep
 from .scripts.apply_warp import ApplyWarpResult, apply_warp
 from .scripts.compute_fieldmap import ComputeFieldmapResult, compute_fieldmap
 from .scripts.compute_jacobian import ComputeJacobianResult, compute_jacobian
@@ -37,6 +38,7 @@ __all__ = [
     "ConvertFieldmapResult",
     "ConvertWarpResult",
     "MedicResult",
+    "TransformStep",
     "UnwrapPhaseResult",
     "apply_warp",
     "compute_fieldmap",

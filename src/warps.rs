@@ -19,7 +19,7 @@
 use std::f64::consts::PI;
 
 use crate::error::{Error, Result};
-use crate::geometry::{Grid, Index3, Vec3, det3_rows, floor_index, inverse};
+use crate::geometry::{Grid, Index3, Mat3, Vec3, det3_rows, floor_index, inverse, mul};
 use crate::parallel::{SharedMut, parallel_for};
 
 /// A read-only 3-component vector field stored component-major.
@@ -38,6 +38,14 @@ impl VectorField<'_> {
             self.data[offset + n],
             self.data[offset + 2 * n],
         ]
+    }
+
+    /// Whether the voxels of `grid` are voxels of this field with the same index:
+    /// the two share a geometry (within ITK's default 1e-6 tolerances) and the
+    /// field is at least as large.
+    fn covers(&self, grid: &Grid) -> bool {
+        grid.same_geometry(self.grid, 1e-6 * grid.spacing[0], 1e-6)
+            && (0..3).all(|d| grid.size[d] <= self.grid.size[d])
     }
 }
 
@@ -872,6 +880,67 @@ pub fn compute_jacobian_determinant(field: &[f64], grid: &Grid) -> Result<Vec<f6
     Ok(out)
 }
 
+/// One transform of a chain, taking a point to the point it samples.
+pub enum Transform<'a> {
+    /// y = matrix * x + offset
+    Affine { matrix: Mat3, offset: Vec3 },
+    /// y = x + u(x), with u interpolated linearly and held at its nearest edge
+    /// value outside the field
+    Field(VectorField<'a>),
+}
+
+/// Combine a chain of transforms into one displacement field on `output_grid`.
+///
+/// The transforms are applied to each output point in order, so the first is the
+/// one nearest the output. The result is the total displacement u(x) = y - x, for
+/// `resample`. Only displacement fields are interpolated, never the image.
+pub fn compose_transforms(output_grid: &Grid, transforms: &[Transform]) -> Vec<f64> {
+    let n = output_grid.num_voxels();
+    // As in `resample`, a field on the output grid is read by index. That only
+    // holds for the first transform: later ones are not sampled at voxel centres.
+    let first_by_index = match transforms.first() {
+        Some(Transform::Field(field)) => field.covers(output_grid),
+        _ => false,
+    };
+
+    let mut out = vec![0.0; 3 * n];
+    {
+        let out = SharedMut::new(&mut out);
+        parallel_for(n, |begin, end| {
+            for v in begin..end {
+                let index = output_grid.index_of(v);
+                let start = output_grid.index_to_point(&index);
+                let mut point = start;
+                for (t, transform) in transforms.iter().enumerate() {
+                    match transform {
+                        Transform::Affine { matrix, offset } => {
+                            point = mul(matrix, &point);
+                            for d in 0..3 {
+                                point[d] += offset[d];
+                            }
+                        }
+                        Transform::Field(field) => {
+                            let displacement = if t == 0 && first_by_index {
+                                field.at(field.grid.offset_of(&index))
+                            } else {
+                                displacement_at_point(field, &point)
+                            };
+                            for d in 0..3 {
+                                point[d] += displacement[d];
+                            }
+                        }
+                    }
+                }
+                for d in 0..3 {
+                    // SAFETY: voxel v belongs to this chunk only.
+                    unsafe { out.set(v + d * n, point[d] - start[d]) };
+                }
+            }
+        });
+    }
+    out
+}
+
 /// Resample an image with a displacement field.
 ///
 /// For each output voxel at x, samples the input at x + u(x), where u is the
@@ -917,10 +986,8 @@ where
     F: Fn(&Vec3) -> f64 + Sync,
 {
     let field_grid = field.grid;
-    // When the field shares the output grid (within ITK's default 1e-6
-    // tolerances) and covers it, read it by index instead of interpolating.
-    let same_grid = output_grid.same_geometry(field_grid, 1e-6 * output_grid.spacing[0], 1e-6)
-        && (0..3).all(|d| output_grid.size[d] <= field_grid.size[d]);
+    // read by index instead of interpolating where possible
+    let same_grid = field.covers(output_grid);
 
     let mut out = vec![0.0; output_grid.num_voxels()];
     {
@@ -987,6 +1054,34 @@ mod tests {
             assert_eq!(out.len(), map.len());
             assert_eq!(out.capacity(), map.len());
         }
+    }
+
+    #[test]
+    fn transforms_are_composed_in_order() {
+        use super::{Transform, VectorField, compose_transforms};
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let grid = crate::geometry::Grid::new([3, 2, 2], [0.0; 3], identity, [1.0; 3]).unwrap();
+        // u_x = x, so x -> 2x inside the field and x -> x + 2 beyond it
+        let mut data = vec![0.0; 3 * 12];
+        for (v, u) in data[..12].iter_mut().enumerate() {
+            *u = (v % 3) as f64;
+        }
+        let field = || {
+            Transform::Field(VectorField {
+                data: &data,
+                grid: &grid,
+            })
+        };
+        let shift = || Transform::Affine {
+            matrix: identity,
+            offset: [0.5, 0.0, -1.0],
+        };
+        let along_x = |chain: &[Transform]| compose_transforms(&grid, chain)[..3].to_vec();
+        assert_eq!(along_x(&[]), [0.0; 3]);
+        assert_eq!(along_x(&[field(), shift()]), [0.5, 1.5, 2.5]);
+        assert_eq!(along_x(&[shift(), field()]), [1.0, 2.0, 2.5]);
+        let all = compose_transforms(&grid, &[shift()]);
+        assert!(all[12..24].iter().all(|&u| u == 0.0) && all[24..].iter().all(|&u| u == -1.0));
     }
 
     #[test]

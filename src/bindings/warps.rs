@@ -1,12 +1,13 @@
 //! Bindings for the warp kernels.
 
-use numpy::{PyArrayDyn, PyUntypedArrayMethods};
+use numpy::{PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyTuple;
 
 use super::{as_farray, data, grid_from, mat3_from, to_farray, vec3_from};
-use crate::geometry::Grid;
-use crate::warps::{self, Interpolation, VectorField};
+use crate::geometry::{Grid, Mat3, Vec3};
+use crate::warps::{self, Interpolation, Transform, VectorField};
 
 fn require_vector_field(shape: &[usize], name: &str) -> PyResult<()> {
     if shape.len() != 4 || shape[3] != 3 {
@@ -15,6 +16,35 @@ fn require_vector_field(shape: &[usize], name: &str) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+/// A displacement field that is sampled between its voxels must have some.
+fn require_not_empty(shape: &[usize], name: &str) -> PyResult<()> {
+    if shape[..3].contains(&0) {
+        // clamping to the field's edge would index outside it
+        return Err(PyValueError::new_err(format!("{name} must not be empty")));
+    }
+    Ok(())
+}
+
+/// The output grid of a kernel, whose shape is given as an array.
+fn output_grid_from(
+    shape: &Bound<'_, PyAny>,
+    origin: &Bound<'_, PyAny>,
+    direction: &Bound<'_, PyAny>,
+    spacing: &Bound<'_, PyAny>,
+) -> PyResult<Grid> {
+    let shape = as_farray::<f64>(shape)?;
+    if shape.len() != 3 {
+        return Err(PyValueError::new_err("output_shape must have 3 elements"));
+    }
+    let size = data(&shape)?;
+    Ok(Grid::new(
+        [size[0] as isize, size[1] as isize, size[2] as isize],
+        vec3_from(origin, "output_origin")?,
+        mat3_from(direction, "output_direction")?,
+        vec3_from(spacing, "output_spacing")?,
+    )?)
 }
 
 /// Invert a displacement map that moves voxels along a single axis.
@@ -199,6 +229,120 @@ pub fn compute_jacobian_determinant<'py>(
     to_farray(py, jacobian, &shape[..3])
 }
 
+/// Combine a chain of transforms into one displacement field.
+///
+/// Each transform takes a point of its output space to the point of its input space
+/// it samples. They are applied to every output voxel in the order given, so the
+/// first is the one nearest the output. All points and displacements are in the one
+/// physical space.
+///
+/// Parameters
+/// ----------
+/// output_shape : array_like of float64, shape (3,)
+///     Number of voxels along each axis of the output grid (integer values).
+/// output_origin : array_like of float64, shape (3,)
+///     Physical coordinates of the output's voxel ``(0, 0, 0)``.
+/// output_direction : array_like of float64, shape (3, 3)
+///     Output direction cosines; column ``j`` is the physical direction of voxel
+///     axis ``j``.
+/// output_spacing : array_like of float64, shape (3,)
+///     Output voxel size.
+/// transforms : sequence of tuple
+///     Each is either an affine ``(matrix, offset)``, of shapes (3, 3) and (3,), or
+///     a displacement field ``(field, origin, direction, spacing)``, with ``field``
+///     of shape (tx, ty, tz, 3). A field is linearly interpolated between its
+///     voxels; points outside it take the value at its nearest edge.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float64, shape (nx, ny, nz, 3)
+///     Displacement from each output voxel to the point the whole chain samples,
+///     ready to be the ``transform`` of :func:`resample`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If a transform is not one of the two kinds of tuple, or an array has the
+///     wrong shape.
+///
+/// See Also
+/// --------
+/// warpkit.utilities.compose_transforms : NIfTI-aware wrapper.
+#[pyfunction]
+#[pyo3(signature = (
+    output_shape, output_origin, output_direction, output_spacing, transforms
+))]
+pub fn compose_transforms<'py>(
+    py: Python<'py>,
+    output_shape: &Bound<'py, PyAny>,
+    output_origin: &Bound<'py, PyAny>,
+    output_direction: &Bound<'py, PyAny>,
+    output_spacing: &Bound<'py, PyAny>,
+    transforms: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    // owns what the kernel's transforms borrow
+    enum Input<'py> {
+        Affine(Mat3, Vec3),
+        Field(PyReadonlyArrayDyn<'py, f64>, Grid),
+    }
+
+    let output_grid = output_grid_from(
+        output_shape,
+        output_origin,
+        output_direction,
+        output_spacing,
+    )?;
+    let mut inputs = Vec::new();
+    for item in transforms.try_iter()? {
+        let item = item?;
+        let length = item.cast::<PyTuple>().map_or(0, |tuple| tuple.len());
+        inputs.push(match length {
+            2 => Input::Affine(
+                mat3_from(&item.get_item(0)?, "matrix")?,
+                vec3_from(&item.get_item(1)?, "offset")?,
+            ),
+            4 => {
+                let field = as_farray::<f64>(&item.get_item(0)?)?;
+                let shape = field.shape().to_vec();
+                require_vector_field(&shape, "field")?;
+                require_not_empty(&shape, "field")?;
+                let grid = grid_from(
+                    &shape,
+                    &item.get_item(1)?,
+                    &item.get_item(2)?,
+                    &item.get_item(3)?,
+                )?;
+                Input::Field(field, grid)
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "each transform must be a tuple (matrix, offset) or \
+                     (field, origin, direction, spacing)",
+                ));
+            }
+        });
+    }
+    let chain = inputs
+        .iter()
+        .map(|input| {
+            Ok(match input {
+                Input::Affine(matrix, offset) => Transform::Affine {
+                    matrix: *matrix,
+                    offset: *offset,
+                },
+                Input::Field(field, grid) => Transform::Field(VectorField {
+                    data: data(field)?,
+                    grid,
+                }),
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    let composed = py.detach(|| warps::compose_transforms(&output_grid, &chain));
+    let [nx, ny, nz] = output_grid.size.map(|n| n as usize);
+    to_farray(py, composed, &[nx, ny, nz, 3])
+}
+
 /// Resample an image through a displacement field.
 ///
 /// Each output voxel at physical point ``p`` takes the value of the input image at
@@ -286,15 +430,7 @@ pub fn resample<'py>(
     let field = as_farray::<f64>(transform)?;
     let field_shape = field.shape().to_vec();
     require_vector_field(&field_shape, "transform")?;
-    if field_shape[..3].contains(&0) {
-        // There would be no displacement to sample: clamping to the field's
-        // edge would index outside it.
-        return Err(PyValueError::new_err("transform must not be empty"));
-    }
-    let output_shape = as_farray::<f64>(output_shape)?;
-    if output_shape.len() != 3 {
-        return Err(PyValueError::new_err("output_shape must have 3 elements"));
-    }
+    require_not_empty(&field_shape, "transform")?;
     let input_grid = grid_from(image.shape(), input_origin, input_direction, input_spacing)?;
     let field_grid = grid_from(
         &field_shape,
@@ -302,12 +438,11 @@ pub fn resample<'py>(
         transform_direction,
         transform_spacing,
     )?;
-    let size = data(&output_shape)?;
-    let output_grid = Grid::new(
-        [size[0] as isize, size[1] as isize, size[2] as isize],
-        vec3_from(output_origin, "output_origin")?,
-        mat3_from(output_direction, "output_direction")?,
-        vec3_from(output_spacing, "output_spacing")?,
+    let output_grid = output_grid_from(
+        output_shape,
+        output_origin,
+        output_direction,
+        output_spacing,
     )?;
 
     let image_data = data(&image)?;
