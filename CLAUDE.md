@@ -110,7 +110,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   winner among equally large components, follows skimage's C-order
   labelling. `python/warpkit/_masks.py` dispatches to them for 3D masks with a
   `generate_binary_structure(3, c)` structure and falls back to scipy
-  otherwise.
+  otherwise. scikit-image is only a test dependency: `_masks._otsu_threshold`
+  repeats its `threshold_otsu` to the last bit, so keep its float32 counts and
+  the order of its sums. The same goes for transforms3d and
+  `_warp_formats._split_affine`.
 - `src/fieldmap.rs` — the per-frame field-map fit and temporal-consistency
   correction. They repeat numpy's arithmetic for the code they replaced
   (echo sums in numpy's order: pairwise from 8 terms over a contiguous axis,

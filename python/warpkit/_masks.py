@@ -1,7 +1,7 @@
 """Brain masks and the binary morphology behind them.
 
 The morphology runs in the compiled kernels for 3D masks with a standard
-neighbourhood, and in scipy or scikit-image otherwise, with the same result.
+neighbourhood, and in scipy otherwise, with the same result.
 """
 
 from typing import cast
@@ -15,8 +15,6 @@ from scipy.ndimage import (
     generate_binary_structure,
 )
 from scipy.ndimage import label as nd_label
-from skimage.filters import threshold_otsu  # type: ignore
-from skimage.measure import label
 
 from . import _core
 
@@ -170,20 +168,67 @@ def get_largest_connected_component(
     """
     if np.ndim(mask_data) == 3 and np.asarray(mask_data).dtype == np.bool_:
         # same components and tie-break as below, compiled. Only for bool:
-        # label() keeps touching voxels with different nonzero values apart,
-        # so another dtype (e.g. a label map) goes the way below
+        # touching voxels with different nonzero values are kept apart, so
+        # another dtype (e.g. a label map) goes the way below
         return _core.largest_connected_component(mask_data, connectivity=3)
-    # get the largest connected component
-    labelled_mask = cast(npt.NDArray[np.intp], label(mask_data))
-    # voxel count of each component (label 0 is the background); argmax takes
-    # the lowest label among equally large components
-    areas = np.bincount(labelled_mask.ravel())
-    if areas.size <= 1:
-        return np.zeros(np.shape(mask_data), dtype=np.bool_)
-    mask_data = labelled_mask == int(np.argmax(areas[1:])) + 1
+    # as scikit-image's label() did, which this replaced: values are truncated
+    # to integers, and components of equal size rank by their first voxel in C
+    # order
+    values = np.asarray(mask_data).astype(np.intp)
+    structure = generate_binary_structure(values.ndim, values.ndim)
+    largest = np.zeros(values.shape, dtype=np.bool_)
+    best = (0, 0)
+    for value in np.unique(values[values != 0]):
+        labels = cast(tuple, nd_label(values == value, structure))[0]
+        # voxel count of each component (label 0 is everything else); argmax
+        # takes the lowest label, the one that starts first
+        areas = np.bincount(labels.ravel())[1:]
+        component = labels == int(np.argmax(areas)) + 1
+        rank = (int(areas.max()), -int(np.argmax(component)))
+        if rank > best:
+            best, largest = rank, component
+    return largest
 
-    # return the mask
-    return mask_data
+
+def _otsu_threshold(image: npt.NDArray) -> np.number:
+    """Return the threshold that best splits an image in two (Otsu's method).
+
+    The threshold is the histogram bin centre that maximises the variance
+    between the voxels up to it and those above it. The arithmetic is that of
+    ``skimage.filters.threshold_otsu``, so the result is the same to the last
+    bit: keep the single-precision counts and the order of the sums.
+
+    Parameters
+    ----------
+    image : numpy.ndarray
+        Image of any shape. The histogram has one bin per value for an integer
+        image and 256 bins over the range of the data otherwise.
+
+    Returns
+    -------
+    numpy.number
+        Threshold; voxels above it are foreground. The value itself for a
+        constant image.
+    """
+    values = image.reshape(-1)
+    if np.all(values == values[0]):
+        return values[0]
+    if np.issubdtype(values.dtype, np.integer):
+        low, high = int(values.min()), int(values.max())
+        counts = np.bincount(values.astype(np.int64) - low)
+        centers = np.arange(low, high + 1)
+    else:
+        counts, edges = np.histogram(values, bins=256)
+        centers = (edges[:-1] + edges[1:]) / 2.0
+    counts = counts.astype(np.float32)
+
+    # voxel count and mean of the two classes, for a split after each bin
+    weight1 = np.cumsum(counts)
+    weight2 = np.cumsum(counts[::-1])[::-1]
+    mean1 = np.cumsum(counts * centers) / weight1
+    mean2 = (np.cumsum((counts * centers)[::-1]) / weight2[::-1])[::-1]
+    variance = weight1[:-1] * weight2[1:] * (mean1[:-1] - mean2[1:]) ** 2
+    return centers[np.argmax(variance)]
 
 
 def create_brain_mask(
@@ -234,7 +279,7 @@ def _brain_mask_base(mag_shortest: npt.NDArray) -> npt.NDArray[np.bool_]:
     strel = generate_binary_structure(3, 2)
 
     # get the otsu threshold
-    threshold = threshold_otsu(mag_shortest)
+    threshold = _otsu_threshold(mag_shortest)
     mask_data = mag_shortest > threshold
     mask_data = fill_holes(mask_data, strel)
 

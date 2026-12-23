@@ -11,13 +11,13 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from transforms3d.affines import decompose44
 
 from . import _core
 from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
     _finish_warp,
+    _split_affine,
     _store_as_float,
     get_ras_orient_transform,
 )
@@ -107,7 +107,7 @@ def invert_displacement_maps(
     data = displacement_maps_ras.dataobj
 
     # split affine into components
-    translations, rotations, zooms, _ = decompose44(displacement_maps_ras.affine)
+    translations, rotations, zooms = _split_affine(displacement_maps_ras.affine)
 
     # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame the map is composed along, not the physical orientation
@@ -203,7 +203,7 @@ def invert_displacement_field(
     data = displacement_field_ras.get_fdata()
 
     # split affine into components
-    translations, rotations, zooms, _ = decompose44(displacement_field_ras.affine)
+    translations, rotations, zooms = _split_affine(displacement_field_ras.affine)
 
     # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame rather than the physical orientation
@@ -263,7 +263,7 @@ def _kernel_field(
     if data.shape[-1] != 3:
         raise ValueError("Transform data must have size 3 in last axis")
 
-    origin, rotations, zooms, _ = decompose44(transform_ras.affine)
+    origin, rotations, zooms = _split_affine(transform_ras.affine)
     return data, origin, rotations, zooms
 
 
@@ -322,7 +322,7 @@ def compose_transforms(
             chain.append((transform[:3, :3], transform[:3, 3]))
         else:
             chain.append(_kernel_field(transform))
-    origin, rotations, zooms, _ = decompose44(affine)
+    origin, rotations, zooms = _split_affine(affine)
     field = nib.Nifti1Image(
         _core.compose_transforms(shape, origin, rotations, zooms, chain), affine
     ).as_reoriented(from_canonical)
@@ -407,8 +407,8 @@ def resample_image(
     transform_data, tr_origin, tr_rotations, tr_zooms = _kernel_field(transform)
 
     # split affine into components
-    ref_origin, ref_rotations, ref_zooms, _ = decompose44(reference_image_ras.affine)
-    in_origin, in_rotations, in_zooms, _ = decompose44(input_image_ras.affine)
+    ref_origin, ref_rotations, ref_zooms = _split_affine(reference_image_ras.affine)
+    in_origin, in_rotations, in_zooms = _split_affine(input_image_ras.affine)
 
     # call resample function
     resampled_data = _core.resample(
@@ -480,8 +480,8 @@ def compute_hausdorff_distance(
     image2_data = image2_ras.get_fdata()
 
     # split affine into components
-    image1_origin, image1_rotations, image1_zooms, _ = decompose44(image1_ras.affine)
-    image2_origin, image2_rotations, image2_zooms, _ = decompose44(image2_ras.affine)
+    image1_origin, image1_rotations, image1_zooms = _split_affine(image1_ras.affine)
+    image2_origin, image2_rotations, image2_zooms = _split_affine(image2_ras.affine)
 
     # compute hausdorff distance
     hausdorff_distance = _core.compute_hausdorff_distance(
@@ -525,7 +525,7 @@ def compute_jacobian_determinant(
     data = displacement_field_ras.get_fdata()
 
     # split affine into components
-    origin, rotations, zooms, _ = decompose44(displacement_field_ras.affine)
+    origin, rotations, zooms = _split_affine(displacement_field_ras.affine)
 
     # compute jacobian determinant
     jacobian_determinant = _core.compute_jacobian_determinant(

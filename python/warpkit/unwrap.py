@@ -20,7 +20,6 @@ import numpy as np
 import numpy.typing as npt
 from scipy.ndimage import generate_binary_structure
 from scipy.stats import mode
-from skimage.filters import threshold_otsu  # type: ignore
 
 from ._core import (
     phase_slopes,
@@ -40,6 +39,7 @@ from ._masks import (
     _binary_erosion,
     _brain_mask_base,
     _finish_brain_mask,
+    _otsu_threshold,
     create_brain_mask,
     fill_holes,
     get_largest_connected_component,
@@ -126,7 +126,7 @@ def unwrap_phase(
             phase_data, tes, np.ones(shape=mag_data.shape, dtype=np.float32)
         )
 
-        vq_mask = vq > threshold_otsu(vq)
+        vq_mask = vq > _otsu_threshold(vq)
         strel = generate_binary_structure(3, 2)
         vq_mask = fill_holes(vq_mask, strel)
         # get largest connected component

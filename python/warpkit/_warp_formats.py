@@ -6,13 +6,13 @@ are described at :func:`_ras_to_format_matrix`.
 """
 
 import itertools
+import math
 from collections.abc import Sequence
 from typing import cast
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from transforms3d.affines import decompose44
 
 # map axis names to axis codes
 AXIS_MAP = {
@@ -161,6 +161,56 @@ def afni_orientation(affine: npt.NDArray) -> npt.NDArray[np.float64]:
     return best
 
 
+def _split_affine(
+    affine: npt.NDArray | None,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray]:
+    """Split an affine into the origin, axis directions and spacing of its grid.
+
+    These describe a grid to the compiled kernels. The axes are made orthogonal
+    in order, the first keeping its direction, so any shear is dropped. The
+    arithmetic is that of ``transforms3d.affines.decompose44``, so the result is
+    the same to the last bit: keep the order of the operations.
+
+    Parameters
+    ----------
+    affine : numpy.ndarray, shape (4, 4)
+        Voxel-to-world affine, as in ``image.affine``.
+
+    Returns
+    -------
+    origin : numpy.ndarray, shape (3,)
+        World position of the first voxel.
+    directions : numpy.ndarray, shape (3, 3)
+        Unit vectors of the grid axes, in columns; a rotation, without
+        reflection.
+    spacing : numpy.ndarray, shape (3,)
+        Voxel size along each axis. The first is negative if the affine has a
+        reflection.
+
+    Raises
+    ------
+    ValueError
+        If ``affine`` is None, as for an image without one.
+    """
+    if affine is None:
+        raise ValueError("The image has no affine.")
+    x, y, z = np.array(affine[:3, :3]).T
+    size_x = math.sqrt(np.sum(x**2))
+    x /= size_x
+    y -= np.dot(x, y) * x
+    size_y = math.sqrt(np.sum(y**2))
+    y /= size_y
+    z -= np.dot(x, z) * x + np.dot(y, z) * y
+    size_z = math.sqrt(np.sum(z**2))
+    z /= size_z
+
+    directions = np.array([x, y, z]).T
+    if np.linalg.det(directions) < 0:
+        size_x *= -1
+        directions[:, 0] *= -1
+    return affine[:3, 3], directions, np.array([size_x, size_y, size_z])
+
+
 def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.float64]:
     """Matrix from world (RAS) vector components to a warp format's components.
 
@@ -202,7 +252,7 @@ def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.fl
     canonical = affine @ nib.orientations.inv_ornt_aff(ornt, (1, 1, 1))
     # columns: world directions of the grid axes nearest R, A and S (the same
     # decomposition the kernels are given)
-    _, directions, _, _ = decompose44(canonical)
+    _, directions, _ = _split_affine(canonical)
     ras_to_grid = np.linalg.inv(directions)
 
     if format == _GRID_FRAME:
