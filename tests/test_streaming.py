@@ -5,12 +5,14 @@ from typing import Any
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 import pytest
 from nibabel.nifti1 import Nifti1Extension
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit.scripts import apply_warp as apply_warp_module
 from warpkit.scripts._frame_writer import FrameWriter
+from warpkit.scripts._transform_chain import TransformStep
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.utilities import displacement_map_to_field, resample_image
 
@@ -23,7 +25,7 @@ def _load(path) -> nib.Nifti1Image:
     return nib.Nifti1Image.from_filename(path)
 
 
-def _bold(frames, shape=SHAPE, dtype=np.int16) -> nib.Nifti1Image:
+def _bold(frames, shape=SHAPE, dtype: npt.DTypeLike = np.int16) -> nib.Nifti1Image:
     data = np.random.default_rng(0).integers(0, 3000, (*shape, frames)).astype(dtype)
     img = nib.Nifti1Image(data, AFFINE)
     header = img.header
@@ -224,6 +226,77 @@ def test_repetition_time_is_kept(with_reference, tmp_path):
 def test_series_of_one_frame(tmp_path):
     _apply(_bold(1), [_maps(1)], tmp_path / "out.nii")
     assert _load(tmp_path / "out.nii").shape == (*SHAPE, 1)
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+def test_several_images_are_as_if_resampled_one_by_one(extension, n_cpus, tmp_path):
+    echoes = [_bold(9), _bold(9, dtype=np.float32), _bold(9)]
+    echoes[1] = nib.Nifti1Image(np.asarray(echoes[1].dataobj) * 0.3, AFFINE)
+    paths = [tmp_path / f"echo{e}{extension}" for e in range(3)]
+    for echo, path in zip(echoes, paths, strict=True):
+        echo.to_filename(path)
+    _maps(9).to_filename(tmp_path / f"maps{extension}")
+    maps = [tmp_path / f"maps{extension}"]
+
+    outputs = [tmp_path / f"out{e}.nii" for e in range(3)]
+    result = _apply(paths, maps, outputs, n_cpus=n_cpus)
+    assert result.outputs == outputs
+    assert result.output == outputs[0]
+    for path, output in zip(paths, outputs, strict=True):
+        alone = _apply(path, maps, tmp_path / "alone.nii", n_cpus=n_cpus)
+        assert alone.outputs == [tmp_path / "alone.nii"]
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+def test_command_takes_several_images(tmp_path, monkeypatch):
+    names = ["a.nii", "b.nii", "maps.nii", "out_a.nii", "out_b.nii"]
+    a, b, maps, *outputs = [str(tmp_path / name) for name in names]
+    _bold(3).to_filename(a)
+    _bold(3, dtype=np.float32).to_filename(b)
+    _maps(3).to_filename(maps)
+    command = ["wk-apply-warp", "--input", a, b, "--output", *outputs]
+    command += ["--transform", maps, "--transform-type", "map"]
+    monkeypatch.setattr("sys.argv", [*command, "--phase-encoding-axis", "j"])
+    apply_warp_module.main()
+    for path, output in zip((a, b), outputs, strict=True):
+        alone = _apply(path, [maps], tmp_path / "alone.nii").output
+        assert _load(output).dataobj[:].tobytes() == _load(alone).dataobj[:].tobytes()
+
+
+def test_several_images_go_through_a_chain(tmp_path):
+    steps = [TransformStep("map", _maps(3), axis="j")]
+    echoes = [_bold(3), _bold(3, dtype=np.float32)]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=echoes, steps=steps, output=outputs)
+    for echo, output in zip(echoes, outputs, strict=True):
+        alone = _apply(echo, [_maps(3)], tmp_path / "alone.nii").output
+        assert output.read_bytes() == alone.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("second", "outputs", "message"),
+    [
+        (_bold(4), ["a.nii", "b.nii"], "same grid and number of frames"),
+        (_bold(3, shape=(12, 14, 9)), ["a.nii", "b.nii"], "same grid and number"),
+        (
+            nib.Nifti1Image(np.asarray(_bold(3).dataobj), np.diag([2.0, 2, 3, 1])),
+            ["a.nii", "b.nii"],
+            "same grid and number of frames",
+        ),
+        (_bold(3), ["a.nii"], "one output per input"),
+        (_bold(3), ["a.nii", "a.nii"], "more than once"),
+    ],
+)
+def test_several_images_must_match(second, outputs, message, tmp_path):
+    with pytest.raises(ValueError, match=message):
+        _apply([_bold(3), second], [_maps(3)], [tmp_path / name for name in outputs])
+    assert not list(tmp_path.iterdir())
+
+
+def test_no_image_is_an_error():
+    with pytest.raises(ValueError, match="no input image"):
+        _apply([], [_maps(3)], [])
 
 
 @pytest.mark.parametrize("extension", [".nii", ".nii.gz"])

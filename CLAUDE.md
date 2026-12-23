@@ -49,12 +49,15 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   it once, keep no frame, and let `write_output` write them as they come. Only a
   series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
   whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
-  a float64 copy stays on the image. `wk-apply-warp` reads frames in order on the
-  calling thread (a compressed file cannot be read in any other order), resamples
-  several at a time and writes them in order through `_frame_writer.py`
-  (`run_executor(in_order=True)`, at most two frames per CPU in memory):
-  slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
-  both of which read (and may cache) the whole series. Keep the work per frame in
+  a float64 copy stays on the image. `wk-apply-warp` resamples
+  several frames at a time and writes them in order through `_frame_writer.py`
+  (`run_executor(in_order=True)`, at most two frames per CPU in memory). A call
+  handles frame `i` of every input, with one displacement field for all. Read
+  frames through `_dataobj.FrameReader`: threads share it, and it decompresses a
+  `.nii.gz` once from start to end with `gzip`, which takes less than half the
+  time of the `indexed_gzip` that nibabel uses. Slice the frame out of `dataobj`
+  before reorienting or calling `get_fdata`, both of which read (and may cache)
+  the whole series. Keep the work per frame in
   numpy and the kernels. Building nibabel images or working out orientations for
   every frame is many small Python steps, which threads can only take in turn:
   use `_ras_grid` (remembered per grid), `_map_to_vectors` and `_resample_frame`.

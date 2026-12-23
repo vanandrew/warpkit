@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -20,12 +21,12 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _read_slice
+from warpkit._dataobj import FrameReader, _read_slice
 from warpkit._progress import Stage
-from warpkit._warp_formats import _apply_orientation, _ras_grid
+from warpkit._warp_formats import _apply_orientation, _ras_grid, _RasGrid
 from warpkit._warp_kernels import _resample_frame
 from warpkit.concurrency import limits_cpus, run_executor, thread_count
-from warpkit.transforms import same_grid
+from warpkit.transforms import check_distinct_paths, same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     INTERPOLATIONS,
@@ -35,8 +36,13 @@ from warpkit.utilities import (
 from . import epilog
 from ._cli import add_n_cpus_arg, add_verbose_arg, add_version_arg, start_logging
 from ._frame_writer import FrameWriter
-from ._metadata import ensure_image
-from ._transform_chain import TransformChain, TransformStep, build_transform_getter
+from ._metadata import ensure_image, ensure_images
+from ._transform_chain import (
+    ImageSource,
+    TransformChain,
+    TransformStep,
+    build_transform_getter,
+)
 from ._warp_io import check_choice
 
 logger = logging.getLogger(__name__)
@@ -44,28 +50,95 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ApplyWarpResult:
-    """Output path written by :func:`apply_warp`.
+    """Output paths written by :func:`apply_warp`.
 
     Parameters
     ----------
-    output : Path
-        Absolute path of the resampled NIfTI.
+    outputs : list[Path]
+        Absolute paths of the resampled NIfTIs.
 
     Attributes
     ----------
-    output : Path
-        Absolute path of the resampled NIfTI.
+    outputs : list[Path]
+        Absolute paths of the resampled NIfTIs, in the order of the inputs.
     """
 
-    output: Path
+    outputs: list[Path]
+
+    @property
+    def output(self) -> Path:
+        """Absolute path of the resampled NIfTI, or of the first of several."""
+        return self.outputs[0]
+
+
+@dataclass(frozen=True, slots=True)
+class _Job:
+    """One image to resample: where its frames come from and go to."""
+
+    frames: FrameReader
+    input_grid: _RasGrid
+    output_grid: _RasGrid
+    writer: FrameWriter
+    dtype: np.dtype[Any]
+
+
+def _prepare(
+    input_img: nib.Nifti1Image,
+    reference: nib.Nifti1Image | None,
+    output: PathLike[str] | str,
+    interpolation: str,
+) -> _Job:
+    """Work out the grids, header and data type of an output image.
+
+    ``reference`` defines the output grid; None stands for the input's own.
+    """
+    is_series = input_img.ndim == 4
+    grid_img = input_img if reference is None else reference
+    # "nearest" keeps integer labels as they are. Anything else is saved as
+    # float32: the reference's data type may be too coarse, and scaling to an
+    # integer type would need the range of the whole series.
+    dtype = np.asarray(
+        _read_slice(input_img.dataobj, (slice(1),) * input_img.ndim)
+    ).dtype
+    if interpolation != "nearest" or not np.issubdtype(dtype, np.integer):
+        dtype = np.dtype(np.float32)
+    header = grid_img.header.copy()
+    zoom_t = None
+    if is_series:
+        in_header = input_img.header
+        zoom_t = float(np.asarray(in_header.get_zooms())[3])
+        header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
+    shape = grid_img.shape[:3]
+    writer = FrameWriter(
+        Path(str(output)).resolve(),
+        (*shape, input_img.shape[3]) if is_series else shape,
+        np.asarray(grid_img.affine),
+        header,
+        dtype,
+        zoom_t=zoom_t,
+    )
+    return _Job(
+        FrameReader(input_img.dataobj),
+        _ras_grid(input_img),
+        _ras_grid(grid_img),
+        writer,
+        dtype,
+    )
+
+
+def _as_list(images: ImageSource | Sequence[ImageSource]) -> list[ImageSource]:
+    """Return one image, or several, as a list."""
+    if isinstance(images, str | PathLike | nib.Nifti1Image):
+        return [images]
+    return list(images)
 
 
 @limits_cpus()
 def apply_warp(
     *,
-    input: PathLike[str] | str | nib.Nifti1Image,
+    input: ImageSource | Sequence[ImageSource],
     transform: Sequence[PathLike[str] | str | nib.Nifti1Image] | None = None,
-    output: PathLike[str] | str,
+    output: PathLike[str] | str | Sequence[PathLike[str] | str],
     transform_type: str | None = None,
     reference: PathLike[str] | str | nib.Nifti1Image | None = None,
     phase_encoding_axis: str | None = None,
@@ -82,14 +155,18 @@ def apply_warp(
     resampled at a time, at most two per CPU, so memory use does not grow with the
     length of a series given as files.
 
+    Several inputs on the same grid, such as the echoes of a run, can be resampled
+    through the same transform in one call, which is faster than one call for each.
+
     Give either ``transform``, for one displacement transform, or ``steps``, for a
     chain that may mix displacement maps, fields and affines. A chain is combined
     first, so the image is interpolated only once.
 
     Parameters
     ----------
-    input : PathLike[str] or str or nib.Nifti1Image
-        Image to resample (3D or 4D), as a file path or a loaded image.
+    input : PathLike[str] or str or nib.Nifti1Image, or a sequence of them
+        Image to resample (3D or 4D), as a file path or a loaded image. Several
+        images must have the same grid and number of frames.
     transform : Sequence[PathLike[str] or str or nib.Nifti1Image]
         One or more displacement transforms, as file paths or loaded images.
         A single transform may be a displacement map (3D, or 4D with frames
@@ -97,8 +174,8 @@ def apply_warp(
         or 5D ``(X, Y, Z, T, 3)`` for a series). Several transforms form a
         per-frame series and must each be a 4D ``(X, Y, Z, 3)`` field.
         Not used with ``steps``.
-    output : PathLike[str] or str
-        Path of the output NIfTI. It is written under a temporary name in the
+    output : PathLike[str] or str, or a sequence of them
+        Path of the output NIfTI, one for each input. It is written under a temporary name in the
         same folder and put in place when complete. Saved as float32, except for
         integer labels resampled with ``"nearest"``.
     transform_type : str
@@ -133,7 +210,7 @@ def apply_warp(
     Returns
     -------
     ApplyWarpResult
-        Absolute path of the written image. A 4D input gives a 4D
+        Absolute paths of the written images. A 4D input gives a 4D
         output with one frame per input frame.
 
     Raises
@@ -142,7 +219,8 @@ def apply_warp(
         If ``transform_type``, ``format``, ``phase_encoding_axis`` or
         ``interpolation`` is not an accepted value; if ``phase_encoding_axis`` is
         missing for a map; if both or neither of ``transform`` and ``steps`` are
-        given; if a step cannot be used;
+        given; if a step cannot be used; if the inputs differ in grid or number of
+        frames, or there is not one output for each;
         if the input or a transform has an unsupported shape; or if a
         multi-frame transform is applied to a 3D input or its frame count
         differs from the input's.
@@ -163,7 +241,18 @@ def apply_warp(
         check_choice("phase_encoding_axis", phase_encoding_axis, AXIS_MAP)
     check_choice("interpolation", interpolation, INTERPOLATIONS)
 
-    input_img = ensure_image(input)
+    input_imgs = ensure_images(_as_list(input))
+    output_paths = [output] if isinstance(output, str | PathLike) else list(output)
+    if not input_imgs:
+        raise ValueError("no input image given")
+    if len(output_paths) != len(input_imgs):
+        raise ValueError(
+            f"got {len(input_imgs)} input image(s) but {len(output_paths)} output "
+            "path(s); give one output per input"
+        )
+    check_distinct_paths(output_paths)
+    # the transforms are worked out for this one, and hold for the others
+    input_img = input_imgs[0]
 
     if input_img.ndim == 3:
         n_input = 1
@@ -174,6 +263,13 @@ def apply_warp(
             f"input image must be 3D or 4D; got {input_img.ndim}D shape "
             f"{input_img.shape}"
         )
+    for number, other in enumerate(input_imgs[1:], start=2):
+        if other.shape != input_img.shape or not same_grid(other, input_img):
+            raise ValueError(
+                "input images must have the same grid and number of frames; image "
+                f"{number}, of shape {other.shape}, differs from the first, of shape "
+                f"{input_img.shape}"
+            )
 
     chain = None
     if steps is not None:
@@ -186,22 +282,14 @@ def apply_warp(
                 "image for the output grid"
             )
 
-    reference_img: nib.Nifti1Image
-    if reference is not None:
-        reference_img = ensure_image(reference)
-    elif input_img.ndim == 3:
-        reference_img = input_img
-    else:
-        reference_img = nib.Nifti1Image(
-            np.asarray(_read_slice(input_img.dataobj, (..., 0))),
-            input_img.affine,
-            input_img.header,
-        )
+    reference_img = None if reference is None else ensure_image(reference)
 
     if chain is not None:
         n_transform, kind = chain.n_frames, "steps"
         logger.info("Steps, from input to output:\n%s", chain.describe())
-        get_transform = chain.displacements(reference_img)
+        get_transform = chain.displacements(
+            input_img if reference_img is None else reference_img
+        )
     else:
         # checked at the top
         assert transform is not None and transform_type is not None
@@ -225,73 +313,53 @@ def apply_warp(
         )
 
     logger.info(
-        f"Input frames: {n_input}; transform frames: {n_transform} "
-        f"(type={kind}); interpolation: {interpolation}"
+        f"Input images: {len(input_imgs)}; frames: {n_input}; transform frames: "
+        f"{n_transform} (type={kind}); interpolation: {interpolation}"
     )
 
-    is_series = input_img.ndim == 4
-    # "nearest" keeps integer labels as they are. Anything else is saved as
-    # float32: the reference's data type may be too coarse, and scaling to an
-    # integer type would need the range of the whole series.
-    in_dtype = np.asarray(
-        _read_slice(input_img.dataobj, (slice(1),) * input_img.ndim)
-    ).dtype
-    keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
-    header = reference_img.header.copy()
-    zoom_t = None
-    if is_series:
-        in_header = input_img.header
-        zoom_t = float(np.asarray(in_header.get_zooms())[3])
-        header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
+    jobs = [
+        _prepare(img, reference_img, path, interpolation)
+        for img, path in zip(input_imgs, output_paths, strict=True)
+    ]
 
-    out_dtype = in_dtype if keep_integers else np.dtype(np.float32)
-    writer = FrameWriter(
-        Path(str(output)).resolve(),
-        (*reference_img.shape[:3], n_input) if is_series else reference_img.shape[:3],
-        np.asarray(reference_img.affine),
-        header,
-        out_dtype,
-        zoom_t=zoom_t,
-    )
+    def resample(i: int) -> list[npt.NDArray[Any]]:
+        """Return frame ``i`` of every image."""
+        field = get_transform(i if n_transform > 1 else 0)
+        return [
+            # in the output's data type, so that waiting frames take less memory
+            _apply_orientation(
+                _resample_frame(
+                    job.output_grid,
+                    job.frames.read(i),
+                    job.input_grid,
+                    field,
+                    interpolation,
+                ).astype(job.dtype, copy=False),
+                job.output_grid.from_ras,
+            )
+            for job in jobs
+        ]
 
-    output_grid, input_grid = _ras_grid(reference_img), _ras_grid(input_img)
+    with ExitStack() as writers, Stage("Resampling", n_input) as stage:
+        for job in jobs:
+            writers.enter_context(job.writer)
 
-    def read_frames() -> Iterator[tuple[int, npt.NDArray[Any]]]:
-        # read here, one after the other: a compressed file cannot be read in
-        # any other order without starting over
-        for i in range(n_input):
-            index = (..., i) if is_series else ...
-            yield i, np.asarray(_read_slice(input_img.dataobj, index))
-
-    def resample(i: int, data: npt.NDArray[Any]) -> npt.NDArray[Any]:
-        resampled = _resample_frame(
-            output_grid,
-            data,
-            input_grid,
-            get_transform(i if n_transform > 1 else 0),
-            interpolation,
-        )
-        # in the output's data type, so that waiting frames take less memory
-        return _apply_orientation(
-            resampled.astype(out_dtype, copy=False), output_grid.from_ras
-        )
-
-    with writer, Stage("Resampling", n_input) as stage:
-
-        def write(_i: int, frame: npt.NDArray[Any]) -> None:
-            writer.write(frame)
+        def write(_i: int, frames: list[npt.NDArray[Any]]) -> None:
+            for job, frame in zip(jobs, frames, strict=True):
+                job.writer.write(frame)
             stage.step()
 
         run_executor(
             thread_count(),
             resample,
-            read_frames(),
+            zip(range(n_input)),
             post_fn=write,
             n_items=n_input,
             in_order=True,
         )
-    logger.info("Saved %s", writer.path)
-    return ApplyWarpResult(output=writer.path)
+    for job in jobs:
+        logger.info("Saved %s", job.writer.path)
+    return ApplyWarpResult(outputs=[job.writer.path for job in jobs])
 
 
 def main() -> None:
@@ -319,7 +387,12 @@ def main() -> None:
     parser.add_argument(
         "--input",
         required=True,
-        help="Image to resample (3D or 4D).",
+        nargs="+",
+        help=(
+            "Image to resample (3D or 4D). Give several, such as the echoes of a "
+            "run, to resample them all through the same transform; they must have "
+            "the same grid and number of frames."
+        ),
     )
     parser.add_argument(
         "--reference",
@@ -339,7 +412,8 @@ def main() -> None:
     parser.add_argument(
         "--output",
         required=True,
-        help="Output NIfTI path.",
+        nargs="+",
+        help="Output NIfTI path, one for each --input in the same order.",
     )
     parser.add_argument(
         "--transform-type",
