@@ -1,12 +1,16 @@
 """Voxelwise linear models used by the MEDIC field-map fit."""
 
+from typing import Any
+
 import numpy as np
 import numpy.typing as npt
 
 
 def weighted_regression(
-    x: npt.NDArray, y: npt.NDArray, w: npt.NDArray
-) -> tuple[npt.NDArray, npt.NDArray]:
+    x: npt.NDArray[np.floating[Any]],
+    y: npt.NDArray[np.floating[Any]],
+    w: npt.NDArray[np.floating[Any]],
+) -> tuple[npt.NDArray[np.floating[Any]], npt.NDArray[np.floating[Any]]]:
     """Fit a single-parameter weighted linear regression independently for every voxel.
 
     For each column (voxel) ``v`` this fits the no-intercept model

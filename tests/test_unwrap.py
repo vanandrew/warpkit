@@ -1,5 +1,4 @@
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -834,11 +833,12 @@ def test_svd_filtering_rounds_reconstruction_to_float32():
 
 
 def _load(path) -> nib.Nifti1Image:
-    return cast(nib.Nifti1Image, nib.load(path))
+    return nib.Nifti1Image.from_filename(path)
 
 
 def _file_like(img: nib.Nifti1Image) -> str:
-    return str(cast(ArrayProxy, img.dataobj).file_like)
+    assert isinstance(img.dataobj, ArrayProxy)
+    return str(img.dataobj.file_like)
 
 
 def test_decompressed_inputs_read_the_same_data(tmp_path):

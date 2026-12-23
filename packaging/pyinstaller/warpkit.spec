@@ -17,7 +17,7 @@ SCRIPTS = [
 ]
 
 # nibabel + indexed_gzip rely on string-based imports that PyInstaller's static
-# analysis misses; everything else (numpy/scipy/skimage/transforms3d) has a hook
+# analysis misses; everything else (numpy/scipy) has a hook
 # shipped with PyInstaller.
 HIDDEN_IMPORTS = [
     "indexed_gzip",

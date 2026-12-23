@@ -21,7 +21,6 @@ import re
 from collections.abc import Callable, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -215,7 +214,7 @@ def _read_each(
     files: Sequence[Path], read: Callable[[Path], npt.NDArray[np.float64]]
 ) -> npt.NDArray[np.float64]:
     """Read every file and check that the result is a stack of usable affines."""
-    stacks = []
+    stacks: list[npt.NDArray[np.float64]] = []
     for file in files:
         matrices = read(file)
         for index, matrix in enumerate(matrices):
@@ -223,14 +222,15 @@ def _read_each(
             if not np.isfinite(matrix).all():
                 raise ValueError(f"{where} has values that are not finite")
             # relative to the size of the columns, so scaling does not matter
-            scale = np.prod(np.linalg.norm(matrix[:3, :3], axis=0))
-            if abs(np.linalg.det(matrix[:3, :3])) <= 1e-9 * scale:
+            linear: npt.NDArray[np.float64] = matrix[:3, :3]
+            scale = np.prod(np.linalg.norm(linear, axis=0))
+            if abs(np.linalg.det(linear)) <= 1e-9 * scale:
                 raise ValueError(f"{where} matrix is singular")
         stacks.append(matrices)
     return np.concatenate(stacks)
 
 
-def _homogeneous(top: npt.NDArray) -> npt.NDArray[np.float64]:
+def _homogeneous(top: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     """Complete ``(N, 3, 4)`` matrices with the constant last row."""
     matrices = np.zeros((len(top), 4, 4))
     matrices[:, :3] = top
@@ -311,7 +311,7 @@ def _read_fsl(path: Path) -> npt.NDArray[np.float64]:
 
 def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
     """Raise ValueError if FSL may read an image's x axis the other way round."""
-    header = cast(nib.Nifti1Header, img.header)
+    header = img.header
     # FLIRT flips x only if every stored orientation is right-handed. If the two
     # differ, one of them has left and right swapped, and tools choose differently.
     right_handed = {
@@ -381,7 +381,7 @@ def _parse_itk_text(
         transforms[-1][key] = value
     if not transforms:
         raise ValueError(f"{path}: no transforms in this file")
-    parsed = []
+    parsed: list[tuple[str, npt.NDArray[np.float64], npt.NDArray[np.float64]]] = []
     for index, entry in enumerate(transforms):
         try:
             parameters, fixed = (
@@ -405,7 +405,9 @@ def _parse_itk_matlab(
     try:
         # lists every variable, where loadmat keeps the last of any that share a name
         names = [name for name, _, _ in whosmat(str(path))]
-        variables = loadmat(str(path))
+        # deprecated only for sparse matrices, which transforms do not hold; the
+        # argument that settles it is missing from the oldest scipy we support
+        variables = loadmat(str(path))  # pyright: ignore[reportDeprecated]
     except Exception as error:  # scipy raises many types on a file it cannot parse
         raise ValueError(
             f"{path}: not an ITK transform file (a FLIRT .mat is format 'fsl')"
@@ -453,15 +455,21 @@ def _itk_matrix(
 _Linear = tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
 
 
-def _itk_affine(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
+def _itk_affine(
+    parameters: npt.NDArray[np.float64], fixed: npt.NDArray[np.float64]
+) -> _Linear:
     return parameters[:9].reshape(3, 3), parameters[9:]
 
 
-def _itk_translation(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
+def _itk_translation(
+    parameters: npt.NDArray[np.float64], fixed: npt.NDArray[np.float64]
+) -> _Linear:
     return np.eye(3), parameters
 
 
-def _itk_euler(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
+def _itk_euler(
+    parameters: npt.NDArray[np.float64], fixed: npt.NDArray[np.float64]
+) -> _Linear:
     (cx, cy, cz), (sx, sy, sz) = np.cos(parameters[:3]), np.sin(parameters[:3])
     about_x = np.array([[1, 0, 0], [0, cx, -sx], [0, sx, cx]])
     about_y = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
@@ -471,7 +479,9 @@ def _itk_euler(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
     return about_z @ about_x @ about_y, parameters[3:]
 
 
-def _itk_versor(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
+def _itk_versor(
+    parameters: npt.NDArray[np.float64], fixed: npt.NDArray[np.float64]
+) -> _Linear:
     """Rigid transform whose rotation is the vector part of a unit quaternion."""
     vector = np.asarray(parameters[:3], dtype=np.float64)
     norm = np.linalg.norm(vector)
@@ -490,13 +500,18 @@ def _itk_versor(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
     return rotation, parameters[3:6]
 
 
-def _itk_similarity(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
+def _itk_similarity(
+    parameters: npt.NDArray[np.float64], fixed: npt.NDArray[np.float64]
+) -> _Linear:
     rotation, translation = _itk_versor(parameters, fixed)
     return parameters[6] * rotation, translation
 
 
 # type -> number of parameters, and the function giving its matrix and translation
-_ITK_LINEAR: dict[str, tuple[int, Callable[[npt.NDArray, npt.NDArray], _Linear]]] = {
+_ITK_LINEAR: dict[
+    str,
+    tuple[int, Callable[[npt.NDArray[np.float64], npt.NDArray[np.float64]], _Linear]],
+] = {
     "AffineTransform": (12, _itk_affine),
     "MatrixOffsetTransformBase": (12, _itk_affine),
     "Euler3DTransform": (6, _itk_euler),

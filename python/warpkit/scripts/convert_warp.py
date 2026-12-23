@@ -319,7 +319,7 @@ def convert_warp(
     return ConvertWarpResult(output=out_paths_resolved)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-convert-warp`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`convert_warp` with

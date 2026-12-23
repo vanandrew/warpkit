@@ -6,6 +6,7 @@ of 2*pi, which :func:`_select_branch` picks.
 """
 
 import logging
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -20,7 +21,21 @@ from ._masks import _brain_mask_base, _finish_brain_mask
 BRANCH_CANDIDATES = (-1, 0, 1)
 
 
-def get_dual_echo_fieldmap(phases, tes, mags, mask):
+# what _evaluate_branch returns: intercept, offset, field map, unwrapped phases
+type _Branch = tuple[
+    float,
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+]
+
+
+def get_dual_echo_fieldmap(
+    phases: npt.NDArray[np.float32],
+    tes: npt.NDArray[np.float32],
+    mags: npt.NDArray[np.float32],
+    mask: npt.NDArray[np.bool_],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Unwrap multi-echo phase and compute a field map from the first two echoes.
 
     All echoes are unwrapped jointly with ``romeo_unwrap4d`` (ROMEO weights,
@@ -77,7 +92,7 @@ def _evaluate_branch(
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
     mags: npt.NDArray[np.float32] | None = None,
-):
+) -> _Branch:
     """Evaluate one candidate global 2*pi branch of the phase difference.
 
     The unwrapped phase difference is shifted by ``2*pi*n_wraps``, the
@@ -157,7 +172,9 @@ def _evaluate_branch(
     return intercept, offset, fieldmap, unwrapped_phases
 
 
-def _weighted_median(values: npt.NDArray, weights: npt.NDArray) -> float:
+def _weighted_median(
+    values: npt.NDArray[np.floating[Any]], weights: npt.NDArray[np.floating[Any]]
+) -> float:
     """Compute the weighted median of an array.
 
     Parameters
@@ -233,7 +250,7 @@ def _select_branch(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
-    evaluated_out: dict | None = None,
+    evaluated_out: dict[int, _Branch] | None = None,
 ) -> tuple[int, dict[int, float]]:
     """Select the global 2*pi branch of the unwrapped phase difference.
 
@@ -371,7 +388,7 @@ def _mcpc_3d_s(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     voxel_mask: npt.NDArray[np.bool_] | None = None,
-) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray[np.float32]]:
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Estimate the per-voxel phase offset with MCPC-3D-S.
 
     The complex phase difference between the two echoes is unwrapped in 3D
@@ -432,7 +449,7 @@ def _mcpc_3d_s(
     if voxel_mask is None:
         voxel_mask = _finish_brain_mask(_brain_mask_base(mag0), -2)
 
-    evaluated: dict = {}
+    evaluated: dict[int, _Branch] = {}
     n_wraps, scores = _select_branch(
         unwrapped_diff,
         phase0,

@@ -1,6 +1,7 @@
 """Spatial and temporal filtering of field maps with truncated SVDs."""
 
 import logging
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -8,9 +9,9 @@ from scipy.ndimage import gaussian_filter
 
 
 def _replace_in_union(
-    field_maps: npt.NDArray,
+    field_maps: npt.NDArray[np.floating[Any]],
     union_mask: npt.NDArray[np.bool_],
-    recon: npt.NDArray,
+    recon: npt.NDArray[np.floating[Any]],
     select: npt.NDArray[np.bool_],
 ) -> None:
     """Overwrite selected field-map voxels in place with an SVD reconstruction.
@@ -40,7 +41,9 @@ def _replace_in_union(
     field_maps[union_mask] = values
 
 
-def _rank_k_reconstruction(x: npt.NDArray, k: int) -> npt.NDArray[np.float64]:
+def _rank_k_reconstruction(
+    x: npt.NDArray[np.floating[Any]], k: int
+) -> npt.NDArray[np.float64]:
     """Return the best rank-``k`` approximation of a tall matrix.
 
     This is ``u[:, :k] * s[:k] @ vt[:k]`` from the thin SVD of ``x``, which
@@ -73,13 +76,13 @@ def _rank_k_reconstruction(x: npt.NDArray, k: int) -> npt.NDArray[np.float64]:
 
 
 def svd_filtering(
-    field_maps: npt.NDArray,
-    new_masks: npt.NDArray,
+    field_maps: npt.NDArray[np.floating[Any]],
+    new_masks: npt.NDArray[np.integer[Any]],
     voxel_size: float,
     n_frames: int,
     border_filt: tuple[int, int],
     svd_filt: int,
-):
+) -> None:
     """Denoise a 4D field map in place with temporal SVD filtering.
 
     Two optional stages are applied, both over the union of all frame masks:

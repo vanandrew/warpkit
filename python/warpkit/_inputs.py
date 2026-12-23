@@ -2,17 +2,38 @@
 
 import gzip
 import logging
+import math
 import shutil
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import cast
+from typing import Any, Protocol
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 from nibabel.arrayproxy import ArrayProxy
+
+from ._dataobj import _read_slice
+
+
+class _FileData(Protocol):
+    """The attributes of nibabel's ``ArrayProxy`` used here, which it leaves untyped."""
+
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def dtype(self) -> np.dtype[Any]: ...
+    @property
+    def offset(self) -> int: ...
+    @property
+    def slope(self) -> float: ...
+    @property
+    def inter(self) -> float: ...
+    @property
+    def order(self) -> str | None: ...
 
 
 def _require_affines(imgs: Sequence[nib.Nifti1Image]) -> None:
@@ -23,9 +44,9 @@ def _require_affines(imgs: Sequence[nib.Nifti1Image]) -> None:
 
 def _same_affine(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
     """Return whether two images have the same affine, to within 1e-3."""
-    return np.allclose(
-        cast(np.ndarray, a.affine), cast(np.ndarray, b.affine), rtol=1e-3, atol=1e-3
-    )
+    if a.affine is None or b.affine is None:
+        return False
+    return np.allclose(a.affine, b.affine, rtol=1e-3, atol=1e-3)
 
 
 def _select_frames(
@@ -50,7 +71,8 @@ def _select_frames(
     list[nibabel.Nifti1Image]
         4D images whose frame ``i`` is input frame ``frames[i]``.
     """
-    selected = []
+    selected: list[nib.Nifti1Image] = []
+    data: npt.NDArray[Any]
     for img in imgs:
         if img.ndim == 3:
             frame_list = frames if frames is not None else [0]
@@ -59,26 +81,28 @@ def _select_frames(
             selected.append(img)
             continue
         else:
-            data = np.stack([img.dataobj[..., f] for f in frames], axis=-1)
+            data = np.stack(
+                [_read_slice(img.dataobj, (..., f)) for f in frames], axis=-1
+            )
         selected.append(nib.Nifti1Image(data, img.affine, img.header))
     return selected
 
 
-def _gzipped_proxy(img: nib.Nifti1Image) -> ArrayProxy | None:
-    """Return the image's data proxy if it reads a gzipped file, else None."""
+def _gzipped_source(img: nib.Nifti1Image) -> tuple[str | Path, _FileData] | None:
+    """Return the gzipped file an image reads and its proxy, or None if there is none."""
     proxy = img.dataobj
     if type(proxy) is not ArrayProxy:
         return None
     file_like = proxy.file_like
     if not isinstance(file_like, str | Path) or not str(file_like).endswith(".gz"):
         return None
-    return proxy
+    return file_like, proxy
 
 
 @contextmanager
 def _decompressed_inputs(
     imgs: Sequence[nib.Nifti1Image], n_cpus: int
-) -> Iterator[list[nib.Nifti1Image]]:
+) -> Generator[list[nib.Nifti1Image]]:
     """Give gzipped images an uncompressed copy of their data for the duration.
 
     MEDIC reads every magnitude frame three times (unwrapping, the temporal
@@ -105,16 +129,18 @@ def _decompressed_inputs(
         The images, in the same order. The uncompressed copies are deleted
         when the context exits, so the images must not be read after that.
     """
-    proxies = [_gzipped_proxy(img) for img in imgs]
-    gzipped = [i for i, p in enumerate(proxies) if p is not None]
+    gzipped = {
+        i: source
+        for i, img in enumerate(imgs)
+        if (source := _gzipped_source(img)) is not None
+    }
     if not gzipped:
         yield list(imgs)
         return
     with tempfile.TemporaryDirectory(prefix="warpkit-") as tmp:
         needed = 0
-        for i in gzipped:
-            proxy = cast(ArrayProxy, proxies[i])
-            needed += proxy.offset + int(np.prod(proxy.shape)) * proxy.dtype.itemsize
+        for _, proxy in gzipped.values():
+            needed += proxy.offset + math.prod(proxy.shape) * proxy.dtype.itemsize
         free = shutil.disk_usage(tmp).free
         # leave room for whatever else wants the temporary directory
         if needed > free // 2:
@@ -128,9 +154,9 @@ def _decompressed_inputs(
             return
 
         def decompress(i: int) -> nib.Nifti1Image:
-            proxy = cast(ArrayProxy, proxies[i])
+            source, proxy = gzipped[i]
             path = Path(tmp) / f"{i}.nii"
-            with gzip.open(proxy.file_like, "rb") as src, open(path, "wb") as dst:
+            with gzip.open(source, "rb") as src, open(path, "wb") as dst:
                 shutil.copyfileobj(src, dst, 1 << 22)
             spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
             new_proxy = ArrayProxy(str(path), spec, order=proxy.order)

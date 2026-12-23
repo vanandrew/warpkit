@@ -13,11 +13,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
 import numpy as np
 
+from warpkit._dataobj import _read_slice
 from warpkit.transforms import same_grid
 from warpkit.utilities import (
     AXIS_MAP,
@@ -182,7 +182,7 @@ def apply_warp(
         reference_img = input_img
     else:
         reference_img = nib.Nifti1Image(
-            np.asarray(input_img.dataobj[..., 0]),
+            np.asarray(_read_slice(input_img.dataobj, (..., 0))),
             input_img.affine,
             input_img.header,
         )
@@ -192,9 +192,11 @@ def apply_warp(
         print(f"  steps, from input to output:\n{chain.describe()}")
         get_transform = chain.displacements(reference_img)
     else:
+        # checked at the top
+        assert transform is not None and transform_type is not None
         n_transform, kind, get_transform = build_transform_getter(
-            cast(Sequence[PathLike[str] | str | nib.Nifti1Image], transform),
-            transform_type=cast(str, transform_type),
+            transform,
+            transform_type=transform_type,
             phase_encoding_axis=phase_encoding_axis,
             in_format=format,
             moving=input_img,
@@ -220,12 +222,14 @@ def apply_warp(
     # "nearest" keeps integer labels as they are. Anything else is saved as
     # float32: the reference's data type may be too coarse, and scaling to an
     # integer type would need the range of the whole series.
-    in_dtype = np.asarray(input_img.dataobj[(slice(1),) * input_img.ndim]).dtype
+    in_dtype = np.asarray(
+        _read_slice(input_img.dataobj, (slice(1),) * input_img.ndim)
+    ).dtype
     keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
-    header = cast(nib.Nifti1Header, reference_img.header).copy()
+    header = reference_img.header.copy()
     zoom_t = None
     if is_series:
-        in_header = cast(nib.Nifti1Header, input_img.header)
+        in_header = input_img.header
         zoom_t = float(np.asarray(in_header.get_zooms())[3])
         header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
 
@@ -240,7 +244,11 @@ def apply_warp(
     print(f"Saving resampled image to {writer.path}...")
     with writer:
         for i in range(n_input):
-            data = input_img.dataobj[..., i] if is_series else input_img.dataobj
+            data = (
+                _read_slice(input_img.dataobj, (..., i))
+                if is_series
+                else input_img.dataobj
+            )
             frame_img = nib.Nifti1Image(
                 np.asarray(data), input_img.affine, input_img.header
             )
@@ -257,7 +265,7 @@ def apply_warp(
     return ApplyWarpResult(output=writer.path)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-apply-warp`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`apply_warp` with

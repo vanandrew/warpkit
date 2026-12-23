@@ -1,5 +1,6 @@
 import logging
-from typing import cast
+import subprocess
+import sys
 
 import nibabel as nib
 import numpy as np
@@ -7,6 +8,8 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.ndimage import binary_fill_holes, generate_binary_structure
 
+from warpkit._masks import _otsu_threshold
+from warpkit._warp_formats import _reorient, _split_affine
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -45,7 +48,7 @@ def test_rescale_phase_wide_int16_range_does_not_overflow():
     """int16 phase spanning more than 32767 must be rescaled in float, not in
     the input dtype (where data - min and max - min overflow)."""
     data = np.array([-32000, -16000, 0, 16000, 32000], dtype=np.int16)
-    low, high = cast(float, data.min()), cast(float, data.max())
+    low, high = float(data.min()), float(data.max())
     out = rescale_phase(data, min=low, max=high)
     assert_allclose(out, [-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi], atol=1e-12)
 
@@ -134,7 +137,7 @@ def test_get_x_orient_transform_roundtrip_lps():
     affine = np.diag([-1.0, -1.0, 1.0, 1.0])
     img = nib.Nifti1Image(np.zeros((3, 3, 3), dtype=np.float32), affine)
     to_canonical, from_canonical = get_x_orient_transform(img, "RAS")
-    reoriented = img.as_reoriented(to_canonical).as_reoriented(from_canonical)
+    reoriented = _reorient(_reorient(img, to_canonical), from_canonical)
     # nibabel types affine as Optional[ndarray]; we know both inputs are real.
     assert reoriented.affine is not None and img.affine is not None
     assert_allclose(reoriented.affine, img.affine)
@@ -476,7 +479,7 @@ def test_convert_warp_does_not_modify_input(file_backed, tmp_path):
     warp = nib.Nifti1Image(data.copy(), np.eye(4))
     if file_backed:
         warp.to_filename(tmp_path / "warp.nii")
-        warp = cast(nib.Nifti1Image, nib.load(tmp_path / "warp.nii"))
+        warp = nib.Nifti1Image.from_filename(tmp_path / "warp.nii")
         warp.get_fdata()  # populate nibabel's cache
     first = convert_warp(warp, in_type="fsl", out_type="itk").get_fdata().copy()
     assert_allclose(warp.get_fdata(), data)  # input untouched after one call
@@ -630,7 +633,7 @@ def test_same_sign_matches_reference(seed, tmp_path):
         b[...] = rng.choice([-5.0, 5.0])
     assert _same_sign(a, b) == _reference_same_sign(a, b)
     nib.Nifti1Image(b, np.eye(4)).to_filename(tmp_path / "b.nii")
-    lazy = cast(nib.Nifti1Image, nib.load(tmp_path / "b.nii")).dataobj
+    lazy = nib.Nifti1Image.from_filename(tmp_path / "b.nii").dataobj
     assert _same_sign(a, lazy) == _reference_same_sign(a, b)
 
 
@@ -854,9 +857,10 @@ def _linear_field_image(
     Returns the itk-format field image and the world coordinates of each voxel.
     """
     from nibabel.affines import apply_affine
-    from transforms3d.euler import euler2mat
+    from scipy.spatial.transform import Rotation
 
-    rotation = euler2mat(*np.deg2rad(euler_deg)) @ np.diag(flips)
+    rotation = Rotation.from_euler("xyz", euler_deg, degrees=True).as_matrix()
+    rotation = rotation @ np.diag(flips)
     affine = np.eye(4)
     affine[:3, :3] = rotation @ np.diag(zooms)
     affine[:3, 3] = [-30.0, 20.0, -10.0]
@@ -1033,12 +1037,12 @@ def test_binary_erosion_and_dilation_match_scipy(connectivity):
 def test_largest_connected_component_matches_skimage(connectivity):
     """Same component as skimage's labelling, including the lowest-label
     choice among equally large components."""
-    from skimage.measure import label
+    label = pytest.importorskip("skimage.measure").label
 
     from warpkit._core import largest_connected_component
 
     def reference(mask):
-        labels = cast(np.ndarray, label(mask, connectivity=connectivity))
+        labels = np.asarray(label(mask, connectivity=connectivity))
         areas = np.bincount(labels.ravel())
         if areas.size <= 1:
             return np.zeros(mask.shape, dtype=bool)
@@ -1058,7 +1062,7 @@ def test_largest_connected_component_matches_skimage(connectivity):
         )
 
 
-def test_get_largest_connected_component_2d_uses_skimage():
+def test_get_largest_connected_component_2d():
     mask = np.zeros((5, 5), dtype=bool)
     mask[0, 0] = True
     mask[2:4, 2:4] = True
@@ -1088,14 +1092,128 @@ def test_morphology_handles_zero_size_axes(shape):
         np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("dtype", [bool, np.int16])
+@pytest.mark.parametrize("shape", [(0,), (0, 5), (0, 3, 4)])
+def test_get_largest_connected_component_of_an_array_without_elements(shape, dtype):
+    out = get_largest_connected_component(np.zeros(shape, dtype=dtype))
+    assert out.shape == shape and out.dtype == np.bool_
+
+
 def test_get_largest_connected_component_keeps_labels_apart():
-    """Non-boolean input goes through skimage's labelling, which keeps touching
-    voxels with different nonzero values in separate components."""
+    """In non-boolean input, touching voxels with different nonzero values are
+    in separate components."""
     labels = np.zeros((1, 1, 5), dtype=np.int8)
     labels[0, 0] = [2, 2, 1, 1, 1]
-    # off the bool annotation on purpose: main accepted label maps here
-    out = get_largest_connected_component(labels)  # pyright: ignore[reportArgumentType]
+    out = get_largest_connected_component(labels)
     np.testing.assert_array_equal(out[0, 0], [False, False, True, True, True])
+
+
+@pytest.mark.parametrize("dtype", [np.bool_, np.uint8, np.int16, np.float32])
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+def test_get_largest_connected_component_matches_skimage(dtype, ndim):
+    """Same component as skimage's labelling for every kind of input, including
+    label maps, negative and fractional values, and ties."""
+    label = pytest.importorskip("skimage.measure").label
+
+    rng = np.random.default_rng(ndim)
+    for _ in range(60):
+        # no axis of length 1: skimage then swaps axes, and breaks ties in
+        # another order than C
+        shape = tuple(int(n) for n in rng.integers(2, 9, ndim))
+        values = rng.integers(-2 if dtype in (np.int16, np.float32) else 0, 4, shape)
+        mask = (values * (rng.random(shape) < rng.random())).astype(dtype)
+        if dtype == np.float32:
+            mask += rng.random(shape).astype(dtype) - 0.5
+        labels = np.asarray(label(mask))
+        areas = np.bincount(labels.ravel())
+        want = labels == np.argmax(areas[1:]) + 1 if areas.size > 1 else labels > 0
+        got = get_largest_connected_component(mask)
+        assert got.dtype == np.bool_
+        np.testing.assert_array_equal(got, want)
+
+
+def _otsu_images():
+    """Images of the kinds masks are made from: skewed, two classes, any scale."""
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        shape = tuple(int(n) for n in rng.integers(5, 30, 3))
+        image = rng.gamma(1 + 4 * rng.random(), 100, shape)
+        image += (rng.random(shape) > 0.6) * rng.random() * 2000
+        yield image
+        yield image / image.max()  # the range of a voxel quality map
+        yield image - 500
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.float32, np.float64, np.uint8, np.int16, np.uint16, np.int32]
+)
+@pytest.mark.filterwarnings("ignore:.*(grayscale|color image)")
+def test_otsu_threshold_matches_skimage(dtype):
+    """Exactly skimage's threshold, for floating-point and integer images."""
+    threshold_otsu = pytest.importorskip("skimage.filters").threshold_otsu
+
+    info = np.iinfo(dtype) if np.issubdtype(dtype, np.integer) else None
+    for image in _otsu_images():
+        image = image if info is None else np.clip(image, info.min, info.max)
+        image = image.astype(dtype)
+        got, want = _otsu_threshold(image), threshold_otsu(image)
+        assert got == want and got.dtype == want.dtype
+
+
+def test_otsu_threshold_of_a_constant_image_is_its_value():
+    assert _otsu_threshold(np.full((4, 4, 4), 3, np.float32)) == 3
+
+
+def test_split_affine_matches_transforms3d():
+    """Exactly transforms3d's decomposition, minus the shears, for grids with
+    any rotation, reflection, voxel size and shear."""
+    from scipy.spatial.transform import Rotation
+
+    decompose44 = pytest.importorskip("transforms3d.affines").decompose44
+    rng = np.random.default_rng(0)
+    for i in range(500):
+        affine = np.eye(4)
+        rotation = (
+            np.eye(3)
+            if i % 5 == 0
+            else Rotation.from_quat(rng.normal(size=4)).as_matrix()
+        )
+        flips = np.diag(rng.choice([-1.0, 1.0], 3))
+        shears = np.eye(3)
+        if i % 2:
+            shears[np.triu_indices(3, 1)] = rng.normal(0, 0.05, 3)
+        affine[:3, :3] = rotation @ flips @ np.diag(rng.uniform(0.5, 5, 3)) @ shears
+        affine[:3, 3] = rng.normal(0, 100, 3)
+        before = affine.copy()
+        for got, want in zip(
+            _split_affine(affine), decompose44(affine)[:3], strict=True
+        ):
+            np.testing.assert_array_equal(got, want)
+        np.testing.assert_array_equal(affine, before)
+
+
+def test_split_affine_needs_an_affine():
+    with pytest.raises(ValueError, match="no affine"):
+        _split_affine(None)
+
+
+@pytest.mark.parametrize(
+    "function",
+    [compute_jacobian_determinant, invert_displacement_field, get_ras_orient_transform],
+)
+def test_warp_functions_need_an_affine(function):
+    field = nib.Nifti1Image(np.zeros((4, 4, 4, 3), dtype=np.float32), None)
+    with pytest.raises(ValueError, match="no affine"):
+        function(field)
+
+
+def test_warpkit_does_not_import_test_dependencies():
+    """scikit-image and transforms3d are only references for the tests."""
+    code = (
+        "import sys; sys.modules.update(skimage=None, transforms3d=None)\n"
+        "import warpkit.api, warpkit.distortion, warpkit.utilities"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_morphology_falls_back_to_scipy():

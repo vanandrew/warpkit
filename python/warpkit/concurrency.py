@@ -26,11 +26,13 @@ class DummyExecutor(Executor):
     before returning an already-resolved :class:`~concurrent.futures.Future`.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._shutdown = False
         self._shutdownLock = Lock()
 
-    def submit(self, fn: Callable, *args, **kwargs):
+    def submit[**P, T](
+        self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[T]:
         """Run ``fn(*args, **kwargs)`` synchronously and wrap the outcome in a future.
 
         Parameters
@@ -57,7 +59,7 @@ class DummyExecutor(Executor):
             if self._shutdown:
                 raise RuntimeError("cannot schedule new futures after shutdown")
 
-            f = Future()
+            f: Future[T] = Future()
             try:
                 result = fn(*args, **kwargs)
             except BaseException as e:
@@ -67,7 +69,7 @@ class DummyExecutor(Executor):
 
             return f
 
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False):
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         """Mark the executor as shut down so that further submissions fail.
 
         Parameters
@@ -83,12 +85,12 @@ class DummyExecutor(Executor):
             self._shutdown = True
 
 
-def run_executor(
+def run_executor[*Ts, T](
     ncpus: int,
-    fn: Callable,
-    iterator: Iterator,
-    post_fn: Callable | None = None,
-):
+    fn: Callable[[*Ts], T],
+    iterator: Iterator[tuple[*Ts]],
+    post_fn: Callable[[int, T], object] | None = None,
+) -> None:
     """Call a function on every argument tuple from an iterator, optionally in parallel.
 
     Each item yielded by ``iterator`` is unpacked as positional arguments to
@@ -134,7 +136,7 @@ def run_executor(
     jobs = enumerate(iterator)
     try:
         # keyed to the position of the arguments in the iterator
-        futures: dict[Future, int] = {}
+        futures: dict[Future[T], int] = {}
         while True:
             for idx, args in islice(jobs, max_in_flight - len(futures)):
                 futures[executor.submit(fn, *args)] = idx

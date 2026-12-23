@@ -3,7 +3,7 @@
 import os
 import subprocess
 import sys
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -20,7 +20,7 @@ from warpkit.utilities import INTERPOLATIONS, resample_image
 SHAPE = (14, 11, 9)
 
 # scipy's equivalent of each mode: spline order and boundary handling
-SCIPY = {
+SCIPY: dict[str, dict[str, Any]] = {
     "nearest": {"order": 0, "mode": "nearest"},
     "linear": {"order": 1, "mode": "nearest"},
     "cubic": {"order": 3, "mode": "mirror"},
@@ -51,7 +51,7 @@ def _source_index(image_affine, out_affine, field) -> np.ndarray:
 
 
 def _load(path) -> nib.Nifti1Image:
-    return cast(nib.Nifti1Image, nib.load(path))
+    return nib.Nifti1Image.from_filename(path)
 
 
 @pytest.mark.parametrize("mode", sorted(SCIPY))

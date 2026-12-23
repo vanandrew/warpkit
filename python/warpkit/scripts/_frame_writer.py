@@ -12,12 +12,14 @@ import secrets
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 from nibabel.openers import ImageOpener
+
+from warpkit._dataobj import _data_dtype
 
 
 class FrameWriter:
@@ -54,20 +56,22 @@ class FrameWriter:
         self,
         path: PathLike[str] | str,
         shape: tuple[int, ...],
-        affine: npt.NDArray,
+        affine: npt.NDArray[Any],
         header: nib.Nifti1Header,
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
         file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
-        self.path = Path(cast(str, file_map["image"].filename))
+        filename = file_map["image"].filename
+        assert filename is not None  # made from a path
+        self.path = Path(filename)
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 
         # an image of the right shape that takes no memory, for its header
         placeholder = np.broadcast_to(np.zeros((), dtype=np.float32), shape)
         img = nib.Nifti1Image(placeholder, affine, header)
-        self._header = cast(nib.Nifti1Header, img.header)
+        self._header = img.header
         self._header.set_data_dtype(dtype)
         self._header.set_slope_inter(1, 0)
         if zoom_t is not None and len(shape) == 4:
@@ -92,7 +96,7 @@ class FrameWriter:
             raise
         return self
 
-    def write(self, frame: npt.NDArray) -> None:
+    def write(self, frame: npt.NDArray[Any]) -> None:
         """Append the next frame.
 
         Parameters
@@ -114,7 +118,8 @@ class FrameWriter:
             raise ValueError("the image already has all its frames")
         self._frames_left -= 1
         # get_data_dtype carries the header's byte order
-        self._file.write(frame.astype(self._header.get_data_dtype()).tobytes("F"))
+        dtype = _data_dtype(self._header)
+        self._file.write(frame.astype(dtype).tobytes("F"))
 
     def __exit__(
         self,

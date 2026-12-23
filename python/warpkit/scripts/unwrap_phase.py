@@ -168,7 +168,7 @@ def unwrap_phase(
     return UnwrapPhaseResult(unwrapped=unwrapped_paths, masks=masks_path)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-unwrap-phase`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`unwrap_phase` with

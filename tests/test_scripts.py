@@ -16,7 +16,6 @@ import re
 import shlex
 import sys
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -34,7 +33,7 @@ from warpkit.scripts.unwrap_phase import main as unwrap_phase_main
 def _load(path) -> nib.Nifti1Image:
     """Type-narrowed nib.load for tests; the bundled data and our synthetic
     NIfTIs are concretely Nifti1Image."""
-    return cast(nib.Nifti1Image, nib.load(str(path)))
+    return nib.Nifti1Image.from_filename(str(path))
 
 
 @pytest.fixture
@@ -1809,7 +1808,7 @@ def _vector_intent_frame(shape=(4, 4, 4)) -> nib.Nifti1Image:
     """Construct a 3D scalar frame whose header carries a stale vector intent
     (the typical leak from an upstream field operation)."""
     img = nib.Nifti1Image(np.zeros(shape, dtype=np.float32), np.eye(4))
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     return img
 
 
@@ -1989,7 +1988,7 @@ def test_convert_warp_5d_ants_file_roundtrip(argv, tmp_path):
     ants_5d = rng.standard_normal((5, 5, 5, 1, 3)).astype(np.float32)
     in_path = tmp_path / "ants.nii"
     img = nib.Nifti1Image(ants_5d, affine)
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     img.to_filename(str(in_path))
 
     itk_path = tmp_path / "itk.nii"
@@ -2328,7 +2327,7 @@ def test_apply_warp_5d_ants_single_field(argv, tmp_path):
     field_5d = np.zeros((6, 6, 6, 1, 3), dtype=np.float32)
     field_path = tmp_path / "ants.nii"
     field_img = nib.Nifti1Image(field_5d, affine)
-    cast(nib.Nifti1Header, field_img.header).set_intent("vector", (), "")
+    field_img.header.set_intent("vector", (), "")
     field_img.to_filename(str(field_path))
 
     out_path = tmp_path / "out.nii"
@@ -2363,7 +2362,7 @@ def test_apply_warp_5d_field_series_per_frame(argv, tmp_path):
 
     field_5d = np.zeros((5, 5, 5, 3, 3), dtype=np.float32)
     field_img = nib.Nifti1Image(field_5d, affine)
-    cast(nib.Nifti1Header, field_img.header).set_intent("vector", (), "")
+    field_img.header.set_intent("vector", (), "")
     field_path = tmp_path / "field5d.nii"
     field_img.to_filename(str(field_path))
 
@@ -2405,7 +2404,7 @@ def test_apply_warp_with_explicit_reference(argv, tmp_path):
 
     field = np.zeros((6, 6, 6, 3), dtype=np.float32)
     field_img = nib.Nifti1Image(field, in_affine)
-    cast(nib.Nifti1Header, field_img.header).set_intent("vector", (), "")
+    field_img.header.set_intent("vector", (), "")
     field_path = tmp_path / "field.nii"
     field_img.to_filename(str(field_path))
 
@@ -2477,7 +2476,7 @@ def test_compute_jacobian_field_with_ants_format(argv, tmp_path):
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     field_5d = np.zeros((6, 6, 6, 1, 3), dtype=np.float32)
     field_img = nib.Nifti1Image(field_5d, affine)
-    cast(nib.Nifti1Header, field_img.header).set_intent("vector", (), "")
+    field_img.header.set_intent("vector", (), "")
     field_path = tmp_path / "ants.nii"
     field_img.to_filename(str(field_path))
 
@@ -2504,7 +2503,7 @@ def test_compute_jacobian_with_frame(argv, tmp_path):
     affine = np.diag([2.0, 2.0, 2.0, 1.0])
     field_5d = np.zeros((5, 5, 5, 3, 3), dtype=np.float32)
     field_img = nib.Nifti1Image(field_5d, affine)
-    cast(nib.Nifti1Header, field_img.header).set_intent("vector", (), "")
+    field_img.header.set_intent("vector", (), "")
     field_path = tmp_path / "field5d.nii"
     field_img.to_filename(str(field_path))
 
@@ -2739,7 +2738,7 @@ def test_convert_fieldmap_5d_field_input(argv, tmp_path):
     field_5d[..., 1, 1] = 2.0  # frame 1: 2mm displacement on j channel
     field_path = tmp_path / "field5d.nii"
     img = nib.Nifti1Image(field_5d, affine)
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     img.to_filename(str(field_path))
 
     out_path = tmp_path / "fmap.nii"
@@ -2973,3 +2972,33 @@ def test_readme_command_has_valid_arguments(argv, monkeypatch, tmp_path, command
     argv(command)
     with pytest.raises(FileNotFoundError):
         _MAINS[command[0]]()
+
+
+# ---------------------------------------------------------------------------
+# loading images
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "image_class"),
+    [
+        ("image.nii.gz", nib.Nifti1Image),
+        ("image.img", nib.Nifti1Pair),
+        ("image.mgz", nib.MGHImage),
+    ],
+)
+def test_ensure_image_gives_nifti1_for_every_format(tmp_path, name, image_class):
+    """Images in other formats load as NIfTI-1 images of the same data."""
+    from warpkit.scripts._metadata import ensure_image
+
+    data = np.arange(60, dtype=np.float32).reshape(3, 4, 5)
+    affine = np.array([[0, -2.0, 0, 5], [3.0, 0, 0, -7], [0, 0, 4.0, 11], [0, 0, 0, 1]])
+    image_class(data, affine).to_filename(tmp_path / name)
+
+    img = ensure_image(tmp_path / name)
+
+    assert isinstance(img, nib.Nifti1Image)
+    assert img.get_data_dtype() == np.float32
+    np.testing.assert_array_equal(img.get_fdata(), data)
+    assert img.affine is not None
+    np.testing.assert_allclose(img.affine, affine, atol=1e-5)

@@ -13,7 +13,6 @@ import itertools
 import os
 import shutil
 import subprocess
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -187,7 +186,7 @@ def _save(data: np.ndarray, affine: np.ndarray, path, dtype: type = np.float32) 
 
 def _load(path) -> np.ndarray:
     """Data of an image, in memory so that the file can be overwritten."""
-    return np.array(cast(nib.Nifti1Image, nib.load(path)).get_fdata())
+    return np.array(nib.Nifti1Image.from_filename(path).get_fdata())
 
 
 def _run(command: str, cwd) -> None:
@@ -276,7 +275,7 @@ def test_recorded_near_45_offsets_match_afni(storage, tmp_path):
     affine = _near_45_affine(storage)
     field = np.broadcast_to(RAW_VECTOR, (*SHAPE, 3)).astype(np.float32)
     img = nib.Nifti1Image(field[..., None, :], affine)
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     img.to_filename(tmp_path / "warp.nii")
     offset = _tool_offsets("afni", "warp.nii", affine, SHAPE, tmp_path)
     expected = np.array(NEAR_45_DEGREES[storage])
@@ -291,7 +290,7 @@ def test_recorded_offsets_match_the_tool(tool, storage, tilt, tmp_path):
     affine = _affine(storage, tilt)
     field = np.broadcast_to(RAW_VECTOR, (*SHAPE, 3)).astype(np.float32)
     img = nib.Nifti1Image(field if tool == "fsl" else field[..., None, :], affine)
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     img.to_filename(tmp_path / "warp.nii")
     offsets = _tool_offsets(tool, "warp.nii", affine, SHAPE, tmp_path)
     assert_allclose(offsets[9, 10, 11], TOOL_OFFSETS[tool][storage, tilt], atol=1e-3)
@@ -459,7 +458,7 @@ def test_fields_are_saved_as_float(fmt, from_type, outputs, tmp_path):
     )
     assert source.get_data_dtype() == np.int16  # the caller's image is untouched
     for path in paths:
-        assert cast(nib.Nifti1Image, nib.load(path)).get_data_dtype() == np.float32
+        assert nib.Nifti1Image.from_filename(path).get_data_dtype() == np.float32
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +571,7 @@ def test_inverting_a_map_does_not_depend_on_tilt(frames, tmp_path):
             axis="j",
             invert=True,
         )
-        results.append(cast(nib.Nifti1Image, nib.load(out)).get_fdata())
+        results.append(nib.Nifti1Image.from_filename(out).get_fdata())
     flat, tilted = results
     assert np.abs(flat).max() > 1
     # the single-frame inverter caps its steps by the largest voxel-scaled

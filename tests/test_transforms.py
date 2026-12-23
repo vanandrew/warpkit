@@ -15,11 +15,10 @@ Recorded with AFNI 26.1.02, FLIRT and MCFLIRT (fsl-flirt, fsl-mcflirt 2111) and 
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -189,18 +188,6 @@ def _worst_offset(a: np.ndarray, b: np.ndarray, shape=REFERENCE_SHAPE) -> float:
 PROGRAMS = {"afni": "3dAllineate", "fsl": "flirt", "ants": "antsApplyTransforms"}
 
 
-@pytest.fixture
-def needs():
-    """Skip the test unless the given programs are installed."""
-
-    def check(*programs: str) -> None:
-        missing = [p for p in programs if shutil.which(p) is None]
-        if missing:
-            pytest.skip(f"{', '.join(missing)} not installed")
-
-    return check
-
-
 def _run(command: str | list[str], cwd: Path) -> str:
     env = {**os.environ, "FSLOUTPUTTYPE": "NIFTI"}
     words = command.split() if isinstance(command, str) else command
@@ -234,7 +221,7 @@ def _tool_voxel_matrix(
             }[fmt],
             cwd,
         )
-        out = cast(nib.Nifti1Image, nib.load(cwd / f"out{axis}.nii"))
+        out = nib.Nifti1Image.from_filename(cwd / f"out{axis}.nii")
         sampled.append(np.array(out.get_fdata()).reshape(reference.shape))
     points = np.stack(sampled, axis=-1).reshape(-1, 3)
     voxels = np.indices(reference.shape).reshape(3, -1).T

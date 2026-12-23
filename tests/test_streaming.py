@@ -1,7 +1,7 @@
 """``wk-apply-warp`` reads, resamples and writes one frame at a time."""
 
 import tracemalloc
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
@@ -20,13 +20,13 @@ AFFINE = np.diag([-2.0, 2.0, 3.0, 1.0])
 
 
 def _load(path) -> nib.Nifti1Image:
-    return cast(nib.Nifti1Image, nib.load(path))
+    return nib.Nifti1Image.from_filename(path)
 
 
 def _bold(frames, shape=SHAPE, dtype=np.int16) -> nib.Nifti1Image:
     data = np.random.default_rng(0).integers(0, 3000, (*shape, frames)).astype(dtype)
     img = nib.Nifti1Image(data, AFFINE)
-    header = cast(nib.Nifti1Header, img.header)
+    header = img.header
     header.set_zooms((2.0, 2.0, 3.0, 1.8))
     header.set_xyzt_units("mm", "sec")
     return img
@@ -38,8 +38,12 @@ def _maps(frames, shape=SHAPE) -> nib.Nifti1Image:
 
 
 def _apply(bold, transform, output, **kwargs):
-    kwargs = {"transform_type": "map", "phase_encoding_axis": "j", **kwargs}
-    return apply_warp(input=bold, transform=transform, output=output, **kwargs)
+    options: dict[str, Any] = {
+        "transform_type": "map",
+        "phase_encoding_axis": "j",
+        **kwargs,
+    }
+    return apply_warp(input=bold, transform=transform, output=output, **options)
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +56,7 @@ def _apply(bold, transform, output, **kwargs):
 @pytest.mark.parametrize("byte_order", ["<", ">"])
 def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_path):
     source = _bold(4)
-    header = cast(nib.Nifti1Header, source.header).as_byteswapped(byte_order)
+    header = source.header.as_byteswapped(byte_order)
     data = np.asarray(source.dataobj).astype(dtype)
     whole = nib.Nifti1Image(data, AFFINE, header)
     whole.set_data_dtype(dtype)
@@ -72,7 +76,7 @@ def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_p
 
 
 def test_writer_keeps_header_extensions(tmp_path):
-    header = cast(nib.Nifti1Header, _bold(2).header).copy()
+    header = _bold(2).header.copy()
     header.extensions.append(Nifti1Extension("comment", b"note" * 20))
     data = np.random.default_rng(0).random((*SHAPE, 2)).astype(np.float32)
     with FrameWriter(
@@ -82,7 +86,7 @@ def test_writer_keeps_header_extensions(tmp_path):
         writer.write(data[..., 1])
     out = _load(tmp_path / "x.nii")
     assert_array_equal(np.asarray(out.dataobj), data)
-    assert len(cast(nib.Nifti1Header, out.header).extensions) == 1
+    assert len(out.header.extensions) == 1
 
 
 @pytest.mark.parametrize("problem", ["error", "missing", "extra", "shape"])
@@ -90,7 +94,7 @@ def test_failed_write_leaves_the_existing_output_alone(problem, tmp_path):
     path = tmp_path / "out.nii"
     path.write_bytes(b"previous result")
     frame = np.zeros(SHAPE, np.float32)
-    header = cast(nib.Nifti1Header, _bold(2).header)
+    header = _bold(2).header
     with (
         pytest.raises((ValueError, KeyboardInterrupt)),
         FrameWriter(path, (*SHAPE, 2), AFFINE, header, np.float32) as writer,
@@ -108,7 +112,7 @@ def test_failed_write_leaves_the_existing_output_alone(problem, tmp_path):
 
 
 def _writer(path) -> FrameWriter:
-    header = cast(nib.Nifti1Header, nib.Nifti1Image(np.zeros(SHAPE), AFFINE).header)
+    header = nib.Nifti1Image(np.zeros(SHAPE), AFFINE).header
     return FrameWriter(path, SHAPE, AFFINE, header, np.float32)
 
 
@@ -212,7 +216,7 @@ def test_repetition_time_is_kept(with_reference, tmp_path):
         tmp_path / "out.nii",
         reference=reference if with_reference else None,
     )
-    header = cast(nib.Nifti1Header, _load(tmp_path / "out.nii").header)
+    header = _load(tmp_path / "out.nii").header
     assert_allclose(header.get_zooms(), (2.0, 2.0, 3.0, 1.8))
     assert header.get_xyzt_units()[1] == "sec"
 

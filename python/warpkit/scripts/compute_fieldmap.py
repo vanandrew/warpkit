@@ -159,7 +159,7 @@ def compute_fieldmap(
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
 
 
-def main():
+def main() -> None:
     """Run the ``wk-compute-fieldmap`` command-line interface.
 
     Read the arguments from ``sys.argv`` and run :func:`compute_fieldmap`

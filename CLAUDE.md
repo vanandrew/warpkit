@@ -110,7 +110,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   winner among equally large components, follows skimage's C-order
   labelling. `python/warpkit/_masks.py` dispatches to them for 3D masks with a
   `generate_binary_structure(3, c)` structure and falls back to scipy
-  otherwise.
+  otherwise. scikit-image is only a test dependency: `_masks._otsu_threshold`
+  repeats its `threshold_otsu` to the last bit, so keep its float32 counts and
+  the order of its sums. The same goes for transforms3d and
+  `_warp_formats._split_affine`.
 - `src/fieldmap.rs` — the per-frame field-map fit and temporal-consistency
   correction. They repeat numpy's arithmetic for the code they replaced
   (echo sums in numpy's order: pairwise from 8 terms over a contiguous axis,
@@ -201,9 +204,19 @@ uv run pre-commit install
   `debug_assert` and a `SAFETY` comment, after the lengths are checked once.
 - The CLI keeps `--TEs` as the user-facing flag for MR convention, but the
   argparse `dest=` is `tes` so internal Python is lowercase.
-- Don't add blanket `# type: ignore` on imports or function bodies. Fix the
-  type, narrow with `cast`, or pin the ignore to a specific rule
-  (`# pyright: ignore[reportAttributeAccessIssue]`).
+- Annotate every function, including `-> None` and nested ones (ruff's `ANN`
+  rules). pyright runs in strict mode on the package, `build_backend/`,
+  `scripts/` and `packaging/`; `tests/` need no annotations. Give arrays a
+  dtype (`npt.NDArray[np.float32]`, or `npt.NDArray[Any]` if any will do).
+- Don't use `typing.cast`: nothing checks it, and it has hidden wrong types
+  here. Correct the annotation, narrow with `isinstance` or `is None`, or
+  `assert` what an earlier check guarantees. nibabel leaves much untyped: read
+  image data with `_dataobj._read_slice`, and describe other untyped parts with
+  a small `Protocol`, as `_dataobj.py` does.
+- `# type: ignore` is switched off. Where a library's types are wrong, pin the
+  ignore to its rule and say why (`# pyright: ignore[reportArgumentType]`).
+  Ignores that are no longer needed are errors. `scipy-stubs` (dev only) gives
+  scipy its types.
 
 ## Commit and PR style
 

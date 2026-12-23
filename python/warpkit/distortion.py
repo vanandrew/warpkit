@@ -4,7 +4,12 @@ Provides :func:`medic`, which computes framewise B0 field maps and
 displacement maps from multi-echo phase and magnitude images.
 """
 
+from collections.abc import Sequence
+from typing import Any
+
 import nibabel as nib
+import numpy as np
+import numpy.typing as npt
 
 from warpkit._fieldmaps import _validate_acquisition
 from warpkit._inputs import _require_affines, _same_affine
@@ -16,7 +21,7 @@ from warpkit.utilities import reconstruct_displacement_and_field_maps
 def medic(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
-    tes: list[float] | tuple[float],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     total_readout_time: float,
     phase_encoding_direction: str,
     frames: list[int] | None = None,
@@ -45,7 +50,7 @@ def medic(
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one per echo and in the same order as ``phase``, with
         the same shape and affine as the phase images.
-    tes : list[float] or tuple[float]
+    tes : Sequence[float] or numpy.ndarray
         Echo time of each echo, in milliseconds, in the same order as
         ``phase``. Echoes need not be sorted by echo time. A warning is logged
         if any echo time is below 0.1, which usually means the values were

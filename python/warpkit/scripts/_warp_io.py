@@ -16,11 +16,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from os import PathLike
-from typing import cast
 
 import nibabel as nib
 import numpy as np
 
+from warpkit._dataobj import _read_slice
 from warpkit._warp_formats import (
     _store_as_float,
     convert_warp,
@@ -96,7 +96,7 @@ def read_input_frames(
                 frames.append(img)
             elif img.ndim == 4:
                 for i in range(img.shape[-1]):
-                    fd = np.asarray(img.dataobj[..., i])
+                    fd = np.asarray(_read_slice(img.dataobj, (..., i)))
                     frames.append(nib.Nifti1Image(fd, img.affine, img.header))
             else:
                 raise ValueError(
@@ -108,7 +108,7 @@ def read_input_frames(
             elif img.ndim == 5 and img.shape[-1] == 3:
                 # ANTs/AFNI single = (X, Y, Z, 1, 3); series = (X, Y, Z, T, 3)
                 for i in range(img.shape[3]):
-                    fd = np.asarray(img.dataobj[..., i, :])
+                    fd = np.asarray(_read_slice(img.dataobj, (..., i, slice(None))))
                     frames.append(nib.Nifti1Image(fd, img.affine, img.header))
             else:
                 raise ValueError(
@@ -181,7 +181,7 @@ def frame_to_itk_field(
         return displacement_map_to_field(img, axis=axis, format="itk", frame=0)
     if in_format == "itk":
         return img
-    return cast(nib.Nifti1Image, convert_warp(img, in_type=in_format, out_type="itk"))
+    return convert_warp(img, in_type=in_format, out_type="itk")
 
 
 def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
@@ -206,7 +206,7 @@ def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image
     # upstream field operation; clear it so downstream tools don't misread the
     # bundled scalar series as a field.
     data = np.stack([f.get_fdata() for f in frames], axis=-1).astype(np.float32)
-    header = cast(nib.Nifti1Header, frames[0].header.copy())
+    header = frames[0].header.copy()
     header.set_intent("none", (), "")
     return nib.Nifti1Image(data, frames[0].affine, header)
 
@@ -235,7 +235,7 @@ def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Im
         arrs.append(a)
     data = np.stack(arrs, axis=-2).astype(np.float32)
     out = nib.Nifti1Image(data, frames[0].affine, frames[0].header)
-    cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
+    out.header.set_intent("vector", (), "")
     _store_as_float(out)
     return out
 
@@ -285,7 +285,7 @@ def write_output(
             # upstream field operation — drop it so downstream tools don't
             # misread the file as a field.
             if out_type == "map":
-                header = cast(nib.Nifti1Header, img.header.copy())
+                header = img.header.copy()
                 header.set_intent("none", (), "")
                 img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, header)
             else:

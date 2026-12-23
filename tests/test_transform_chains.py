@@ -18,13 +18,13 @@ it again. Recorded with AFNI 26.1.02, fsl-warpfns 2501.0 and ANTs 2.6.5.
 
 import tempfile
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
-from test_transforms import _grid, _lps, _rotation, _run, needs  # noqa: F401
+from test_transforms import _grid, _lps, _rotation, _run
 from test_warp_formats import _load
 
 from warpkit import compose_transforms as compose_kernel
@@ -109,7 +109,7 @@ def _save_field(vectors: np.ndarray, fmt: str, grid: nib.Nifti1Image, path) -> N
         vectors = vectors[..., None, :]
     img = nib.Nifti1Image(vectors.astype(np.float32), grid.affine, grid.header)
     img.set_data_dtype(np.float32)
-    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.header.set_intent("vector", (), "")
     img.to_filename(path)
 
 
@@ -214,7 +214,7 @@ def _tool_points(order: str, fmt: str, folder: Path) -> np.ndarray:
                 "-o out.nii --interp=trilinear",
                 folder,
             )
-        img = cast(nib.Nifti1Image, nib.load(out))
+        img = nib.Nifti1Image.from_filename(out)
         points.append(np.array(img.get_fdata()).reshape(*TEMPLATE.shape, 3))
     return np.stack(points)
 
@@ -235,7 +235,7 @@ def _warpkit_points(steps, folder: Path, **kwargs) -> np.ndarray:
             interpolation="linear",
             **kwargs,
         )
-        img = cast(nib.Nifti1Image, nib.load(result.output))
+        img = nib.Nifti1Image.from_filename(result.output)
         components.append(np.moveaxis(np.array(img.get_fdata()), -1, 0))
     return np.stack(components, axis=-1)
 
@@ -274,7 +274,7 @@ def test_chain_samples_where_the_tool_does(order, fmt, tmp_path):
 
 @pytest.mark.parametrize("fmt", FORMATS)
 @pytest.mark.parametrize("order", ORDERS)
-def test_recorded_chain_is_what_the_tool_does(order, fmt, needs, tmp_path):  # noqa: F811
+def test_recorded_chain_is_what_the_tool_does(order, fmt, needs, tmp_path):
     needs(
         *{
             "afni": ["3dNwarpApply"],
@@ -428,7 +428,7 @@ def test_combining_unchanging_steps_once_changes_nothing(tmp_path):
     displacements = chain.displacements(TEMPLATE)
     maps = nib.Nifti1Image(_maps(), EPI.affine, EPI.header)
     template = field_to_itk(
-        cast(nib.Nifti1Image, nib.load(tmp_path / "t1w_to_template.nii")), "ants", T1W
+        nib.Nifti1Image.from_filename(tmp_path / "t1w_to_template.nii"), "ants", T1W
     )
     for t in range(FRAMES):
         whole = compose_transforms(
@@ -547,7 +547,7 @@ def test_output_grid_defaults_to_the_input_only_if_the_steps_end_there(tmp_path)
     steps = _steps("map-motion", "ants", tmp_path)
     out = tmp_path / "out.nii"
     assert apply_warp(input=series, steps=steps[:2], output=out).output == out.resolve()
-    assert cast(nib.Nifti1Image, nib.load(out)).shape == series.shape
+    assert nib.Nifti1Image.from_filename(out).shape == series.shape
     for count in (3, 4):
         with pytest.raises(ValueError, match="give a reference"):
             apply_warp(input=series, steps=steps[:count], output=out)
@@ -686,7 +686,7 @@ def test_single_afni_or_fsl_affine_needs_ref(fmt, tmp_path):
 
 def test_transform_and_steps_are_alternatives(tmp_path):
     step = TransformStep("map", T1W, axis="j")
-    common = {"input": T1W, "output": tmp_path / "out.nii"}
+    common: dict[str, Any] = {"input": T1W, "output": tmp_path / "out.nii"}
     with pytest.raises(ValueError, match="either transform or steps"):
         apply_warp(**common)
     with pytest.raises(ValueError, match="either transform or steps"):

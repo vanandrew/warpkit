@@ -12,12 +12,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
+from warpkit._dataobj import _read_slice
 from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
     AXIS_MAP,
@@ -161,8 +162,15 @@ class _Link:
     """A step of a chain, ready to use: its transform for each frame."""
 
     n_frames: int
-    get: Callable[[int], npt.NDArray | nib.Nifti1Image]
+    get: Callable[[int], npt.NDArray[np.floating[Any]] | nib.Nifti1Image]
     description: str
+
+
+@dataclass(frozen=True, slots=True)
+class _FieldLink(_Link):
+    """A step whose transforms are displacement fields, not affines."""
+
+    get: Callable[[int], nib.Nifti1Image]
 
 
 class TransformChain:
@@ -237,24 +245,23 @@ class TransformChain:
         """
         # points are followed from the output back to the input
         links = self._links[::-1]
-        if len(links) == 1:
-            only = links[0].get(0)
-            if isinstance(only, nib.Nifti1Image):
-                # nothing to combine: the same as giving it as --transform
-                return cast(Callable[[int], nib.Nifti1Image], links[0].get)
+        if len(links) == 1 and isinstance(links[0], _FieldLink):
+            # nothing to combine: the same as giving it as --transform
+            return links[0].get
         # Combine the steps on the output side that are the same for every frame
         # once. This loses nothing: the result is only used at output voxels.
         n_static = next(
             (i for i, link in enumerate(links) if link.n_frames > 1), len(links)
         )
-        static: list[npt.NDArray | nib.Nifti1Image] = []
-        if n_static:
-            static = [
-                compose_transforms(reference, [k.get(0) for k in links[:n_static]])
-            ]
         varying = links[n_static:]
-        if not varying:
-            return lambda _i: cast(nib.Nifti1Image, static[0])
+        static: list[nib.Nifti1Image] = []
+        if n_static:
+            combined = compose_transforms(
+                reference, [k.get(0) for k in links[:n_static]]
+            )
+            if not varying:
+                return lambda _i: combined
+            static = [combined]
         return lambda i: compose_transforms(
             reference,
             [*static, *(k.get(i if k.n_frames > 1 else 0) for k in varying)],
@@ -289,17 +296,19 @@ def _resolve(
         moving=first if moving is None else moving,
     )
     how = f"axis {step.axis}" if step.kind == "map" else step.format
-    return _Link(n_frames, get, f"{step.kind} {name} ({how})"), first
+    return _FieldLink(n_frames, get, f"{step.kind} {name} ({how})"), first
 
 
 def _resolve_affine(
     step: TransformStep, moving: nib.Nifti1Image | None, name: str
 ) -> tuple[_Link, nib.Nifti1Image | None]:
     """:func:`_resolve` for affine files."""
+    assert step.format is not None  # TransformStep requires it
+    files: list[PathLike[str] | str] = []
     for source in step.sources:
         if isinstance(source, nib.Nifti1Image):
             raise ValueError("affines must be given as files")
-    files = cast(list[PathLike[str] | str], step.sources)
+        files.append(source)
     needs_grids = step.format in ("afni", "fsl")
     if needs_grids and moving is None:
         raise ValueError(_unknown_grid(step))
@@ -309,7 +318,7 @@ def _resolve_affine(
     from_img, to_img = (leads_to, moving) if step.invert else (moving, leads_to)
     matrices = read_affines(
         files[0] if len(files) == 1 else files,
-        cast(str, step.format),
+        step.format,
         moving=from_img,
         reference=to_img,
         invert=step.invert,
@@ -322,7 +331,7 @@ def _resolve_affine(
             )
         leads_to = None
     matrices = _LPS_TO_RAS @ matrices @ _LPS_TO_RAS
-    details = [cast(str, step.format)]
+    details = [step.format]
     if step.invert:
         details.append("inverted")
     if ref is not None:
@@ -432,7 +441,7 @@ def build_transform_getter(
                 "phase_encoding_axis is required when the transform is a "
                 "1-channel displacement map."
             )
-        axis = cast(str, phase_encoding_axis)
+        axis = phase_encoding_axis
         if t.ndim == 3:
             cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
             return 1, "map", lambda _i: cached
@@ -464,7 +473,7 @@ def build_transform_getter(
         n = t.shape[3]
 
         def get_5d_frame(i: int) -> nib.Nifti1Image:
-            frame_data = np.asarray(t.dataobj[..., i, :])
+            frame_data = np.asarray(_read_slice(t.dataobj, (..., i, slice(None))))
             frame_img = nib.Nifti1Image(frame_data, t.affine, t.header)
             return field_to_itk(frame_img, in_format, moving)
 

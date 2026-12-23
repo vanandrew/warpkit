@@ -21,8 +21,6 @@ convention tests; this file is the end-to-end orientation behaviour.
 """
 
 import itertools
-from collections.abc import Sequence
-from typing import cast
 
 import nibabel as nib
 import numpy as np
@@ -67,9 +65,8 @@ def _reorient(img: nib.Nifti1Image, axcodes: tuple[str, str, str]) -> nib.Nifti1
     """Relabel ``img`` into the target voxel orientation (lossless: physical
     content unchanged, only the array layout + affine)."""
     transform = ornt_transform(io_orientation(img.affine), axcodes2ornt(axcodes))
-    # ornt_transform returns an ndarray; as_reoriented is typed for the nested
-    # Sequence form nibabel also accepts.
-    return img.as_reoriented(cast(Sequence[Sequence[int]], transform))
+    # nibabel's hint asks for nested sequences, but it indexes this as an array
+    return img.as_reoriented(transform)  # pyright: ignore[reportArgumentType]
 
 
 def _ped_for_axcodes(axcodes: tuple[str, str, str], base_world_axis: int) -> str:
