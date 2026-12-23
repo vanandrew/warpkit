@@ -355,6 +355,10 @@ def test_a_folder_of_a_longer_series_is_refused(tmp_path):
         ({"matrices": np.diag([1.0, 0, 1, 1])[None]}, "singular"),
         ({"matrices": np.diag([1.0, np.nan, 1, 1])[None]}, "not finite"),
         ({"path": ["a.1D", "b.1D"]}, r"2 output path\(s\) for 1 transform"),
+        (
+            {"path": ["a.1D", "./a.1D"], "matrices": np.stack([np.eye(4)] * 2)},
+            "a.1D is given more than once",
+        ),
         ({"reference": None}, "both the moving and the reference"),
         ({"path": "m.mat"}, "must end in .1D"),
         ({"path": "m.h5", "format": "ants"}, "must end in .txt or .tfm or .mat"),

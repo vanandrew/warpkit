@@ -30,6 +30,7 @@ from warpkit._warp_formats import (
     convert_warp,
     displacement_map_to_field,
 )
+from warpkit.transforms import check_distinct_paths
 
 from ._frame_writer import FrameWriter
 from ._metadata import ensure_image
@@ -360,8 +361,8 @@ def write_output(
     Raises
     ------
     ValueError
-        If the number of output paths is neither 1 nor the number of frames, or
-        if the frames of a series differ in shape.
+        If the number of output paths is neither 1 nor the number of frames, if
+        a path is given twice, or if the frames of a series differ in shape.
     """
     n, n_out = len(frames), len(out_paths)
     if n_out != n and not (n_out == 1 and n > 1):
@@ -369,6 +370,7 @@ def write_output(
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
+    check_distinct_paths(out_paths)
     if n_out == 1 and n > 1:
         if out_type == "map":
             _write_map_series(frames, str(out_paths[0]))

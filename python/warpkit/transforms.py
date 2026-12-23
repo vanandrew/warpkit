@@ -162,8 +162,8 @@ def write_affines(
     ValueError
         If the format is unknown, an image it needs is missing or has a
         contradictory header, a matrix is not an affine that can be inverted, the
-        number of paths is wrong, a name does not suit the format, or a folder has
-        matrices of a longer series in it. Nothing is written then.
+        number of paths is wrong, a path is given twice, a name does not suit the
+        format, or a folder has matrices of a longer series in it. Nothing is written then.
 
     Notes
     -----
@@ -189,6 +189,7 @@ def write_affines(
             f"got {len(paths)} output path(s) for {len(matrices)} transform(s); give "
             "one for all of them, or one for each"
         )
+    check_distinct_paths(paths)
 
     if format in ("afni", "fsl"):
         if moving is None or reference is None:
@@ -226,6 +227,16 @@ def write_affines(
     for p, group in zip(paths, groups, strict=True):
         write(p, group)
     return paths
+
+
+def check_distinct_paths(paths: Sequence[PathLike[str] | str]) -> None:
+    """Raise ValueError if two output paths are the same file."""
+    seen: set[Path] = set()
+    for path in paths:
+        resolved = Path(path).resolve()
+        if resolved in seen:
+            raise ValueError(f"output path {path} is given more than once")
+        seen.add(resolved)
 
 
 def field_to_itk(
