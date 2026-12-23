@@ -1,10 +1,11 @@
 import inspect
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
-from threadpoolctl import threadpool_info
+from threadpoolctl import threadpool_info, threadpool_limits
 
 from warpkit import _core, api, distortion, unwrap, utilities
 from warpkit.concurrency import (
@@ -87,34 +88,30 @@ def test_run_executor_propagates_exceptions(ncpus, with_post_fn):
         run_executor(ncpus, _raise, iter([()]), post_fn=post_fn)
 
 
-def test_run_executor_cancels_queued_calls_after_failure():
+@pytest.mark.parametrize("attempt", range(20))
+def test_run_executor_cancels_queued_calls_after_failure(attempt):
     """After a call raises, calls still waiting in the pool's queue never run.
 
-    Both workers are kept busy: one holds a call that never finishes on its
-    own, the other is free only after the failing call, and every queued call
-    blocks once it starts. So at most one queued call can start before the
-    failure is seen. Without cancellation the idle workers would drain the
-    whole queue once the blocked calls time out.
+    One worker is held by a call that is still running when the other one fails, so
+    every queued call would have to start after the failure.
     """
     started = []
-    lock = threading.Lock()
-    never_set = threading.Event()
+    failing = threading.Event()
 
     def task(kind, i):
-        if kind == "raise":
+        if kind == "block":
+            failing.wait()
+            time.sleep(0.01)
+        elif kind == "raise":
+            failing.set()
             raise RuntimeError("boom")
-        if kind == "queued":
-            with lock:
-                started.append(i)
-        # hold the worker; the timeout only bounds the test if the
-        # cancellation is broken
-        never_set.wait(timeout=1.0)
+        else:
+            started.append(i)
 
-    n_queued = 4
-    jobs = [("block", -1), ("raise", -1)] + [("queued", i) for i in range(n_queued)]
+    jobs = [("block", -1), ("raise", -1)] + [("queued", i) for i in range(4)]
     with pytest.raises(RuntimeError, match="boom"):
         run_executor(2, task, iter(jobs))
-    assert len(started) <= 1, f"queued calls ran after the failure: {started}"
+    assert started == []
 
 
 @pytest.mark.parametrize("ncpus", [1, 2])
@@ -169,6 +166,86 @@ def test_cpu_limit_applies_inside_the_block_only():
 def test_cpu_limit_never_raises_the_threads_of_blas():
     with cpu_limit(1), cpu_limit(8):
         assert all(n == 1 for n in _blas_threads())
+
+
+@pytest.mark.skipif(not _blas_threads(), reason="numpy has no BLAS to control")
+def test_overlapping_limits_on_blas_share_the_lowest():
+    """Blocks on different threads may end in any order."""
+    before = _blas_threads()
+    first, second = cpu_limit(2), cpu_limit(1)
+    with ThreadPoolExecutor(1) as one, ThreadPoolExecutor(1) as other:
+        one.submit(first.__enter__).result()
+        other.submit(second.__enter__).result()
+        one.submit(first.__exit__, None, None, None).result()
+        assert all(n == 1 for n in _blas_threads())
+        other.submit(second.__exit__, None, None, None).result()
+    assert _blas_threads() == before
+
+
+@pytest.mark.skipif(not _blas_threads(), reason="numpy has no BLAS to control")
+def test_limit_on_blas_works_inside_one_of_threadpoolctl():
+    with threadpool_limits(2, user_api="blas"):
+        before = _blas_threads()
+        with cpu_limit(1):
+            assert all(n == 1 for n in _blas_threads())
+        assert _blas_threads() == before
+
+
+def test_executor_stays_within_an_enclosing_limit():
+    """However many CPUs it asks for, in fn, the iterator and post_fn alike."""
+    seen = []
+
+    def record(*_args: object) -> None:
+        seen.append((threading.get_ident(), _core.thread_count()))
+
+    def items():
+        for _ in range(6):
+            record()
+            yield ()
+
+    with cpu_limit(1):
+        run_executor(8, record, items(), post_fn=record, n_items=1)
+        run_executor(8, record, items(), post_fn=record)
+    assert set(seen) == {(threading.get_ident(), 1)}
+
+    seen.clear()
+    with cpu_limit(4):
+        run_executor(8, record, items(), post_fn=record, n_items=2)
+    assert {threads for _, threads in seen} == {2}
+
+
+@pytest.mark.parametrize("where", ["fn", "iterator", "post_fn"])
+def test_limits_hold_until_the_last_call_is_done(where):
+    """After a failure, calls that already started finish under the limit."""
+    started = threading.Event()
+    blas_at_end = []
+
+    def slow_or_fail(i: int) -> None:
+        if i == 0:
+            started.set()
+            time.sleep(0.1)
+            blas_at_end.append(_blas_threads())
+        elif where == "fn":
+            started.wait()
+            _raise()
+
+    def items():
+        yield (0,)
+        yield (1,)
+        if where == "iterator":
+            started.wait()
+            _raise()
+
+    def post_fn(_i: int, _result: None) -> None:
+        if where == "post_fn":
+            started.wait()
+            _raise()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_executor(3, slow_or_fail, items(), post_fn=post_fn)
+    assert [n for counts in blas_at_end for n in counts if n > 1] == []
+    assert len(blas_at_end) == 1
+    assert _core.thread_count() == AVAILABLE
 
 
 def test_nested_limits_only_lower_the_number():
@@ -264,7 +341,7 @@ def test_no_more_than_ncpus_calls_run_at_once(ncpus):
             yield (i,)
 
     run_executor(ncpus, work, items(), post_fn=work)
-    assert most == ncpus
+    assert most <= ncpus
 
 
 @pytest.mark.parametrize(

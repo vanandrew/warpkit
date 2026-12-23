@@ -13,16 +13,18 @@ import functools
 import inspect
 import logging
 import os
+import sys
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import (
     FIRST_COMPLETED,
+    CancelledError,
     Executor,
     Future,
     ThreadPoolExecutor,
     wait,
 )
 from contextlib import contextmanager
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Lock, Thread
 from typing import Any
 
 # threadpoolctl has no type information
@@ -43,18 +45,80 @@ def _kernel_limit(limit: int) -> Generator[None]:
         set_thread_limit(previous)
 
 
-@contextmanager
-def _blas_limit(limit: int) -> Generator[None]:
-    """Limit the threads of numpy's linear algebra, without ever raising them.
+class _BlasLimits:
+    """The limits on numpy's linear algebra that are active in this process.
 
-    BLAS has one setting for the whole process. On macOS, numpy may use
-    Accelerate, which manages its own threads and is left alone.
+    BLAS has one setting for the whole process, so blocks that overlap on
+    different threads share it: the lowest active limit applies, and the last
+    block to end restores the original setting. The setting is never raised.
+
+    On macOS, numpy may use Accelerate, which manages its own threads and is left
+    alone.
     """
-    blas = threadpoolctl.ThreadpoolController().select(user_api="blas")
-    libraries: list[dict[str, Any]] = blas.info()  # pyright: ignore[reportUnknownVariableType]
-    lowest = min([limit, *(library["num_threads"] for library in libraries)])
-    with blas.limit(limits=lowest):
-        yield
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._active: list[int] = []
+        self._original: list[tuple[Any, int]] = []
+        # a child process must not inherit the lock held by another thread
+        if sys.platform != "win32":
+            os.register_at_fork(
+                before=self._lock.acquire,
+                after_in_parent=self._lock.release,
+                after_in_child=self._lock.release,
+            )
+
+    @contextmanager
+    def limit(self, limit: int) -> Generator[None]:
+        with self._lock:
+            if not self._active:
+                blas: Any = threadpoolctl.ThreadpoolController().select(user_api="blas")
+                self._original = [
+                    (lib, lib.num_threads) for lib in blas.lib_controllers
+                ]
+            self._active.append(limit)
+            self._apply()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active.remove(limit)
+                self._apply()
+
+    def _apply(self) -> None:
+        wanted = [min([original, *self._active]) for _, original in self._original]
+
+        def differs() -> bool:
+            return any(
+                library.num_threads != number
+                for (library, _), number in zip(self._original, wanted, strict=True)
+            )
+
+        def apply() -> None:
+            for (library, _), number in zip(self._original, wanted, strict=True):
+                library.set_num_threads(number)
+
+        # While a thread that set the number is alive, OpenBLAS ignores what other
+        # threads set. So do it from a thread that ends right away, and only if
+        # that has no effect from this one, which may have set it before.
+        if differs():
+            setter = Thread(target=apply)
+            setter.start()
+            setter.join()
+            if differs():
+                apply()
+
+
+_blas_limit = _BlasLimits().limit
+
+
+def _within_limit(n_cpus: int) -> int:
+    """Return ``n_cpus``, lowered to the limit of the current thread if it has one."""
+    if n_cpus < 1:
+        raise ValueError(f"n_cpus must be at least 1; got {n_cpus}")
+    enclosing = set_thread_limit(0)
+    set_thread_limit(enclosing)
+    return min(n_cpus, enclosing) if enclosing else n_cpus
 
 
 @contextmanager
@@ -84,18 +148,11 @@ def cpu_limit(n_cpus: int | None = None, default: int | None = None) -> Generato
     ValueError
         If ``n_cpus`` is less than 1.
     """
-    if n_cpus is not None and n_cpus < 1:
-        raise ValueError(f"n_cpus must be at least 1; got {n_cpus}")
-    enclosing = set_thread_limit(0)
-    set_thread_limit(enclosing)
-    if not enclosing and "WARPKIT_NUM_THREADS" in os.environ:
+    limit = thread_count(default) if n_cpus is None else _within_limit(n_cpus)
+    if "WARPKIT_NUM_THREADS" in os.environ:
         logger.warning(
             "WARPKIT_NUM_THREADS is no longer used; set n_cpus (--n-cpus) instead"
         )
-    if n_cpus is None:
-        limit = thread_count(default)
-    else:
-        limit = min(n_cpus, enclosing) if enclosing else n_cpus
     with _kernel_limit(limit), _blas_limit(limit):
         yield limit
 
@@ -221,7 +278,8 @@ def run_executor[*Ts, T](
 
     No more than ``ncpus`` CPUs are busy at any time. That includes the calling
     thread, which runs ``iterator`` and ``post_fn``, and the threads that the
-    compiled kernels start inside ``fn``.
+    compiled kernels start in any of them. Inside a :func:`cpu_limit` block,
+    ``ncpus`` is lowered to that limit.
 
     Parameters
     ----------
@@ -246,19 +304,25 @@ def run_executor[*Ts, T](
     ------
     Exception
         Any exception raised by a call to ``fn`` is re-raised, whether or not
-        ``post_fn`` is given. With a pool (``ncpus`` not 1), calls that have
-        not started yet are cancelled; serially, every call has already run
-        by the time the exception is raised.
+        ``post_fn`` is given. Calls that have not started by then never run.
     """
+    ncpus = _within_limit(ncpus)
     workers = ncpus if n_items is None else min(ncpus, max(n_items, 1))
-    executor = DummyExecutor() if workers == 1 else ThreadPoolExecutor(workers)
-    threads_per_call = max(ncpus // workers, 1)
+    threads_per_call = ncpus // workers
     # held by whatever is computing: a worker, or this thread
     busy = BoundedSemaphore(workers)
+    # what went wrong; no call may start after that
+    errors: list[BaseException] = []
 
     def call(*args: *Ts) -> T:
         with busy, _kernel_limit(threads_per_call):
-            return fn(*args)
+            if errors:
+                raise CancelledError
+            try:
+                return fn(*args)
+            except BaseException as e:
+                errors.append(e)
+                raise
 
     # Keep a bounded window of jobs in flight rather than submitting the whole
     # iterator up front: the iterator typically builds a frame's arrays per
@@ -266,31 +330,36 @@ def run_executor[*Ts, T](
     # Two jobs per worker keeps the pool busy while the next item is built.
     max_in_flight = 2 * workers
     jobs = enumerate(iterator)
-    try:
-        # keyed to the position of the arguments in the iterator
-        futures: dict[Future[T], int] = {}
-        with _blas_limit(threads_per_call):
+    # keyed to the position of the arguments in the iterator
+    futures: dict[Future[T], int] = {}
+    # the limits also hold for this thread, and until the last worker is done
+    with _kernel_limit(threads_per_call), _blas_limit(threads_per_call):
+        executor = DummyExecutor() if workers == 1 else ThreadPoolExecutor(workers)
+        try:
             while True:
-                while len(futures) < max_in_flight:
+                while len(futures) < max_in_flight and not errors:
                     with busy:
-                        job = next(jobs, None)
+                        job = None if errors else next(jobs, None)
                     if job is None:
                         break
                     futures[executor.submit(call, *job[1])] = job[0]
+                if errors:
+                    raise errors[0]
                 if not futures:
                     break
                 done, _ = wait(futures, return_when=FIRST_COMPLETED)
-                # Collect results as they complete. future.result() is called
-                # even without a post_fn so that an exception raised by fn
-                # propagates.
+                # Collect results as they complete, even without a post_fn
                 for future in done:
+                    if errors:
+                        raise errors[0]
                     idx = futures.pop(future)
                     result = future.result()
                     if post_fn is not None:
                         with busy:
                             post_fn(idx, result)
-    except BaseException:
-        # Don't start queued work after a failure (or Ctrl+C)
-        executor.shutdown(cancel_futures=True)
-        raise
-    executor.shutdown()
+        except BaseException as e:
+            # Don't start queued work after a failure (or Ctrl+C)
+            errors.append(e)
+            raise
+        finally:
+            executor.shutdown(cancel_futures=True)
