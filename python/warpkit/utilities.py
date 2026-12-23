@@ -7,6 +7,7 @@ ITK/FSL/ANTs/AFNI warp conventions, warp inversion and resampling, Jacobian
 determinants, brain masking, phase rescaling, filtering and logging setup.
 """
 
+import itertools
 import logging
 import sys
 from collections.abc import Sequence
@@ -806,6 +807,46 @@ def reconstruct_displacement_and_field_maps(
 _GRID_FRAME = "grid"
 
 
+def afni_orientation(affine: npt.NDArray) -> npt.NDArray[np.float64]:
+    """Scanner axes AFNI takes the voxel axes of a grid to run along.
+
+    AFNI ignores obliquity by straightening a grid onto these axes. They follow
+    ``nifti_mat44_to_orientation`` of the NIfTI library: of the 24 signed
+    permutations with the grid's handedness, the one closest to its directions.
+    ``nibabel.orientations.io_orientation`` assigns the axes one at a time, which
+    can give another answer on a grid tilted by nearly 45 degrees.
+
+    Parameters
+    ----------
+    affine : numpy.ndarray, shape (4, 4)
+        Affine of the grid.
+
+    Returns
+    -------
+    numpy.ndarray of float64, shape (3, 2)
+        Row ``q`` is ``(n, f)``: voxel axis ``q`` runs along world (RAS) axis ``n``
+        with sign ``f``, as returned by ``io_orientation``.
+    """
+    # The grid axes, made perpendicular in turn as the NIfTI library does. That
+    # matters only for a sheared sform. It leaves projections up to 1e-4 alone.
+    directions = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)
+    for axis, earlier in ((1, 0), (2, 0), (2, 1)):
+        projection = directions[:, axis] @ directions[:, earlier]
+        if abs(projection) > 1e-4:
+            directions[:, axis] -= projection * directions[:, earlier]
+            directions[:, axis] /= np.linalg.norm(directions[:, axis])
+    handedness = np.linalg.det(directions)
+    best, best_score = np.zeros((3, 2)), -np.inf
+    for world_axes in itertools.permutations(range(3)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            candidate = np.zeros((3, 3))
+            candidate[list(world_axes), range(3)] = signs
+            score = np.sum(candidate * directions)
+            if np.linalg.det(candidate) * handedness > 0 and score > best_score:
+                best, best_score = np.column_stack([world_axes, signs]), score
+    return best
+
+
 def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.float64]:
     """Matrix from world (RAS) vector components to a warp format's components.
 
@@ -840,7 +881,10 @@ def _ras_to_format_matrix(affine: npt.NDArray, format: str) -> npt.NDArray[np.fl
         return np.diag(WARP_ITK_FLIPS[format]).astype(np.float64)
 
     # ornt[q] = (n, f): voxel axis q runs along world axis n with sign f
-    ornt = nib.orientations.io_orientation(affine)
+    if format == "afni":
+        ornt = afni_orientation(affine)
+    else:
+        ornt = nib.orientations.io_orientation(affine)
     canonical = affine @ nib.orientations.inv_ornt_aff(ornt, (1, 1, 1))
     # columns: world directions of the grid axes nearest R, A and S (the same
     # decomposition the kernels are given)

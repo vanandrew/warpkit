@@ -48,10 +48,19 @@ Internal form: 4x4, output point to input point, LPS mm.
 
 - AFNI matrices are in the "plumb" frame: nearest cardinal axes, same origin.
   Reading one as scanner coordinates was up to 40 voxels off at 20 degrees.
-- Reject `antsMotionCorr`'s `MOCOparams.csv`: it does not record the rotation
-  centre.
-- `mcflirt -mats` output is assumed to be FLIRT matrices; not yet checked
-  against a real run.
+  "Nearest" follows the NIfTI library's rule; nibabel's differs near 45 degrees.
+- `antsRegistration` writes `Euler3DTransform` and `Similarity3DTransform` when it
+  keeps its stages apart, so those are read as well as plain affines.
+- A text file with several ITK transforms is read as one per frame, as fMRI
+  pipelines write them. `antsApplyTransforms` would chain them, so `--then` must
+  compare the count with the number of frames.
+- Refused: `.h5` composites, ITK `CompositeTransform`, `antsMotionCorr`'s
+  `MOCOparams.csv` (it does not record the rotation centre), and FSL matrices for
+  an image whose sform and qform disagree about left and right.
+- `mcflirt -mats` output is FLIRT matrices, checked against a real run.
+- `read_affines` always needs both images for AFNI and FSL. `--then` knows the
+  moving grid only while each step says what grid it leads to, so an ANTs affine
+  followed by an AFNI or FSL one needs `ref=` as well.
 
 ## PRs
 
@@ -75,8 +84,8 @@ branch.
    Interpolated images must then be saved as float32: a scale factor needs the
    whole series, and today the output takes the reference's data type, so an
    8-bit mask as `--reference` leaves BOLD with 256 levels.
-4. **Affine readers.** `python/warpkit/transforms.py`; SciPy reads ANTs `.mat`,
-   so no new dependency.
+4. **Affine readers.** `read_affines` in `python/warpkit/transforms.py`; SciPy
+   reads ANTs `.mat`, so no new dependency.
 5. **Combining.** A Rust `compose_transforms` kernel builds one displacement
    field per frame on the output grid and hands it to the existing `resample`,
    which does not change. Then `--then`, the stub and docs.

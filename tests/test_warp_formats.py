@@ -23,6 +23,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from warpkit.distortion import medic
 from warpkit.scripts.convert_warp import convert_warp as convert_warp_files
 from warpkit.utilities import (
+    afni_orientation,
     compute_jacobian_determinant,
     convert_warp,
     displacement_field_to_map,
@@ -235,6 +236,54 @@ def _expected_offset(dmap: np.ndarray, axis: str, zoom: float) -> np.ndarray:
     offset = np.zeros((*dmap.shape, 3))
     offset[..., "ijk".index(axis)] = -dmap / zoom
     return offset
+
+
+# Euler angles for which nibabel and AFNI disagree on the nearest scanner axes, and
+# the offset 3dNwarpApply gives RAW_VECTOR there
+NEAR_45_DEGREES = {
+    "RAS": (-1.5000, 1.6000, 1.6667),
+    "LAS": (1.5000, 1.6000, 1.6667),
+    "LPS": (1.5000, -1.6000, 1.6667),
+    "LPI": (1.5000, -1.6000, -1.6667),
+    "RSA": (-1.5000, 2.0000, 1.3333),
+    "ASR": (2.0000, 2.0000, -1.0000),
+    "PIL": (-2.0000, -2.0000, 1.0000),
+}
+
+
+def _near_45_affine(storage: str) -> np.ndarray:
+    affine = _affine(storage, 0)
+    rotation = _rotation(2, 46) @ _rotation(1, -18) @ _rotation(0, 39)
+    affine[:3, :3] = rotation @ affine[:3, :3]
+    affine[:3, 3] = -affine[:3, :3] @ ((np.array(SHAPE) - 1) / 2)
+    ours = nib.orientations.io_orientation(affine)
+    assert (afni_orientation(affine) != ours).any()
+    return affine
+
+
+@pytest.mark.parametrize("storage", NEAR_45_DEGREES)
+def test_afni_axes_on_a_grid_tilted_by_nearly_45_degrees(storage):
+    affine = _near_45_affine(storage)
+    field = np.broadcast_to(RAW_VECTOR, (*SHAPE, 3)).astype(np.float32)
+    itk = convert_warp(nib.Nifti1Image(field, affine), "afni", "itk")
+    assert_allclose(_voxel_offset(itk)[0, 0, 0], NEAR_45_DEGREES[storage], atol=1e-3)
+
+
+@pytest.mark.parametrize("storage", NEAR_45_DEGREES)
+def test_recorded_near_45_offsets_match_afni(storage, tmp_path):
+    if shutil.which("3dNwarpApply") is None:
+        pytest.skip("3dNwarpApply not installed")
+    affine = _near_45_affine(storage)
+    field = np.broadcast_to(RAW_VECTOR, (*SHAPE, 3)).astype(np.float32)
+    img = nib.Nifti1Image(field[..., None, :], affine)
+    cast(nib.Nifti1Header, img.header).set_intent("vector", (), "")
+    img.to_filename(tmp_path / "warp.nii")
+    offset = _tool_offsets("afni", "warp.nii", affine, SHAPE, tmp_path)
+    expected = np.array(NEAR_45_DEGREES[storage])
+    inside = _interior(np.broadcast_to(expected, offset.shape))
+    assert_allclose(
+        offset[inside], np.broadcast_to(expected, offset[inside].shape), atol=1e-3
+    )
 
 
 @pytest.mark.parametrize("storage, tilt", CASES)
