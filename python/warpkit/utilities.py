@@ -937,7 +937,7 @@ def displacement_map_to_field(
     Raises
     ------
     ValueError
-        If ``format`` is not recognized.
+        If ``format`` is not recognized, or the map is not 3D or 4D.
 
     See Also
     --------
@@ -977,6 +977,8 @@ def displacement_map_to_field(
     warp = nib.Nifti1Image(
         new_data, displacement_map_ras.affine, displacement_map_ras.header
     ).as_reoriented(from_canonical)
+
+    _check_warp(warp, format, "Output")
 
     # convert to whatever format is needed and return
     return _finish_warp(_convert_components(warp, _GRID_FRAME, format), format)

@@ -436,6 +436,17 @@ def test_map_moves_content_along_its_voxel_axis(fmt, axis, storage, tilt):
     assert_allclose(back.get_fdata(), dmap.get_fdata(), atol=1e-5)
 
 
+def test_map_to_field_rejects_what_no_converter_can_read():
+    affine = _affine("RAS", 0)
+    with pytest.raises(ValueError, match="must be 4D or 5D"):
+        displacement_map_to_field(
+            nib.Nifti1Image(np.zeros((*SHAPE, 2, 2), np.float32), affine), axis="j"
+        )
+    # the name of an internal component frame, not a format
+    with pytest.raises(ValueError, match="grid not recognized"):
+        displacement_map_to_field(_smooth_map(affine), axis="j", format="grid")
+
+
 def test_map_conversions_reject_an_unknown_format():
     affine = _affine("RAS", 0)
     with pytest.raises(ValueError, match="bogus not recognized"):
