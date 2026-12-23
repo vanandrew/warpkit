@@ -148,13 +148,14 @@ def _evaluate_branch(
         ``(x, y, z, 2)``.
     """
     # Shifting the unwrapped phase difference by 2*pi*n_wraps moves the
-    # MCPC-3D-S phase offset by wrap(2*pi*n_wraps*te0/dTE). That lands as the
-    # same additive constant on every echo, so the echoes no longer extrapolate
-    # back through zero at TE=0. The intercept of a line through the two echoes
-    # measures that constant directly: the right branch gives ~0, a wrong
-    # branch gives roughly one _branch_intercept_step. The median over
-    # score_mask is used because the error is a single global constant, not a
-    # per-voxel effect.
+    # MCPC-3D-S phase offset by wrap(2*pi*n_wraps*te0/dTE), the same constant on
+    # every echo. The echoes extrapolate back through zero at TE=0 only if the
+    # re-unwrapped field belongs to the same branch as the offset. If the two are
+    # m branches apart, the intercept of a line through the two echoes is
+    # |wrap(2*pi*m*te0/dTE)|. A wrong branch can also give ~0, so this tests
+    # whether offset and field match, not whether the branch is right. The median
+    # over score_mask is used because the error is a single global constant, not
+    # a per-voxel effect.
     shifted = unwrapped_diff + 2 * np.pi * n_wraps
     offset = wrap_phase(phase0 - ((te0 * shifted) / (te1 - te0)))
     proposed_phases = (
@@ -228,9 +229,9 @@ def _branch_intercept_step(te0: np.float32 | float, te1: np.float32 | float) -> 
         ``te1 <= te0`` or when ``te0/(te1 - te0)`` is an integer, in which
         case all candidate branches give the same phase offset.
     """
-    # Candidate branches are spaced exactly this far apart in intercept, so it
-    # is the natural scale for "this branch does not fit". It depends only on
-    # the echo times. When te0/dTE is an integer the branch does not move the
+    # This is the intercept left when the offset and the field are one branch
+    # apart, so it is a natural scale for "these do not match". It depends only
+    # on the echo times. When te0/dTE is an integer the branch does not move the
     # phase offset at all, so the candidates are indistinguishable (and the
     # choice cannot affect the output either).
     dte = float(te1) - float(te0)
@@ -342,11 +343,13 @@ def _select_branch(
         evaluated_out.update(evaluated)
     scores = {n: e[0] for n, e in evaluated.items()}
     # Calibrate "how big is a wrong branch" two ways and take the stricter.
-    # The analytic scale depends only on the TEs, so it still calibrates when
-    # every candidate happens to fit; the observed scale stays honest when
-    # ROMEO absorbs part of the intercept into its own 2*pi steps and the real
-    # penalty comes out smaller than theory predicts. Taking the minimum makes
-    # the consistency test harder to pass, which biases toward doing nothing.
+    # The analytic scale is the intercept of an offset and field one branch
+    # apart. It depends only on the TEs, so it still calibrates when every
+    # candidate happens to fit. The observed scale is needed because an offset
+    # and field two branches apart can leave a smaller intercept than one branch
+    # apart (0.93 against 2.68 rad at TEs of 14.2 and 38.93 ms), which half the
+    # analytic scale would let through. Taking the minimum makes the consistency
+    # test harder to pass, which biases toward doing nothing.
     step = _branch_intercept_step(te0, te1)
     if step <= 0:
         # te0/dTE is an integer: the branch does not move the phase offset, so
@@ -355,12 +358,10 @@ def _select_branch(
     scale = min(max(scores.values()), step)
     if not np.isfinite(scale) or scale <= 0:
         return 0, scores
-    # Nearest-neighbour on the lattice: candidate intercepts sit at 0 or at one
-    # ``scale``, so the boundary is the midpoint. Not a tuned threshold -- the
-    # two clusters are separated by 6-9 orders of magnitude on measured data, so
-    # any boundary strictly inside (0, scale) gives the same answer. The
-    # midpoint is simply the one that needs no justifying, and it keeps a branch
-    # that is most of a wrap out from ever counting as a fit.
+    # Matched candidates have intercepts near 0 and mismatched ones near
+    # ``scale`` or above, so the boundary is the midpoint. Not a tuned threshold
+    # -- the two clusters are separated by 6-9 orders of magnitude on measured
+    # data, so any boundary well inside (0, scale) gives the same answer.
     cutoff = scale / 2
     consistent = [n for n, s in scores.items() if s < cutoff]
     if not consistent:
