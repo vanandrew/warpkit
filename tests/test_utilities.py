@@ -379,19 +379,25 @@ def test_map_inversion_matches_field_inversion_at_its_limits(axis, spacing, orig
         )
 
 
-@pytest.mark.parametrize("bad", [np.nan, np.inf])
-def test_map_inversion_treats_non_finite_values_as_field_inversion(bad):
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize(
+    "spacing", [(1, 1, 1), (2.8, 1, 1), (2, 2.5, 3), (0.7, 1.3, 2.8)]
+)
+def test_map_inversion_treats_non_finite_values_as_field_inversion(spacing, axis, bad):
     from warpkit import invert_displacement_field, invert_displacement_map
 
-    geometry = (np.zeros(3), np.eye(3), np.ones(3))
-    dmap = np.random.default_rng(4).normal(0.0, 0.5, (9, 8, 7))
-    dmap[4, 4, 3] = bad
-    field = np.zeros((*dmap.shape, 3))
-    field[..., 1] = dmap
-    with np.errstate(invalid="ignore"):
-        inverse = invert_displacement_map(dmap, *geometry, axis=1)
-        expected = invert_displacement_field(field, *geometry)[..., 1]
-    np.testing.assert_allclose(inverse, expected, rtol=0, atol=1e-10)
+    geometry = (np.zeros(3), np.eye(3), np.array(spacing, dtype=np.float64))
+    noise = np.random.default_rng(4).normal(0.0, 0.5, (9, 8, 7))
+    for dmap in (noise, np.ones((9, 9, 9))):
+        for voxel in ((4, 4, 3), (2, 4, 4)):
+            dmap = dmap.copy()
+            dmap[voxel] = bad
+            field = np.zeros((*dmap.shape, 3))
+            field[..., axis] = dmap
+            inverse = invert_displacement_map(dmap, *geometry, axis=axis)
+            expected = invert_displacement_field(field, *geometry)[..., axis]
+            np.testing.assert_array_equal(inverse, expected)
 
 
 def test_cpp_inverters_leave_input_unchanged():
