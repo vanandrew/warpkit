@@ -114,6 +114,11 @@ class FrameWriter:
     zoom_t : float or None, optional
         Time between frames, in the header's time unit, for a 4D image.
 
+    Raises
+    ------
+    ValueError
+        If ``path`` is a folder.
+
     Attributes
     ----------
     path : pathlib.Path
@@ -133,6 +138,8 @@ class FrameWriter:
         filename = file_map["image"].filename
         assert filename is not None  # made from a path
         self.path = Path(filename)
+        if self.path.is_dir():
+            raise ValueError(f"cannot write output {self.path}: it is a folder")
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 

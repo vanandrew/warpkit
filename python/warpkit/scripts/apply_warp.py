@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from os import PathLike
@@ -71,15 +71,36 @@ class ApplyWarpResult:
 
 @dataclass(frozen=True, slots=True)
 class _Job:
-    """One image to resample: where its frames come from and go to."""
+    """One image to resample: where its frames come from and go to.
 
+    ``transform`` is the position of its transform among those of all images.
+    """
+
+    transform: int
     frames: FrameReader
     input_grid: _RasGrid
     output_grid: _RasGrid
     writer: FrameWriter
 
 
+def _grid_key(img: nib.Nifti1Image) -> tuple[object, ...]:
+    """All that a transform may depend on in the image it is applied to.
+
+    FSL's coordinates also depend on the voxel sizes in the header, and are refused
+    if its two orientations disagree.
+    """
+    header = img.header
+    forms = (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
+    return (
+        img.shape,
+        np.asarray(img.affine).tobytes(),
+        tuple(header.get_zooms()[:3]),
+        *(None if form is None else np.asarray(form).tobytes() for form in forms),
+    )
+
+
 def _prepare(
+    transform: int,
     input_img: nib.Nifti1Image,
     reference: nib.Nifti1Image | None,
     output: PathLike[str] | str,
@@ -115,6 +136,7 @@ def _prepare(
         zoom_t=zoom_t,
     )
     return _Job(
+        transform,
         FrameReader(input_img.dataobj),
         _ras_grid(input_img),
         _ras_grid(grid_img),
@@ -246,8 +268,6 @@ def apply_warp(
             f"got {len(input_imgs)} input image(s) but {len(output_paths)} output "
             "path(s); give one output per input"
         )
-    check_distinct_paths(output_paths)
-    # the transforms are worked out for this one, and hold for the others
     input_img = input_imgs[0]
 
     if input_img.ndim == 3:
@@ -267,90 +287,105 @@ def apply_warp(
                 f"{input_img.shape}"
             )
 
-    chain = None
-    if steps is not None:
-        chain = TransformChain(steps, input_img, n_input)
-        if reference is None and (
-            chain.grid is None or not same_grid(chain.grid, input_img)
+    reference_img = None if reference is None else ensure_image(reference)
+
+    def read_transforms(
+        img: nib.Nifti1Image, resources: ExitStack
+    ) -> tuple[int, str, Callable[[int], nib.Nifti1Image]]:
+        """Return the number, kind and accessor of the transforms for an input."""
+        if steps is None:
+            # checked at the top
+            assert transform is not None and transform_type is not None
+            return build_transform_getter(
+                transform,
+                transform_type=transform_type,
+                phase_encoding_axis=phase_encoding_axis,
+                in_format=format,
+                moving=img,
+                resources=resources,
+            )
+        chain = TransformChain(steps, img, n_input, resources)
+        if reference_img is None and (
+            chain.grid is None or not same_grid(chain.grid, img)
         ):
             raise ValueError(
                 "the steps lead to another grid than the input's; give a reference "
                 "image for the output grid"
             )
+        if img is input_img:
+            logger.info("Steps, from input to output:\n%s", chain.describe())
+        output_grid = img if reference_img is None else reference_img
+        return chain.n_frames, "steps", chain.displacements(output_grid)
 
-    reference_img = None if reference is None else ensure_image(reference)
+    # closes the files that are read, also after an error
+    with ExitStack() as resources:
+        # Images share a transform only if it is exactly the same for them, so that
+        # each comes out as it would alone.
+        keys = [_grid_key(img) for img in input_imgs]
+        distinct = list(dict.fromkeys(keys))
+        transforms = [
+            read_transforms(input_imgs[keys.index(key)], resources) for key in distinct
+        ]
+        n_transform, kind, _ = transforms[0]
 
-    if chain is not None:
-        n_transform, kind = chain.n_frames, "steps"
-        logger.info("Steps, from input to output:\n%s", chain.describe())
-        get_transform = chain.displacements(
-            input_img if reference_img is None else reference_img
-        )
-    else:
-        # checked at the top
-        assert transform is not None and transform_type is not None
-        n_transform, kind, get_transform = build_transform_getter(
-            transform,
-            transform_type=transform_type,
-            phase_encoding_axis=phase_encoding_axis,
-            in_format=format,
-            moving=input_img,
-        )
-
-    if n_transform > 1 and n_input == 1:
-        raise ValueError(
-            f"got a {n_transform}-frame transform but input is 3D; input "
-            "must be 4D when applying a series of transforms."
-        )
-    if n_transform > 1 and n_transform != n_input:
-        raise ValueError(
-            f"transform has {n_transform} frame(s) but input has {n_input}; "
-            "they must match (or pass a single-frame transform to broadcast)."
-        )
-
-    logger.info(
-        f"Input images: {len(input_imgs)}; frames: {n_input}; transform frames: "
-        f"{n_transform} (type={kind}); interpolation: {interpolation}"
-    )
-
-    jobs = [
-        _prepare(img, reference_img, path, interpolation)
-        for img, path in zip(input_imgs, output_paths, strict=True)
-    ]
-
-    def resample(i: int) -> list[EncodedFrame]:
-        """Return frame ``i`` of every image, ready to be written."""
-        field = get_transform(i if n_transform > 1 else 0)
-        encoded: list[EncodedFrame] = []
-        for job in jobs:
-            frame = _resample_frame(
-                job.output_grid,
-                job.frames.read(i),
-                job.input_grid,
-                field,
-                interpolation,
+        if n_transform > 1 and n_input == 1:
+            raise ValueError(
+                f"got a {n_transform}-frame transform but input is 3D; input "
+                "must be 4D when applying a series of transforms."
             )
-            frame = _apply_orientation(frame, job.output_grid.from_ras)
-            encoded.append(job.writer.encode(frame))
-        return encoded
+        if n_transform > 1 and n_transform != n_input:
+            raise ValueError(
+                f"transform has {n_transform} frame(s) but input has {n_input}; "
+                "they must match (or pass a single-frame transform to broadcast)."
+            )
 
-    with ExitStack() as writers, Stage("Resampling", n_input) as stage:
-        for job in jobs:
-            writers.enter_context(job.writer)
-
-        def write(_i: int, frames: list[EncodedFrame]) -> None:
-            for job, frame in zip(jobs, frames, strict=True):
-                job.writer.write(frame)
-            stage.step()
-
-        run_executor(
-            thread_count(),
-            resample,
-            zip(range(n_input)),
-            post_fn=write,
-            n_items=n_input,
-            in_order=True,
+        logger.info(
+            f"Input images: {len(input_imgs)}; frames: {n_input}; transform frames: "
+            f"{n_transform} (type={kind}); interpolation: {interpolation}"
         )
+
+        jobs = [
+            _prepare(distinct.index(key), img, reference_img, path, interpolation)
+            for key, img, path in zip(keys, input_imgs, output_paths, strict=True)
+        ]
+        # the paths that are written: ".nii" is added to a name without extension
+        check_distinct_paths([job.writer.path for job in jobs])
+        for job in jobs:
+            resources.enter_context(job.frames)
+
+        def resample(i: int) -> list[EncodedFrame]:
+            """Return frame ``i`` of every image, ready to be written."""
+            fields = [get(i if n_transform > 1 else 0) for _, _, get in transforms]
+            encoded: list[EncodedFrame] = []
+            for job in jobs:
+                frame = _resample_frame(
+                    job.output_grid,
+                    job.frames.read(i),
+                    job.input_grid,
+                    fields[job.transform],
+                    interpolation,
+                )
+                frame = _apply_orientation(frame, job.output_grid.from_ras)
+                encoded.append(job.writer.encode(frame))
+            return encoded
+
+        with ExitStack() as writers, Stage("Resampling", n_input) as stage:
+            for job in jobs:
+                writers.enter_context(job.writer)
+
+            def write(_i: int, frames: list[EncodedFrame]) -> None:
+                for job, frame in zip(jobs, frames, strict=True):
+                    job.writer.write(frame)
+                stage.step()
+
+            run_executor(
+                thread_count(),
+                resample,
+                zip(range(n_input)),
+                post_fn=write,
+                n_items=n_input,
+                in_order=True,
+            )
     for job in jobs:
         logger.info("Saved %s", job.writer.path)
     return ApplyWarpResult(outputs=[job.writer.path for job in jobs])

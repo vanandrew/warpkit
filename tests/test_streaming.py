@@ -339,6 +339,103 @@ def test_several_images_must_match(second, outputs, message, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def _with_header(img, change) -> nib.Nifti1Image:
+    """A copy of an image with another qform, voxel size or affine."""
+    copy = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
+    if change == "zooms":
+        copy.header.set_zooms((2.2, 2.0, 3.0, 1.8))
+    elif change == "nearly the same grid":
+        shifted = AFFINE.copy()
+        shifted[:3, 3] += 1e-3
+        copy = nib.Nifti1Image(np.asarray(img.dataobj), shifted, img.header)
+    return copy
+
+
+@pytest.mark.parametrize("change", ["zooms", "nearly the same grid"])
+@pytest.mark.parametrize("fmt", ["fsl", "itk"])
+def test_images_with_different_headers_do_not_share_a_transform(fmt, change, tmp_path):
+    """FSL's coordinates depend on the voxel size in the header."""
+    first = _bold(3)
+    second = _with_header(first, change)
+    field_data = np.random.default_rng(2).normal(size=(*SHAPE, 3)).astype(np.float32)
+    # on another grid, which is when the coordinates of both images matter
+    field_affine = AFFINE.copy()
+    field_affine[:3, 3] += 1
+    steps = [
+        TransformStep("map", _maps(3), axis="j"),
+        TransformStep("field", nib.Nifti1Image(field_data, field_affine), format=fmt),
+    ]
+    options: dict[str, Any] = {"steps": steps, "reference": _bold(1).slicer[..., 0]}
+    if fmt == "fsl":
+        # only the field, which starts from the grid of the image itself
+        del steps[0]
+
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=[first, second], output=outputs, **options)
+    for img, output in zip([first, second], outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", **options).output
+        assert output.read_bytes() == alone.read_bytes()
+    if fmt == "fsl" and change == "zooms":
+        assert outputs[0].read_bytes() != outputs[1].read_bytes()
+
+
+def test_default_output_grid_is_that_of_each_image(tmp_path):
+    first = _bold(3)
+    second = _with_header(first, "nearly the same grid")
+    # two steps, as one is not combined on the output grid
+    steps = [TransformStep("map", _maps(3), axis=axis) for axis in "ij"]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=[first, second], output=outputs, steps=steps)
+    for img, output in zip([first, second], outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", steps=steps)
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+@pytest.mark.parametrize("names", [("out", "out.nii"), ("out.nii", "./out")])
+def test_outputs_that_become_the_same_file_are_refused(names, tmp_path):
+    with pytest.raises(ValueError, match="more than once"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], [tmp_path / name for name in names])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("folder", [0, 1])
+def test_a_folder_as_output_leaves_the_others_alone(folder, tmp_path):
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    outputs[folder].mkdir()
+    outputs[1 - folder].write_bytes(b"previous result")
+    with pytest.raises(ValueError, match="folder"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+    assert outputs[1 - folder].read_bytes() == b"previous result"
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+def test_input_files_are_closed_after_a_failure(n_cpus, monkeypatch, tmp_path):
+    _bold(9).to_filename(tmp_path / "bold.nii.gz")
+    _maps(9).to_filename(tmp_path / "maps.nii.gz")
+    files = []
+
+    class Recorded(gzip.GzipFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            files.append(self)
+
+    def fail(*_args):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("warpkit._dataobj.gzip.GzipFile", Recorded)
+    monkeypatch.setattr(apply_warp_module, "_resample_frame", fail)
+    with pytest.raises(RuntimeError, match="stop"):
+        _apply(
+            tmp_path / "bold.nii.gz",
+            [tmp_path / "maps.nii.gz"],
+            tmp_path / "out.nii",
+            n_cpus=n_cpus,
+        )
+    assert len(files) == 2
+    assert all(file.closed for file in files)
+
+
 def test_no_image_is_an_error():
     with pytest.raises(ValueError, match="no input image"):
         _apply([], [_maps(3)], [])
