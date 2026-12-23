@@ -191,6 +191,33 @@ The default interpolation is `lanczos`. `--interpolation linear` or `cubic` is
 faster and keeps less detail; use `--interpolation nearest` for label images and
 masks.
 
+Combine MEDIC with motion correction, coregistration and a template warp, so the
+BOLD is interpolated only once:
+
+```bash
+wk-apply-warp \
+  --input bold.nii.gz \
+  --step map sub-01_run-01_displacementmaps.nii axis=j \
+  --step affine motion.aff12.1D format=afni \
+  --step affine epi2anat.mat format=fsl ref=T1w.nii.gz \
+  --step field T1w_to_MNI_warp.nii.gz format=ants \
+  --reference MNI_2mm.nii.gz \
+  --output bold_mni.nii.gz
+```
+
+- **Order**: list the steps in the order the data goes through them, from input to
+  output. `3dNwarpApply -nwarp` and `antsApplyTransforms -t` list them the other
+  way round. The command prints the order it uses.
+- **Where MEDIC goes**: MEDIC's maps fit the data they were computed from. For maps
+  computed from the raw echoes, MEDIC comes first, and motion should be estimated
+  from the corrected BOLD. If the echoes were motion corrected or gradient unwarped
+  before MEDIC, list that step before it.
+- **Affines**: AFNI `.aff12.1D`, FSL (a FLIRT `.mat` or an `mcflirt -mats` folder)
+  and ANTs `.mat` or `.txt` files can be mixed. `ref=` is the image an affine leads
+  to; motion correction, with one affine per frame, does not need it. Add
+  `invert=true` to apply an affine backwards.
+- **Frames**: each step has one transform, or one for every input frame.
+
 Convert MEDIC's per-frame displacement maps into per-frame ANTs-format
 displacement fields:
 

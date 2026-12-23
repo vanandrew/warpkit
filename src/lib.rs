@@ -46,6 +46,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(warps::invert_displacement_map, m)?)?;
     m.add_function(wrap_pyfunction!(warps::invert_displacement_field, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_jacobian_determinant, m)?)?;
+    m.add_function(wrap_pyfunction!(warps::compose_transforms, m)?)?;
     m.add_function(wrap_pyfunction!(warps::resample, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_hausdorff_distance, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;

@@ -28,7 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.io import loadmat, whosmat
 
-from .utilities import afni_orientation
+from .utilities import _check_warp, _finish_warp, afni_orientation, convert_warp
 
 # the names WARP_ITK_FLIPS uses for displacement fields; "itk" and "ants" are the
 # same thing for an affine file
@@ -123,6 +123,74 @@ def read_affines(
     # exact, whatever the products and inverses above rounded it to
     matrices[:, 3] = [0, 0, 0, 1]
     return matrices
+
+
+def field_to_itk(
+    warp: nib.Nifti1Image, format: str, moving: nib.Nifti1Image
+) -> nib.Nifti1Image:
+    """Convert a displacement field that leads from one grid to another.
+
+    FSL and AFNI fields give the *difference between two positions, each measured
+    in the coordinates of its own image*. When the image being pulled from has
+    another grid than the field, as for a T1w-to-template warp, that difference
+    includes the change of coordinates.
+    :func:`warpkit.utilities.convert_warp` converts a field for an image on the
+    field's own grid; this function gives the same result there.
+
+    Parameters
+    ----------
+    warp : nibabel.Nifti1Image
+        Displacement field in mm, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+        FSL fields must hold relative displacements, not coefficients.
+    format : str
+        Convention of ``warp``: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
+    moving : nibabel.Nifti1Image
+        Image the field leads to. Only its grid is used.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        The field in warpkit's ``"itk"`` convention, on the grid of ``warp``.
+
+    Raises
+    ------
+    ValueError
+        If the shape or the format is not supported, or an image has a
+        contradictory header.
+    """
+    if format == "fsl":
+        for img in (warp, moving):
+            _check_fsl_handedness(img)
+    to_lps = {"afni": _afni_to_lps, "fsl": _fsl_to_lps}.get(format)
+    if to_lps is None or same_grid(warp, moving):
+        return convert_warp(warp, in_type=format, out_type="itk")
+    from_moving, from_field = to_lps(moving), to_lps(warp)
+    if np.allclose(from_moving, from_field, rtol=0, atol=1e-9):
+        return convert_warp(warp, in_type=format, out_type="itk")
+
+    _check_warp(warp, format, "Input")
+    vectors = np.asarray(warp.dataobj, dtype=np.float64)
+    if vectors.ndim == 5:
+        vectors = vectors[..., 0, :]
+    # with x and y in RAS mm: y = to_ras (from_field^-1 x + vector)
+    to_ras = _RAS_TO_LPS @ from_moving
+    voxel_to_ras = np.asarray(warp.affine, dtype=np.float64)
+    change = to_ras @ np.linalg.inv(from_field) @ _RAS_TO_LPS @ voxel_to_ras
+    change -= voxel_to_ras
+    index = np.moveaxis(np.indices(warp.shape[:3], dtype=np.float64), 0, -1)
+    displacement = vectors @ to_ras[:3, :3].T + index @ change[:3, :3].T + change[:3, 3]
+    return _finish_warp(nib.Nifti1Image(displacement, warp.affine, warp.header), "itk")
+
+
+def same_grid(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
+    """Whether two images have the same voxels, to a thousandth of a voxel."""
+    if a.shape[:3] != b.shape[:3]:
+        return False
+    corners = np.indices((2, 2, 2)).reshape(3, -1).T * (np.array(a.shape[:3]) - 1)
+    # offset of each corner of `b`, in voxels of `a`
+    change = np.linalg.solve(np.asarray(a.affine), np.asarray(b.affine)) - np.eye(4)
+    offsets = corners @ change[:3, :3].T + change[:3, 3]
+    return bool(np.abs(offsets).max() < 1e-3)
 
 
 def _expand_folder(path: Path) -> list[Path]:
@@ -240,13 +308,8 @@ def _read_fsl(path: Path) -> npt.NDArray[np.float64]:
     return table[None]
 
 
-def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
-    """Matrix from FSL's coordinates for a grid to LPS scanner millimetres.
-
-    FSL measures millimetres along the voxel axes from the first voxel, or from the
-    last one along x when the affine has a positive determinant.
-    """
-    affine = np.asarray(img.affine, dtype=np.float64)
+def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
+    """Raise ValueError if FSL may read an image's x axis the other way round."""
     header = cast(nib.Nifti1Header, img.header)
     # FLIRT flips x only if every stored orientation is right-handed. If the two
     # differ, one of them has left and right swapped, and tools choose differently.
@@ -257,9 +320,19 @@ def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     }
     if len(right_handed) > 1:
         raise ValueError(
-            "cannot use FSL affines with an image whose sform and qform disagree "
+            "cannot use FSL transforms with an image whose sform and qform disagree "
             "about left and right; correct its header first"
         )
+
+
+def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
+    """Matrix from FSL's coordinates for a grid to LPS scanner millimetres.
+
+    FSL measures millimetres along the voxel axes from the first voxel, or from the
+    last one along x when the affine has a positive determinant.
+    """
+    affine = np.asarray(img.affine, dtype=np.float64)
+    _check_fsl_handedness(img)
     spacing = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
     voxel_to_fsl = np.diag([*spacing, 1.0])
     if np.linalg.det(affine[:3, :3]) > 0:

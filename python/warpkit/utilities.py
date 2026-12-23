@@ -30,6 +30,7 @@ from skimage.measure import label
 from transforms3d.affines import decompose44
 
 from . import _core
+from . import compose_transforms as compose_transforms_cpp
 from . import (
     compute_hausdorff_distance as compute_hausdorff_distance_cpp,
 )
@@ -1367,6 +1368,105 @@ def invert_displacement_field(
     return cast(nib.Nifti1Image, inv_displacement_field)
 
 
+def _kernel_field(
+    transform: nib.Nifti1Image,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    """An ITK-format field as the kernels take it, in RAS orientation.
+
+    Parameters
+    ----------
+    transform : nibabel.Nifti1Image
+        Displacement field, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The vectors, then the origin, directions and spacing of their grid.
+
+    Raises
+    ------
+    ValueError
+        If the last axis of ``transform`` does not have size 3.
+    """
+    to_canonical, _ = get_ras_orient_transform(transform)
+    transform_ras = transform.as_reoriented(to_canonical)
+    data = transform_ras.get_fdata()
+
+    # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
+    # squeeze would also drop a spatial axis of size 1 (a single-slice image)
+    if data.ndim == 5 and data.shape[3] == 1:
+        data = data[..., 0, :]
+
+    # check the last dimension for size 3
+    if data.shape[-1] != 3:
+        raise ValueError("Transform data must have size 3 in last axis")
+
+    origin, rotations, zooms, _ = decompose44(transform_ras.affine)
+    return data, origin, rotations, zooms
+
+
+def compose_transforms(
+    reference_image: nib.Nifti1Image,
+    transforms: Sequence[npt.NDArray | nib.Nifti1Image],
+) -> nib.Nifti1Image:
+    """Combine a chain of transforms into one displacement field.
+
+    Resampling an image once through the result is the same as resampling it
+    through each transform in turn, without the blurring of repeated
+    interpolation.
+
+    Parameters
+    ----------
+    reference_image : nibabel.Nifti1Image
+        Image that defines the output grid. Its data is not used.
+    transforms : sequence of numpy.ndarray or nibabel.Nifti1Image
+        The transforms, **output side first**: the first is applied to the points
+        of ``reference_image``. Each takes a point to the point it samples, and is
+        either a 4x4 matrix in RAS scanner millimetres or a displacement field in
+        the ITK convention. A field is interpolated linearly, and holds the value
+        at its nearest edge for points outside it.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``, on
+        the grid of ``reference_image``. Give it to :func:`resample_image`.
+
+    Raises
+    ------
+    ValueError
+        If a matrix is not 4x4 with a last row of ``0 0 0 1``, or a field does not
+        have three components.
+
+    See Also
+    --------
+    warpkit.transforms.read_affines : Read affines written by other tools. It
+        returns LPS matrices.
+    """
+    to_canonical, from_canonical = get_ras_orient_transform(reference_image)
+    # only the grid matters, so do not reorient (and read) the data
+    shape = np.zeros(3)
+    shape[np.asarray(to_canonical)[:, 0].astype(int)] = reference_image.shape[:3]
+    affine = reference_image.affine @ nib.orientations.inv_ornt_aff(
+        to_canonical, reference_image.shape[:3]
+    )
+    chain = []
+    for transform in transforms:
+        if isinstance(transform, np.ndarray):
+            if transform.shape != (4, 4) or not np.array_equal(
+                transform[3], [0, 0, 0, 1]
+            ):
+                raise ValueError("an affine must be 4x4 with a last row of 0 0 0 1")
+            chain.append((transform[:3, :3], transform[:3, 3]))
+        else:
+            chain.append(_kernel_field(transform))
+    origin, rotations, zooms, _ = decompose44(affine)
+    field = nib.Nifti1Image(
+        compose_transforms_cpp(shape, origin, rotations, zooms, chain), affine
+    ).as_reoriented(from_canonical)
+    return _finish_warp(field, "itk")
+
+
 def resample_image(
     reference_image: nib.Nifti1Image,
     input_image: nib.Nifti1Image,
@@ -1418,12 +1518,10 @@ def resample_image(
     # get all data in RAS orientation
     ref_to_canonical, ref_from_canonical = get_ras_orient_transform(reference_image)
     in_to_canonical, _ = get_ras_orient_transform(input_image)
-    tr_to_canonical, _ = get_ras_orient_transform(transform)
 
     # get to RAS orientation
     reference_image_ras = reference_image.as_reoriented(ref_to_canonical)
     input_image_ras = input_image.as_reoriented(in_to_canonical)
-    transform_ras = transform.as_reoriented(tr_to_canonical)
 
     # get data
     ref_shape = reference_image_ras.shape
@@ -1444,21 +1542,11 @@ def resample_image(
             input_data = positions.reshape(input_data.shape) + 1
     else:
         input_data = input_image_ras.get_fdata()
-    transform_data = transform_ras.get_fdata()
-
-    # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
-    # squeeze would also drop a spatial axis of size 1 (a single-slice image)
-    if transform_data.ndim == 5 and transform_data.shape[3] == 1:
-        transform_data = transform_data[..., 0, :]
-
-    # check the last dimension for size 3
-    if transform_data.shape[-1] != 3:
-        raise ValueError("Transform data must have size 3 in last axis")
+    transform_data, tr_origin, tr_rotations, tr_zooms = _kernel_field(transform)
 
     # split affine into components
     ref_origin, ref_rotations, ref_zooms, _ = decompose44(reference_image_ras.affine)
     in_origin, in_rotations, in_zooms, _ = decompose44(input_image_ras.affine)
-    tr_origin, tr_rotations, tr_zooms, _ = decompose44(transform_ras.affine)
 
     # call resample function
     resampled_data = resample_cpp(
@@ -1588,6 +1676,10 @@ def convert_warp(
     components along the grid axes nearest to them (AFNI ignores obliquity), and
     ``"fsl"`` components along the voxel axes in storage order. Converting
     between the two groups on an oblique grid therefore rotates the vectors.
+
+    The field is taken to lead to an image on its own grid. For FSL and AFNI fields
+    between two grids, such as a T1w-to-template warp, use
+    :func:`warpkit.transforms.field_to_itk`.
 
     Parameters
     ----------
