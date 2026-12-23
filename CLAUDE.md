@@ -136,7 +136,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   matrix with an SVD; we use the exact adjugate). Keep that structure when
   editing them. Two are arranged for speed instead and match to rounding
   (~1e-14 of the image's largest value, ~1e-13 mm): `interpolate_lanczos` sums
-  one axis at a time with weights from three sines and cosines, and
+  one axis at a time with weights from three sines and cosines, and skips the axes
+  along which the point is on a voxel (`ON_VOXEL`; two of three for a MEDIC map), and
   `invert_along_axis` inverts a map line by line when it moves points along one
   voxel axis, as MEDIC's always do. Any other map goes through `invert_field`,
   and tests hold the two inversions together. Where rounding could decide if a
