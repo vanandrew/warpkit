@@ -78,6 +78,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   at a time (`_fieldmaps.py`). No `get_fdata()` on a series there: it caches
   a float64 copy. Freed arrays count too: macOS keeps them with the process.
   `tests/test_memory.py` measures the peak per frame.
+- `scipy.ndimage` and `scipy.io` are slow to import. `_masks.py` and `transforms.py`
+  import them inside functions, so that `wk-apply-warp` starts without them.
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving

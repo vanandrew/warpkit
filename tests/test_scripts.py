@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -3042,3 +3043,15 @@ def test_verbose_prints_a_message_for_each_frame(
         assert f"Saved {paths[2].resolve()}" in out
         assert ("Resampling: 2/3 frames" in out) == verbose
         assert ("arguments: " in out) == verbose
+
+
+def test_apply_warp_starts_without_scipy_ndimage_and_io():
+    """They take about as long to import as all the rest together."""
+    code = (
+        "import sys, warpkit.scripts.apply_warp; "
+        "print([m for m in ('scipy.ndimage', 'scipy.io') if m in sys.modules])"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "[]"

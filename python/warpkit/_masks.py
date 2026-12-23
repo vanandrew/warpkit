@@ -4,18 +4,13 @@ The morphology runs in the compiled kernels for 3D masks with a standard
 neighbourhood, and in scipy otherwise, with the same result.
 """
 
+# scipy.ndimage takes about as long to import as all the rest of a wk-* command
+# that has no use for it, so the functions here import it when they are called.
+
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from scipy.ndimage import (
-    binary_dilation,
-    binary_erosion,
-    binary_fill_holes,
-    find_objects,
-    generate_binary_structure,
-)
-from scipy.ndimage import label as nd_label
 
 from . import _core
 
@@ -29,6 +24,8 @@ def _structure_connectivity(
     cases the compiled morphology kernels cover to :mod:`warpkit._core` and
     everything else to scipy.
     """
+    from scipy.ndimage import generate_binary_structure
+
     if np.ndim(mask_data) != 3:
         return None
     structure = np.asarray(structure)
@@ -50,6 +47,8 @@ def _binary_erosion(
     least one iteration goes to :func:`warpkit._core.binary_erosion`, which
     gives the same result and releases the GIL; anything else goes to scipy.
     """
+    from scipy.ndimage import binary_erosion
+
     connectivity = _structure_connectivity(mask_data, structure)
     if connectivity is None or iterations < 1:
         return binary_erosion(
@@ -77,6 +76,8 @@ def _binary_dilation(
     least one iteration goes to :func:`warpkit._core.binary_dilation`, which
     gives the same result and releases the GIL; anything else goes to scipy.
     """
+    from scipy.ndimage import binary_dilation
+
     connectivity = _structure_connectivity(mask_data, structure)
     if connectivity is None or iterations < 1:
         return binary_dilation(mask_data, structure=structure, iterations=iterations)
@@ -114,6 +115,9 @@ def fill_holes(
     numpy.ndarray of bool
         ``mask_data`` with its holes filled.
     """
+    from scipy.ndimage import binary_fill_holes
+    from scipy.ndimage import label as nd_label
+
     structure = np.asarray(structure, dtype=np.bool_)
     mask_data = np.asarray(mask_data)
     connectivity = _structure_connectivity(mask_data, structure)
@@ -160,6 +164,9 @@ def get_largest_connected_component(
         component (by voxel count) of ``mask_data``. All False if
         ``mask_data`` has no nonzero voxels.
     """
+    from scipy.ndimage import find_objects, generate_binary_structure
+    from scipy.ndimage import label as nd_label
+
     if np.ndim(mask_data) == 3 and np.asarray(mask_data).dtype == np.bool_:
         # same components and tie-break as below, compiled. Only for bool:
         # touching voxels with different nonzero values are kept apart, so
@@ -281,6 +288,8 @@ def _brain_mask_base(mag_shortest: npt.NDArray[Any]) -> npt.NDArray[np.bool_]:
     numpy.ndarray of bool
         Otsu-thresholded, hole-filled, eroded, largest-component, dilated mask.
     """
+    from scipy.ndimage import generate_binary_structure
+
     # create structuring element
     strel = generate_binary_structure(3, 2)
 
@@ -316,6 +325,8 @@ def _finish_brain_mask(
     numpy.ndarray of bool
         The brain mask :func:`create_brain_mask` returns for the same input.
     """
+    from scipy.ndimage import generate_binary_structure
+
     strel = generate_binary_structure(3, 2)
     mask_data = base
 
