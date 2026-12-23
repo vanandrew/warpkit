@@ -108,6 +108,8 @@ Returns are `nibabel.Nifti1Image` objects:
 
 Phase can be in any units: its lowest and highest values are rescaled to -π and π. If yours is in radians already, pass `phase_in_radians=True` (`--phase-in-radians` for `wk-medic` and `wk-unwrap-phase`) to use it as it is. This matters when the values do not reach ±π, because rescaling would then stretch them.
 
+The field maps are denoised by keeping only their strongest temporal components (SVD). `svd_filt` (`--svd-filt`, default 10) is the number kept in the whole mask: fewer give smoother field maps, more keep faster changes. `border_filt` (`--border-filt`, default 1 and 5) sets it for two earlier passes over only the voxels around the edge of the brain. A filter is skipped when the run has fewer frames than components. `wk-medic` and `wk-compute-fieldmap` both have these options.
+
 To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
 
 ```python

@@ -52,7 +52,7 @@ from ._masks import (
 )
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
-from ._svd_filter import svd_filtering
+from ._svd_filter import _check_components, svd_filtering
 from ._warp_formats import _store_as_float
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
@@ -908,10 +908,11 @@ def compute_field_maps(
     Raises
     ------
     ValueError
-        If ``unwrapped``, ``mag`` and ``tes`` differ in length, or if
-        ``masks`` is not 4D with the spatial shape and frame count of
-        ``unwrapped``.
+        If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
+        is not 4D with the spatial shape and frame count of ``unwrapped``, or
+        if ``border_filt`` or ``svd_filt`` is less than 1.
     """
+    _check_components(border_filt, svd_filt)
     if len(unwrapped) != len(mag) or len(unwrapped) != len(tes):
         raise ValueError(
             "Number of unwrapped phase images, magnitude images, and echo "
@@ -1132,6 +1133,7 @@ def unwrap_and_compute_field_maps(
     compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
+    _check_components(border_filt, svd_filt)
     debug = DebugOptions.resolve(debug, skip=("temporal",))
     n_phase = len(phase)
     with _decompressed_inputs([*phase, *mag], thread_count()) as imgs:

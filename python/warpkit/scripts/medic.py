@@ -24,10 +24,12 @@ from ._cli import (
     add_debug_args,
     add_n_cpus_arg,
     add_phase_in_radians_arg,
+    add_svd_args,
     add_trt_pe_args,
     add_verbose_arg,
     add_version_arg,
     debug_from_args,
+    name_svd_flags,
     start_logging,
 )
 from ._metadata import (
@@ -55,6 +57,8 @@ def medic(
     n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
+    border_filt: tuple[int, int] = (1, 5),
+    svd_filt: int = 10,
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
@@ -101,6 +105,12 @@ def medic(
     phase_in_radians : bool, default False
         Whether the phase is in radians already. It is then used as it is;
         otherwise it is rescaled to ``[-pi, pi]``.
+    border_filt : tuple[int, int], default (1, 5)
+        Number of SVD components kept in the two passes of the border filter.
+        It runs only when at least ``max(border_filt)`` frames are processed.
+    svd_filt : int, default 10
+        Number of SVD components kept when denoising the field maps over time.
+        This runs only when at least ``svd_filt`` frames are processed.
 
     Returns
     -------
@@ -117,7 +127,8 @@ def medic(
         differ; if ``metadata`` is combined with any of ``tes``,
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
         source is complete; if a sidecar lacks a required key; if
-        ``noise_frames`` is negative or incompatible with the image shapes; or
+        ``noise_frames`` is negative or incompatible with the image shapes; if
+        ``border_filt`` or ``svd_filt`` is less than 1; or
         if ``phase_in_radians`` is True but the phase spans more than 2*pi.
 
     See Also
@@ -162,6 +173,8 @@ def medic(
         n_cpus=n_cpus,
         debug=DebugOptions.resolve(debug, skip=DEBUG_STAGES),
         phase_in_radians=phase_in_radians,
+        border_filt=border_filt,
+        svd_filt=svd_filt,
     )
 
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
@@ -209,6 +222,7 @@ def main() -> None:
     parser.add_argument(
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
+    add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_phase_in_radians_arg(parser)
     add_verbose_arg(parser)
@@ -230,6 +244,9 @@ def main() -> None:
             n_cpus=args.n_cpus,
             debug=debug_from_args(args, DEBUG_STAGES),
             phase_in_radians=args.phase_in_radians,
+            border_filt=(args.border_filt[0], args.border_filt[1]),
+            svd_filt=args.svd_filt,
         )
     except ValueError as e:
-        parser.error(str(e).replace("phase_in_radians", "--phase-in-radians"))
+        message = str(e).replace("phase_in_radians", "--phase-in-radians")
+        parser.error(name_svd_flags(message))

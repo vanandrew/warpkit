@@ -135,6 +135,57 @@ def add_trt_pe_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_svd_args(parser: argparse.ArgumentParser) -> None:
+    """Add the ``--border-filt`` and ``--svd-filt`` options to an argument parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the options to; modified in place.
+    """
+    parser.add_argument(
+        "--border-filt",
+        nargs=2,
+        type=int,
+        default=(1, 5),
+        metavar=("PASS1", "PASS2"),
+        help=(
+            "SVD components kept in the two passes of the border filter, which "
+            "smooths the field maps around the edge of the brain (default: 1 5). "
+            "Runs with fewer frames than the larger number skip it."
+        ),
+    )
+    parser.add_argument(
+        "--svd-filt",
+        type=int,
+        default=10,
+        metavar="N",
+        help=(
+            "SVD components kept when denoising the field maps over time "
+            "(default: 10). Fewer give smoother field maps, more keep faster "
+            "changes. Runs with fewer frames than this skip it."
+        ),
+    )
+
+
+def name_svd_flags(message: str) -> str:
+    """Name the options of :func:`add_svd_args` in an error about them.
+
+    Parameters
+    ----------
+    message : str
+        Error message of a Python entry point.
+
+    Returns
+    -------
+    str
+        The message, worded for the command line.
+    """
+    return message.replace("border_filt", "--border-filt").replace(
+        "svd_filt", "--svd-filt"
+    )
+
+
 def add_debug_args(parser: argparse.ArgumentParser, stages: Sequence[str]) -> None:
     """Add the ``--debug`` options to an argument parser.
 

@@ -1,7 +1,7 @@
 """Spatial and temporal filtering of field maps with truncated SVDs."""
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -13,6 +13,18 @@ logger = logging.getLogger(__name__)
 
 # values of a reconstruction held at a time
 _BLOCK_SIZE = 1 << 22
+
+
+def _check_components(border_filt: Sequence[int], svd_filt: int) -> None:
+    """Raise a :class:`ValueError` if a number of SVD components is below 1.
+
+    Keeping none would set the field maps to 0, not leave them unfiltered.
+    """
+    if min(border_filt) < 1:
+        listed = ", ".join(str(k) for k in border_filt)
+        raise ValueError(f"border_filt must be at least 1 in both passes; got {listed}")
+    if svd_filt < 1:
+        raise ValueError(f"svd_filt must be at least 1; got {svd_filt}")
 
 
 def _voxel_series(
@@ -165,7 +177,22 @@ def svd_filtering(
         filtering passes.
     svd_filt : int
         Number of SVD components kept in the global denoising stage.
+
+    Raises
+    ------
+    ValueError
+        If a number of components is less than 1.
     """
+    _check_components(border_filt, svd_filt)
+    for name, needed in (("border", max(border_filt)), ("global", svd_filt)):
+        if n_frames < needed:
+            logger.info(
+                "Skipping the %s SVD filter: it needs %d frames, there are %d",
+                name,
+                needed,
+                n_frames,
+            )
+
     # voxels in the mask of any frame; only their time series are filtered
     voxels = new_masks.max(axis=-1) > 0
 

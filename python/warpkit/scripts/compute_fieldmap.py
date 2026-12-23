@@ -23,9 +23,11 @@ from warpkit.utilities import reconstruct_displacement_and_field_maps
 from . import epilog
 from ._cli import (
     add_n_cpus_arg,
+    add_svd_args,
     add_trt_pe_args,
     add_verbose_arg,
     add_version_arg,
+    name_svd_flags,
     start_logging,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
@@ -108,7 +110,8 @@ def compute_fieldmap(
     ------
     ValueError
         If the numbers of echo times, unwrapped images and magnitude images
-        differ; if ``border_filt`` does not have exactly two elements; if
+        differ; if ``border_filt`` does not have exactly two elements; if it
+        or ``svd_filt`` is less than 1; if
         ``metadata`` is combined with any of ``tes``, ``total_readout_time``
         or ``phase_encoding_direction``, or neither source is complete; or if
         a sidecar lacks a required key.
@@ -229,20 +232,7 @@ def main() -> None:
         required=True,
         help="Prefix for output field maps and displacement maps.",
     )
-    parser.add_argument(
-        "--border-filt",
-        nargs=2,
-        type=int,
-        default=(1, 5),
-        metavar=("PASS1", "PASS2"),
-        help="SVD components for the two-pass border filter (default: 1 5).",
-    )
-    parser.add_argument(
-        "--svd-filt",
-        type=int,
-        default=10,
-        help="SVD components for global denoising (default: 10).",
-    )
+    add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_verbose_arg(parser)
 
@@ -264,4 +254,4 @@ def main() -> None:
             n_cpus=args.n_cpus,
         )
     except ValueError as e:
-        parser.error(str(e))
+        parser.error(name_svd_flags(str(e)))

@@ -9,10 +9,13 @@ import numpy as np
 import pytest
 
 import warpkit.distortion as distortion
+from warpkit._svd_filter import svd_filtering
 from warpkit.distortion import medic
 from warpkit.scripts._metadata import frames_without_noise
 from warpkit.scripts._warp_io import write_output
+from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
+from warpkit.scripts.medic import main as medic_main
 from warpkit.scripts.medic import medic as medic_to_files
 from warpkit.scripts.unwrap_phase import unwrap_phase as unwrap_to_files
 from warpkit.unwrap import compute_field_maps, unwrap_phases
@@ -280,3 +283,85 @@ def test_readout_time_in_ms_gives_a_warning(tmp_path, caplog, readout_time, warn
         )
     messages = [r.message for r in caplog.records if "readout time" in r.message]
     assert len(messages) == warns
+
+
+# ---------------------------------------------------------------------------
+# SVD filter settings
+# ---------------------------------------------------------------------------
+
+
+def _medic_command(test_data_paths, out_prefix, *options):
+    return [
+        "wk-medic",
+        "--magnitude",
+        *test_data_paths["mag"],
+        "--phase",
+        *test_data_paths["phase"],
+        "--metadata",
+        *test_data_paths["metadata"],
+        "--out-prefix",
+        str(out_prefix),
+        *options,
+    ]
+
+
+def test_medic_command_passes_on_the_svd_settings(
+    monkeypatch, test_data, acquisition, test_data_paths, tmp_path
+):
+    settings = {"border_filt": (2, 3), "svd_filt": 4}
+    options = ["--border-filt", "2", "3", "--svd-filt", "4", "-f", "9"]
+    monkeypatch.setattr(
+        "sys.argv", _medic_command(test_data_paths, tmp_path / "out", *options)
+    )
+    medic_main()
+    saved = nib.Nifti1Image.from_filename(tmp_path / "out_fieldmaps_native.nii")
+
+    def run(**kwargs):
+        return medic(
+            test_data["phase"],
+            test_data["mag"],
+            frames=list(range(6)),
+            **acquisition,
+            **kwargs,
+        )[0]
+
+    np.testing.assert_array_equal(saved.dataobj, run(**settings).dataobj)
+    for name in settings:
+        others = {k: v for k, v in settings.items() if k != name}
+        assert not np.array_equal(saved.dataobj, run(**others).dataobj)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--svd-filt", "0"], "--svd-filt must be at least 1; got 0"),
+        (["--border-filt", "0", "5"], "--border-filt must be at least 1"),
+    ],
+)
+def test_no_svd_components_is_an_error(
+    monkeypatch, capsys, test_data_paths, tmp_path, options, message
+):
+    """Keeping none used to give field maps of 0."""
+    command = _medic_command(test_data_paths, tmp_path / "out", *options)
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit):
+        medic_main()
+    assert message in capsys.readouterr().err
+
+    mag = test_data_paths["mag"]
+    command[0] = "wk-compute-fieldmap"
+    command[command.index("--phase")] = "--unwrapped"
+    monkeypatch.setattr("sys.argv", [*command, "--masks", mag[0]])
+    with pytest.raises(SystemExit):
+        compute_fieldmap_main()
+    assert message in capsys.readouterr().err
+
+
+def test_skipped_svd_filters_are_logged(caplog):
+    field_maps = np.ones((3, 3, 3, 4), dtype=np.float32)
+    masks = np.full(field_maps.shape, 2, dtype=np.int8)
+    with caplog.at_level(logging.INFO, logger="warpkit"):
+        svd_filtering(field_maps, masks, 2.0, 4, (1, 3), 10)
+    assert [r.message for r in caplog.records] == [
+        "Skipping the global SVD filter: it needs 10 frames, there are 4"
+    ]
