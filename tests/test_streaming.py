@@ -286,11 +286,12 @@ def test_several_images_are_as_if_resampled_one_by_one(extension, n_cpus, tmp_pa
 
     outputs = [tmp_path / f"out{e}.nii" for e in range(3)]
     result = _apply(paths, maps, outputs, n_cpus=n_cpus)
-    assert result.outputs == outputs
+    assert result.outputs == tuple(outputs)
+    assert hash(result) == hash(type(result)(tuple(outputs)))
     assert result.output == outputs[0]
     for path, output in zip(paths, outputs, strict=True):
         alone = _apply(path, maps, tmp_path / "alone.nii", n_cpus=n_cpus)
-        assert alone.outputs == [tmp_path / "alone.nii"]
+        assert alone.outputs == (tmp_path / "alone.nii",)
         assert output.read_bytes() == alone.output.read_bytes()
 
 
@@ -377,6 +378,78 @@ def test_images_with_different_headers_do_not_share_a_transform(fmt, change, tmp
         assert output.read_bytes() == alone.read_bytes()
     if fmt == "fsl" and change == "zooms":
         assert outputs[0].read_bytes() != outputs[1].read_bytes()
+
+
+@pytest.mark.parametrize("transform_type", ["map", "field"])
+def test_a_single_transform_is_read_once_for_all_images(
+    transform_type, monkeypatch, tmp_path
+):
+    """Maps and ITK fields do not depend on the headers of the images."""
+    first = _bold(3)
+    images = [
+        first,
+        *(_with_header(first, c) for c in ("zooms", "nearly the same grid")),
+    ]
+    if transform_type == "map":
+        transform = _maps(3)
+    else:
+        vectors = np.random.default_rng(3).normal(size=(*SHAPE, 3, 3))
+        transform = nib.Nifti1Image(vectors.astype(np.float32), AFFINE)
+    calls = []
+    get_transforms = apply_warp_module.build_transform_getter
+
+    def count(*args, **kwargs):
+        calls.append(None)
+        return get_transforms(*args, **kwargs)
+
+    outputs = [tmp_path / f"{i}.nii" for i in range(3)]
+    options: dict[str, Any] = {
+        "transform": [transform],
+        "transform_type": transform_type,
+        "phase_encoding_axis": "j" if transform_type == "map" else None,
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(apply_warp_module, "build_transform_getter", count)
+        apply_warp(input=images, output=outputs, **options)
+    assert len(calls) == 1
+    for img, output in zip(images, outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", **options)
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+def test_a_3d_image_and_a_series_of_one_frame(tmp_path):
+    series = _bold(1)
+    images = [series.slicer[..., 0], series]
+    outputs = [tmp_path / "3d.nii", tmp_path / "4d.nii"]
+    for inputs, paths in ((images, outputs), (images[::-1], outputs[::-1])):
+        _apply(inputs, [_maps(1)], paths)
+        assert _load(outputs[0]).shape == SHAPE
+        assert _load(outputs[1]).shape == (*SHAPE, 1)
+        for img, output in zip(images, outputs, strict=True):
+            alone = _apply(img, [_maps(1)], tmp_path / "alone.nii").output
+            assert output.read_bytes() == alone.read_bytes()
+
+
+def test_an_invalid_orientation_that_is_not_used(tmp_path):
+    """The affine comes from the sform, so the qform does not matter."""
+    good = _bold(2)
+    good.set_sform(AFFINE, 1)
+    bad = nib.Nifti1Image(np.asarray(good.dataobj), AFFINE, good.header)
+    bad.header["qform_code"] = 1
+    bad.header["quatern_b"] = bad.header["quatern_c"] = 0.9
+    with pytest.raises(ValueError, match="w2"):
+        bad.header.get_qform()
+    bad.to_filename(tmp_path / "bad.nii")
+    steps = [TransformStep("map", _maps(2), axis=axis) for axis in "ij"]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    reference = nib.Nifti1Image(np.ones(SHAPE, np.float32), AFFINE)
+    apply_warp(
+        input=[good, tmp_path / "bad.nii"],
+        output=outputs,
+        steps=steps,
+        reference=reference,
+    )
+    assert outputs[0].read_bytes() == outputs[1].read_bytes()
 
 
 def test_default_output_grid_is_that_of_each_image(tmp_path):

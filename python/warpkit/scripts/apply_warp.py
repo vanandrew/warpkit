@@ -52,16 +52,16 @@ class ApplyWarpResult:
 
     Parameters
     ----------
-    outputs : list[Path]
+    outputs : tuple[Path, ...]
         Absolute paths of the resampled NIfTIs.
 
     Attributes
     ----------
-    outputs : list[Path]
+    outputs : tuple[Path, ...]
         Absolute paths of the resampled NIfTIs, in the order of the inputs.
     """
 
-    outputs: list[Path]
+    outputs: tuple[Path, ...]
 
     @property
     def output(self) -> Path:
@@ -83,20 +83,38 @@ class _Job:
     writer: FrameWriter
 
 
+# The header fields with the voxel sizes and the two orientations.
+_GRID_FIELDS = (
+    "pixdim",
+    *("sform_code", "srow_x", "srow_y", "srow_z"),
+    *("qform_code", "quatern_b", "quatern_c", "quatern_d"),
+    *("qoffset_x", "qoffset_y", "qoffset_z"),
+)
+
+
 def _grid_key(img: nib.Nifti1Image) -> tuple[object, ...]:
     """All that a transform may depend on in the image it is applied to.
 
     FSL's coordinates also depend on the voxel sizes in the header, and are refused
-    if its two orientations disagree.
+    if its two orientations disagree. The header is compared as it is stored: an
+    orientation that is not used may be invalid.
     """
-    header = img.header
-    forms = (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
+    pixdim, *orientations = (np.asarray(img.header[name]) for name in _GRID_FIELDS)
     return (
-        img.shape,
+        img.shape[:3],
         np.asarray(img.affine).tobytes(),
-        tuple(header.get_zooms()[:3]),
-        *(None if form is None else np.asarray(form).tobytes() for form in forms),
+        pixdim[:4].tobytes(),
+        *(field.tobytes() for field in orientations),
     )
+
+
+def _count_frames(img: nib.Nifti1Image) -> int:
+    """Return the number of frames of an input image, 1 if it is 3D."""
+    if img.ndim not in (3, 4):
+        raise ValueError(
+            f"input image must be 3D or 4D; got {img.ndim}D shape {img.shape}"
+        )
+    return img.shape[3] if img.ndim == 4 else 1
 
 
 def _prepare(
@@ -270,17 +288,9 @@ def apply_warp(
         )
     input_img = input_imgs[0]
 
-    if input_img.ndim == 3:
-        n_input = 1
-    elif input_img.ndim == 4:
-        n_input = input_img.shape[-1]
-    else:
-        raise ValueError(
-            f"input image must be 3D or 4D; got {input_img.ndim}D shape "
-            f"{input_img.shape}"
-        )
+    n_input = _count_frames(input_img)
     for number, other in enumerate(input_imgs[1:], start=2):
-        if other.shape != input_img.shape or not same_grid(other, input_img):
+        if _count_frames(other) != n_input or not same_grid(other, input_img):
             raise ValueError(
                 "input images must have the same grid and number of frames; image "
                 f"{number}, of shape {other.shape}, differs from the first, of shape "
@@ -320,8 +330,12 @@ def apply_warp(
     # closes the files that are read, also after an error
     with ExitStack() as resources:
         # Images share a transform only if it is exactly the same for them, so that
-        # each comes out as it would alone.
-        keys = [_grid_key(img) for img in input_imgs]
+        # each comes out as it would alone. A single map, ITK or ANTs field does not
+        # depend on the image.
+        same_for_all = steps is None and (
+            transform_type == "map" or format in ("itk", "ants")
+        )
+        keys = [() if same_for_all else _grid_key(img) for img in input_imgs]
         distinct = list(dict.fromkeys(keys))
         transforms = [
             read_transforms(input_imgs[keys.index(key)], resources) for key in distinct
@@ -388,7 +402,7 @@ def apply_warp(
             )
     for job in jobs:
         logger.info("Saved %s", job.writer.path)
-    return ApplyWarpResult(outputs=[job.writer.path for job in jobs])
+    return ApplyWarpResult(outputs=tuple(job.writer.path for job in jobs))
 
 
 def main() -> None:

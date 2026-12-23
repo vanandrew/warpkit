@@ -843,6 +843,11 @@ impl LanczosWindow {
     fn weights(&self) -> &[f64] {
         &self.weight[..self.len]
     }
+
+    /// Whether the value is that of one voxel, unchanged.
+    fn is_on_voxel(&self) -> bool {
+        self.len == 1 && self.weight[0] == 1.0
+    }
 }
 
 /// Lanczos-windowed sinc interpolation, radius 5, of a scalar image at a
@@ -856,23 +861,23 @@ fn interpolate_lanczos(image: &[f64], g: &Grid, cindex: &Vec3, angles: &WindowAn
     let [x, y, z] = std::array::from_fn(|d| LanczosWindow::new(cindex[d], g.size[d], angles));
     let start = g.offset(x.start, y.start, z.start);
 
-    // The only axis with more than one voxel, if there is no other, and the weight
-    // along the rest. That is 1 on a voxel, but less beside an axis of one voxel.
-    let line = match (x.len, y.len, z.len) {
-        (_, 1, 1) => Some((&x, 1, y.weight[0] * z.weight[0])),
-        (1, _, 1) => Some((&y, g.size[0], x.weight[0] * z.weight[0])),
-        (1, 1, _) => Some((&z, g.size[0] * g.size[1], x.weight[0] * y.weight[0])),
+    // The only axis to sum along, if the point is on a voxel along the other two.
+    // One voxel is not enough to tell: beside an axis of one voxel, its weight is
+    // less than 1.
+    let line = match [&x, &y, &z].map(LanczosWindow::is_on_voxel) {
+        [_, true, true] => Some((&x, 1)),
+        [true, _, true] => Some((&y, g.size[0])),
+        [true, true, _] => Some((&z, g.size[0] * g.size[1])),
         _ => None,
     };
-    if let Some((window, stride, rest)) = line {
+    if let Some((window, stride)) = line {
         let voxels = image[start..].iter().step_by(stride as usize);
-        let sum: f64 = window
+        return window
             .weights()
             .iter()
             .zip(voxels)
             .map(|(w, v)| w * v)
             .sum();
-        return rest * sum;
     }
 
     let mut columns = [0.0; LANCZOS_WINDOW];
@@ -1420,6 +1425,24 @@ mod tests {
                     "{size:?} {cindex:?}: {value} {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lanczos_beside_one_voxel_does_not_overflow() {
+        // The two voxels alone add up to more than the largest number, so the weights
+        // along the other axes must come first. Along y they do not: it is summed
+        // before x and z.
+        let angles = super::window_angles();
+        for axis in [0, 2] {
+            let mut size = [1; 3];
+            size[axis] = 2;
+            let (g, _) = image_on_grid(size);
+            let mut cindex = [0.49; 3];
+            cindex[axis] = 0.5;
+            let value = super::interpolate_lanczos(&[f64::MAX; 2], &g, &cindex, &angles);
+            let expected = f64::MAX * lanczos_in_full(&[1.0; 2], &g, &cindex);
+            assert!((value / expected - 1.0).abs() < 1e-12, "{value} {expected}");
         }
     }
 
