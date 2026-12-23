@@ -13,7 +13,7 @@ from nibabel.arrayproxy import ArrayLike
 
 from ._dataobj import _read_slice
 from ._warp_formats import AXIS_MAP, PE_DIRECTIONS
-from ._warp_kernels import invert_displacement_maps
+from ._warp_kernels import _invert_maps
 from .concurrency import limits_cpus
 
 
@@ -307,37 +307,42 @@ def reconstruct_displacement_and_field_maps(
 
     _validate_acquisition(phase_encoding_direction, total_readout_time)
 
-    # convert to displacement maps (these are in distorted space)
-    inv_displacement_maps = field_maps_to_displacement_maps(
-        field_maps_native, total_readout_time, phase_encoding_direction
-    )
+    voxel_size = _signed_pe_voxel_size(field_maps_native, phase_encoding_direction)
 
-    # invert displacement maps (these are in undistorted space). The maps are
-    # composed along the phase-encode voxel axis, so invert in the voxel grid
-    # frame (ignore_rotation=True) rather than the affine's physical frame —
-    # otherwise oblique acquisitions pick up an obliquity-dependent error.
-    displacement_maps = invert_displacement_maps(
-        inv_displacement_maps,
+    # Hz to mm as in field_maps_to_displacement_maps. In float64, but one frame
+    # at a time: a float64 copy of a long series does not fit in memory.
+    def to_mm(frame: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
+        return frame.astype(np.float64) * total_readout_time * voxel_size
+
+    # convert to displacement maps (these are in distorted space) and invert them
+    # (these are in undistorted space). The maps are composed along the
+    # phase-encode voxel axis, so invert in the voxel grid frame
+    # (ignore_rotation=True) rather than the affine's physical frame — otherwise
+    # oblique acquisitions pick up an obliquity-dependent error.
+    displacement_maps = _invert_maps(
+        field_maps_native,
         phase_encoding_direction,
+        verbose=False,
         ignore_rotation=True,
-        n_cpus=n_cpus,
+        to_mm=to_mm,
     )
 
-    # convert correction maps back to undistorted-space field map. No flip_sign
-    # here: the correlation check below sets the sign relative to the native
-    # field map, which makes an up-front flip redundant.
-    field_maps = displacement_maps_to_field_maps(
-        displacement_maps, total_readout_time, phase_encoding_direction
-    )
+    # convert correction maps back to undistorted-space field maps, as
+    # displacement_maps_to_field_maps does but in float32: the displacement maps
+    # have no more precision than that.
+    dmaps = displacement_maps.dataobj
+    field_maps = np.empty(dmaps.shape, dtype=np.float32, order="F")
+    for t in range(dmaps.shape[-1]):
+        frame = _read_slice(dmaps, (..., t)).astype(np.float64)
+        field_maps[..., t] = frame / (total_readout_time * voxel_size)
 
     # flip sign of the field maps if needed, determined by the sign of the
     # correlation between the native and undistorted field maps.
     # pass the data objects: _same_sign reads one frame at a time, so a
     # file-backed series is never loaded whole just for this check
-    if not _same_sign(field_maps.dataobj, field_maps_native.dataobj):
-        field_map_data = field_maps.get_fdata() * -1
-        field_maps = nib.Nifti1Image(
-            field_map_data, field_maps.affine, field_maps.header
-        )
+    if not _same_sign(field_maps, field_maps_native.dataobj):
+        np.negative(field_maps, out=field_maps)
 
-    return displacement_maps, field_maps
+    return displacement_maps, nib.Nifti1Image(
+        field_maps, displacement_maps.affine, displacement_maps.header
+    )

@@ -22,7 +22,6 @@ from numpy.testing import assert_allclose, assert_array_equal
 from warpkit.distortion import medic
 from warpkit.scripts.convert_warp import convert_warp as convert_warp_files
 from warpkit.utilities import (
-    afni_orientation,
     compute_jacobian_determinant,
     convert_warp,
     displacement_field_to_map,
@@ -237,8 +236,9 @@ def _expected_offset(dmap: np.ndarray, axis: str, zoom: float) -> np.ndarray:
     return offset
 
 
-# Euler angles for which nibabel and AFNI disagree on the nearest scanner axes, and
-# the offset 3dNwarpApply gives RAW_VECTOR there
+# The offset 3dNwarpApply gives RAW_VECTOR on grids tilted by nearly 45 degrees.
+# nibabel and AFNI can disagree on the nearest scanner axes there; for some storage
+# orders that depends on the versions of nibabel and numpy
 NEAR_45_DEGREES = {
     "RAS": (-1.5000, 1.6000, 1.6667),
     "LAS": (1.5000, 1.6000, 1.6667),
@@ -255,8 +255,6 @@ def _near_45_affine(storage: str) -> np.ndarray:
     rotation = _rotation(2, 46) @ _rotation(1, -18) @ _rotation(0, 39)
     affine[:3, :3] = rotation @ affine[:3, :3]
     affine[:3, 3] = -affine[:3, :3] @ ((np.array(SHAPE) - 1) / 2)
-    ours = nib.orientations.io_orientation(affine)
-    assert (afni_orientation(affine) != ours).any()
     return affine
 
 

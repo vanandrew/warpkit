@@ -1,6 +1,7 @@
 """Spatial and temporal filtering of field maps with truncated SVDs."""
 
 import logging
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 import numpy as np
@@ -10,53 +11,55 @@ from scipy.ndimage import gaussian_filter
 logger = logging.getLogger(__name__)
 
 
-def _replace_in_union(
-    field_maps: npt.NDArray[np.floating[Any]],
-    union_mask: npt.NDArray[np.bool_],
-    recon: npt.NDArray[np.floating[Any]],
-    select: npt.NDArray[np.bool_],
-) -> None:
-    """Overwrite selected field-map voxels in place with an SVD reconstruction.
+# values of a reconstruction held at a time
+_BLOCK_SIZE = 1 << 22
+
+
+def _voxel_series(
+    frames: Iterable[npt.NDArray[np.floating[Any]]],
+    n_frames: int,
+    voxels: npt.NDArray[np.bool_],
+) -> npt.NDArray[np.float64]:
+    """Collect the values of some voxels over time, one frame at a time.
 
     Parameters
     ----------
-    field_maps : numpy.ndarray
-        Field maps, shape ``(x, y, z, frame)``. Modified in place.
-    union_mask : numpy.ndarray of bool
-        Spatial mask, shape ``(x, y, z)``, that ``recon`` was computed over.
-    recon : numpy.ndarray
-        Reconstructed values for the voxels in ``union_mask``, shape
-        ``(n_voxels, frame)``. Rounded to float32 before being written.
-    select : numpy.ndarray of bool
-        Voxels to overwrite, shape ``(x, y, z, frame)``. Must be False outside
-        ``union_mask``.
+    frames : Iterable[numpy.ndarray]
+        The frames in order, each of shape ``(x, y, z)``.
+    n_frames : int
+        Number of frames.
+    voxels : numpy.ndarray of bool
+        Voxels to take, shape ``(x, y, z)``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Matrix of shape ``(n_voxels, n_frames)``, float64, with the voxels in
+        C order.
     """
-    values = field_maps[union_mask]
-    # the reconstruction is rounded to float32 whatever the field-map dtype,
-    # as the float32 scratch volume it used to be staged in did
-    np.copyto(
-        values,
-        recon.astype(np.float32, copy=False),
-        where=select[union_mask],
-        casting="unsafe",
-    )
-    field_maps[union_mask] = values
+    series = np.empty((np.count_nonzero(voxels), n_frames), dtype=np.float64)
+    for t, frame in enumerate(frames):
+        series[:, t] = frame[voxels]
+    return series
 
 
-def _rank_k_reconstruction(
-    x: npt.NDArray[np.floating[Any]], k: int
-) -> npt.NDArray[np.float64]:
-    """Return the best rank-``k`` approximation of a tall matrix.
+def _rank_k_factors(
+    x: npt.NDArray[np.float64], k: int
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Return two factors of the best rank-``k`` approximation of a tall matrix.
 
-    This is ``u[:, :k] * s[:k] @ vt[:k]`` from the thin SVD of ``x``, which
-    equals ``x @ v_k @ v_k.T`` for ``v_k`` the top ``k`` right singular
-    vectors. Those are the top ``k`` eigenvectors of the small
+    The approximation is ``u[:, :k] * s[:k] @ vt[:k]`` from the thin SVD of
+    ``x``, which equals ``x @ v_k @ v_k.T`` for ``v_k`` the top ``k`` right
+    singular vectors. Those are the top ``k`` eigenvectors of the small
     ``(n_cols, n_cols)`` Gram matrix ``x.T @ x``, so this finds them with a
     symmetric eigendecomposition of it instead of decomposing ``x`` itself:
     for a field-map matrix (voxels by frames) that is 20 to 30 times faster
     than the SVD and its cost grows only linearly with the number of voxels.
     Everything is computed in float64, so squaring the singular values in the
     Gram matrix costs no accuracy at float32 output precision.
+
+    The factors are far smaller than their product, which is as large as ``x``
+    and can be formed a few rows at a time.
 
     Parameters
     ----------
@@ -67,14 +70,58 @@ def _rank_k_reconstruction(
 
     Returns
     -------
-    numpy.ndarray
-        The rank-``k`` approximation, float64, shape ``(n_rows, n_cols)``.
+    left : numpy.ndarray
+        ``x @ v_k``, shape ``(n_rows, k)``.
+    right : numpy.ndarray
+        ``v_k.T``, shape ``(k, n_cols)``. The approximation is
+        ``left @ right``.
     """
-    x = np.asarray(x, dtype=np.float64)
     # eigh returns the eigenvalues in ascending order
     _, vecs = np.linalg.eigh(x.T @ x)
-    v_k = vecs[:, ::-1][:, :k]
-    return (x @ v_k) @ v_k.T
+    # a copy, so that the other eigenvectors are freed
+    v_k = vecs[:, ::-1][:, :k].copy()
+    return x @ v_k, v_k.T
+
+
+def _replace_voxels(
+    field_maps: npt.NDArray[np.floating[Any]],
+    voxels: npt.NDArray[np.bool_],
+    factors: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+    masks: npt.NDArray[np.integer[Any]],
+    border_only: bool,
+) -> None:
+    """Overwrite field-map voxels in place with a low-rank reconstruction.
+
+    Parameters
+    ----------
+    field_maps : numpy.ndarray
+        Field maps, shape ``(x, y, z, frame)``. Modified in place.
+    voxels : numpy.ndarray of bool
+        Voxels that were reconstructed, shape ``(x, y, z)``.
+    factors : tuple[numpy.ndarray, numpy.ndarray]
+        Output of :func:`_rank_k_factors` for those voxels. Their product is
+        rounded to float32 before being written.
+    masks : numpy.ndarray
+        Per-frame masks, shape ``(x, y, z, frame)``. Only voxels inside the
+        mask of a frame are overwritten.
+    border_only : bool
+        Whether to overwrite only the border voxels (mask value 1).
+    """
+    left, right = factors
+    x, y, z = np.nonzero(voxels)
+    step = max(1, _BLOCK_SIZE // right.shape[1])
+    for start in range(0, len(left), step):
+        rows = slice(start, start + step)
+        block = (x[rows], y[rows], z[rows])
+        mask = masks[block]
+        values = field_maps[block]
+        # rounded to float32 whatever the field-map dtype
+        np.copyto(
+            values,
+            (left[rows] @ right).astype(np.float32),
+            where=mask == 1 if border_only else mask > 0,
+        )
+        field_maps[block] = values
 
 
 def svd_filtering(
@@ -119,43 +166,29 @@ def svd_filtering(
     svd_filt : int
         Number of SVD components kept in the global denoising stage.
     """
+    # voxels in the mask of any frame; only their time series are filtered
+    voxels = new_masks.max(axis=-1) > 0
+
+    def frames() -> Iterator[npt.NDArray[np.floating[Any]]]:
+        return (field_maps[..., t] for t in range(n_frames))
+
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
         logger.debug("Filtering the border voxels")
-        # smooth each frame spatially by a 4 mm kernel (a zero sigma on the
-        # frame axis leaves frames independent, as a per-frame loop would)
+        # smooth each frame spatially by a 4 mm kernel
         sigma = (4 / voxel_size) / 2.355
-        smoothed_field_maps = gaussian_filter(
-            field_maps, sigma=(sigma, sigma, sigma, 0)
-        ).astype(np.float32, copy=False)
+        smoothed = (
+            gaussian_filter(frame, sigma=sigma).astype(np.float32, copy=False)
+            for frame in frames()
+        )
 
-        # compute the union of all the masks
-        union_mask = np.sum(new_masks, axis=-1) > 0
-
-        # first pass: temporal filtering of the smoothed border voxels with SVD
-        recon = _rank_k_reconstruction(smoothed_field_maps[union_mask], border_filt[0])
-        del smoothed_field_maps
-
-        # set the border voxels in the field map to the recon values
-        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
-        # free the reconstruction before the next pass allocates its own
-        del recon
-
-        # second SVD filtering pass
-        recon = _rank_k_reconstruction(field_maps[union_mask], border_filt[1])
-
-        # set the border voxels in the field map to the recon values
-        _replace_in_union(field_maps, union_mask, recon, new_masks == 1)
-        del recon
+        # set the border voxels to the smoothed ones, filtered in time, and
+        # then filter once more
+        for source, k in ((smoothed, border_filt[0]), (frames(), border_filt[1])):
+            factors = _rank_k_factors(_voxel_series(source, n_frames, voxels), k)
+            _replace_voxels(field_maps, voxels, factors, new_masks, border_only=True)
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
         logger.debug("Denoising with %d SVD components", svd_filt)
-
-        # compute the union of all the masks
-        union_mask = np.sum(new_masks, axis=-1) > 0
-
-        # reconstruct from the first svd_filt SVD components
-        recon = _rank_k_reconstruction(field_maps[union_mask], svd_filt)
-
-        # set the voxel values in the mask to the recon values
-        _replace_in_union(field_maps, union_mask, recon, new_masks > 0)
+        factors = _rank_k_factors(_voxel_series(frames(), n_frames, voxels), svd_filt)
+        _replace_voxels(field_maps, voxels, factors, new_masks, border_only=False)

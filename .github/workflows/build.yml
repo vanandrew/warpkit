@@ -107,7 +107,13 @@ jobs:
           || '[{"version":"3.12","glob":"cp312*"},{"version":"3.13","glob":"cp313*"},{"version":"3.14","glob":"cp314-*"},{"version":"3.14t","glob":"cp314t*"},{"version":"3.15","glob":"cp315-*"},{"version":"3.15t","glob":"cp315t*"}]') }}
     name: Python ${{ matrix.python-versions.version }} wheel on ${{ matrix.os }}
     if: github.event.action != 'closed'
-    runs-on: ${{ matrix.os }}
+    # Temporary: GitHub is short of macOS runners. While the repository variable
+    # MACOS_RUNNER is set, macOS jobs go to the self-hosted runners with that
+    # label; delete the variable to go back to macos-latest. Forks and releases
+    # always use GitHub's runners.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && github.event_name != 'release' && vars.MACOS_RUNNER
+      || matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -192,7 +198,10 @@ jobs:
     name: PyInstaller bundle (macos-arm64)
     needs: changes
     if: needs.changes.outputs.packaging == 'true'
-    runs-on: macos-latest
+    # see wheels-build
+    runs-on: >-
+      ${{ !github.event.pull_request.head.repo.fork && github.event_name != 'release' && vars.MACOS_RUNNER
+      || 'macos-latest' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
