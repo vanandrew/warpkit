@@ -107,6 +107,41 @@ def test_failed_write_leaves_the_existing_output_alone(problem, tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["out.nii"]
 
 
+def _writer(path) -> FrameWriter:
+    header = cast(nib.Nifti1Header, nib.Nifti1Image(np.zeros(SHAPE), AFFINE).header)
+    return FrameWriter(path, SHAPE, AFFINE, header, np.float32)
+
+
+def test_overlapping_writers_do_not_mix(tmp_path):
+    """The last to finish wins, with a complete file."""
+    path = tmp_path / "out.nii"
+    with _writer(path) as first:
+        with _writer(path) as second:
+            first.write(np.full(SHAPE, 1.0))
+            second.write(np.full(SHAPE, 2.0))
+        assert_array_equal(np.asanyarray(_load(path).dataobj), 2)
+    assert_array_equal(np.asanyarray(_load(path).dataobj), 1)
+    assert [p.name for p in tmp_path.iterdir()] == ["out.nii"]
+
+
+def test_writer_does_not_follow_a_link_at_its_temporary_name(tmp_path, monkeypatch):
+    monkeypatch.setattr("secrets.token_hex", lambda _n: "known")
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    (tmp_path / ".tmp-known-out.nii").symlink_to(victim)
+    with pytest.raises(FileExistsError), _writer(tmp_path / "out.nii"):
+        pass
+    assert victim.read_text() == "keep"
+
+
+def test_output_has_the_usual_permissions(tmp_path):
+    (tmp_path / "plain").touch()
+    with _writer(tmp_path / "out.nii") as writer:
+        writer.write(np.zeros(SHAPE))
+    modes = {(tmp_path / name).stat().st_mode for name in ("plain", "out.nii")}
+    assert len(modes) == 1
+
+
 def test_output_name_is_completed_and_reported(tmp_path):
     result = _apply(_bold(2), [_maps(2)], tmp_path / "corrected")
     assert result.output == (tmp_path / "corrected.nii").resolve()

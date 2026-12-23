@@ -8,6 +8,7 @@ appends each frame to the file as it is finished.
 from __future__ import annotations
 
 import os
+import secrets
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -74,7 +75,13 @@ class FrameWriter:
 
     def __enter__(self) -> FrameWriter:
         # the name must keep its extension, which selects the compression
-        self._temporary = self.path.with_name(f".tmp{os.getpid()}-{self.path.name}")
+        self._temporary = self.path.with_name(
+            f".tmp-{secrets.token_hex(8)}-{self.path.name}"
+        )
+        # O_EXCL makes this a new file: never another writer's, nor a link to
+        # somewhere else. Unlike tempfile's, it gets the usual permissions.
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        os.close(os.open(self._temporary, flags, 0o666))
         self._file = ImageOpener(str(self._temporary), "wb")
         try:
             self._header.write_to(self._file)
