@@ -98,6 +98,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   affines *and fields* depend on the grid they lead from as well as their own
   (`transforms.field_to_itk`), so the chain tracks it from step to step.
   `tests/test_transform_chains.py` compares whole chains with the three tools.
+  `tests/test_random_chains.py` does so for random ones, and also with a small
+  numpy tracer that shares no code with the kernel; run it to record the tools
+  again. With the tools installed it compares interpolation and real SyN, 3dQwarp
+  and FNIRT warps too.
 - The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
   maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
   `py.typed` carry its types. **The stub is maintained by hand**: when a
