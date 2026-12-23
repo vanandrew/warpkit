@@ -29,6 +29,7 @@ from typing import Any
 import nibabel as nib
 
 from warpkit import __version__
+from warpkit._core import thread_count
 from warpkit._dataobj import _read_slice
 from warpkit._fieldmaps import _validate_acquisition
 from warpkit._progress import count_of
@@ -76,15 +77,13 @@ def ensure_images(
     return [ensure_image(x) for x in xs]
 
 
-def log_inputs(echoes: Sequence[nib.Nifti1Image], n_cpus: int) -> None:
+def log_inputs(echoes: Sequence[nib.Nifti1Image]) -> None:
     """Log the warpkit version and the size of the input.
 
     Parameters
     ----------
     echoes : Sequence[nibabel.Nifti1Image]
         One 3D or 4D image per echo.
-    n_cpus : int
-        Number of CPUs that will be used.
     """
     n_frames = echoes[0].shape[3] if echoes and echoes[0].ndim > 3 else 1
     logger.info(
@@ -93,7 +92,7 @@ def log_inputs(echoes: Sequence[nib.Nifti1Image], n_cpus: int) -> None:
         len(echoes),
         "echo" if len(echoes) == 1 else "echoes",
         count_of(n_frames, "frames"),
-        count_of(n_cpus, "CPUs"),
+        count_of(thread_count(), "CPUs"),
     )
 
 

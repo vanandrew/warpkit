@@ -17,6 +17,7 @@ from pathlib import Path
 import nibabel as nib
 
 from warpkit._progress import Stage, count_of
+from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -25,6 +26,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import (
+    add_n_cpus_arg,
     add_verbose_arg,
     add_version_arg,
     name_frame_flag,
@@ -60,6 +62,7 @@ class ComputeJacobianResult:
     output: list[Path]
 
 
+@limits_cpus()
 def compute_jacobian(
     *,
     input: Sequence[PathLike[str] | str | nib.Nifti1Image],
@@ -68,6 +71,7 @@ def compute_jacobian(
     from_format: str = "itk",
     axis: str | None = None,
     frame: int | None = None,
+    n_cpus: int | None = None,
 ) -> ComputeJacobianResult:
     """Compute the Jacobian determinant of each frame of a displacement warp.
 
@@ -98,6 +102,8 @@ def compute_jacobian(
         ``"map"``.
     frame : int or None, optional
         0-based index of a single frame to process. Defaults to all frames.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
 
     Returns
     -------
@@ -206,6 +212,7 @@ def main() -> None:
         type=int,
         help="Optional: compute the Jacobian of a single 0-indexed frame from the input.",
     )
+    add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
     args = parser.parse_args()
@@ -219,6 +226,7 @@ def main() -> None:
             from_format=args.from_format,
             axis=args.axis,
             frame=args.frame,
+            n_cpus=args.n_cpus,
         )
     except ValueError as e:
         parser.error(name_frame_flag(str(e)))

@@ -36,7 +36,7 @@ use pyo3::prelude::*;
 /// copying when necessary.
 #[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    use bindings::{fieldmap, morphology, romeo, warps};
+    use bindings::{fieldmap, morphology, romeo, threads, warps};
     bindings::warm_up(m.py())?;
     m.add_function(wrap_pyfunction!(romeo::calculate_weights, m)?)?;
     m.add_function(wrap_pyfunction!(romeo::romeo_voxelquality, m)?)?;
@@ -49,6 +49,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(warps::compose_transforms, m)?)?;
     m.add_function(wrap_pyfunction!(warps::resample, m)?)?;
     m.add_function(wrap_pyfunction!(warps::compute_hausdorff_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(threads::set_thread_limit, m)?)?;
+    m.add_function(wrap_pyfunction!(threads::thread_count, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::sum_frames, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::temporal_consistency, m)?)?;

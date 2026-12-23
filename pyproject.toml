@@ -41,6 +41,7 @@ dependencies = [
   "numpy >= 1.26.0",
   "scipy >= 1.11.2",
   "indexed-gzip >= 1.8.7",
+  "threadpoolctl >= 3.1.0",
 ]
 
 [project.scripts]

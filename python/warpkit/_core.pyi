@@ -37,8 +37,10 @@ __all__: list[str] = [
     "romeo_unwrap4d",
     "romeo_unwrap_echoes",
     "romeo_voxelquality",
+    "set_thread_limit",
     "sum_frames",
     "temporal_consistency",
+    "thread_count",
     "wrap_phase",
 ]
 
@@ -822,6 +824,25 @@ def romeo_voxelquality(
     calculate_weights, romeo_unwrap4d
     """
 
+def set_thread_limit(limit: int) -> int:
+    """
+    Limit the threads that kernels called from the current thread may use.
+
+    Use :func:`warpkit.concurrency.cpu_limit` instead, which also restores the
+    previous limit.
+
+    Parameters
+    ----------
+    limit : int
+        Most threads one call may use, the calling thread included. 0 removes
+        the limit.
+
+    Returns
+    -------
+    int
+        The limit this replaces; 0 if there was none.
+    """
+
 def sum_frames(
     echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
 ) -> numpy.typing.NDArray[numpy.float32]:
@@ -913,6 +934,22 @@ def temporal_consistency(
     ------
     ValueError
         If the shapes do not match, `tes` is empty or `t` is out of range.
+    """
+
+def thread_count(default: int | None = None) -> int:
+    """
+    Return the number of threads that kernels called from the current thread use.
+
+    Parameters
+    ----------
+    default : int or None, optional
+        Number to use if there is no limit. None stands for the number of CPUs
+        available to the process.
+
+    Returns
+    -------
+    int
+        Number of threads, at least 1.
     """
 
 def wrap_phase(

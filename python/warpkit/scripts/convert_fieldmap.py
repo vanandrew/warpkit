@@ -18,6 +18,7 @@ from pathlib import Path
 import nibabel as nib
 
 from warpkit._progress import count_of
+from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
     PE_DIRECTIONS,
     WARP_ITK_FLIPS,
@@ -29,6 +30,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import (
+    add_n_cpus_arg,
     add_verbose_arg,
     add_version_arg,
     name_frame_flag,
@@ -58,6 +60,7 @@ class ConvertFieldmapResult:
     output: list[Path]
 
 
+@limits_cpus()
 def convert_fieldmap(
     *,
     input: Sequence[PathLike[str] | str | nib.Nifti1Image],
@@ -70,6 +73,7 @@ def convert_fieldmap(
     to_format: str = "itk",
     flip_sign: bool = False,
     frame: int | None = None,
+    n_cpus: int | None = None,
 ) -> ConvertFieldmapResult:
     """Convert between displacement maps or fields (mm) and B0 field maps (Hz).
 
@@ -114,6 +118,8 @@ def convert_fieldmap(
         ``"fieldmap"``.
     frame : int or None, optional
         0-based index of a single frame to convert. Defaults to all frames.
+    n_cpus : int or None, optional
+        Most CPUs to use, for everything (default: all available).
 
     Returns
     -------
@@ -308,6 +314,7 @@ def main() -> None:
         type=int,
         help="Optional: convert a single 0-indexed frame from the input.",
     )
+    add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
     args = parser.parse_args()
@@ -331,6 +338,7 @@ def main() -> None:
             to_format=args.to_format,
             flip_sign=args.flip_sign,
             frame=args.frame,
+            n_cpus=args.n_cpus,
         )
     except ValueError as e:
         msg = str(e)

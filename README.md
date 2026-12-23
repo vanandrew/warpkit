@@ -185,6 +185,8 @@ wk-medic \
 
 Run any `wk-*` CLI with `--help` for the full option list.
 
+`-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`. The environment variables `WARPKIT_NUM_THREADS`, `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS` and `NSLOTS` are no longer used.
+
 Each command shows one line per processing stage. `--verbose` adds a message for each frame. From Python, the messages go to the `warpkit` logger of the `logging` module, and only warnings are printed unless you set up logging, for example with `warpkit.utilities.setup_logging()`.
 
 #### Common follow-on workflows
