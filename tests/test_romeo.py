@@ -147,6 +147,22 @@ def test_weights_are_zero_on_edges_that_leave_the_mask(with_mag):
     )
 
 
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_weights_do_not_reach_across_the_volume(axis):
+    """The first and last edges along an axis have no voxel beyond one of their
+    ends. Their weights depend on their own two voxels only."""
+    from warpkit._core import calculate_weights
+
+    rng = np.random.default_rng(1)
+    phase = rng.uniform(-3, 3, (6, 6, 6)).astype(np.float32)
+    weights = np.moveaxis(calculate_weights(phase)[axis], axis, 0)
+    along = np.moveaxis(phase, axis, 0)
+    for first, edge in ((0, 0), (4, 4)):
+        pair = np.moveaxis(along[first : first + 2], 0, axis)
+        alone = np.moveaxis(calculate_weights(pair)[axis], axis, 0)
+        np.testing.assert_array_equal(weights[edge], alone[0])
+
+
 # ---------------------------------------------------------------------------
 # Property tests on the 4D Phase.nii / Mag.nii fixtures — ported from mri.jl
 # ---------------------------------------------------------------------------

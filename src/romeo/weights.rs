@@ -3,6 +3,7 @@
 //! not ported).
 
 use std::f32::consts::PI;
+use std::iter::repeat_n;
 
 use super::Dims;
 use super::utility::{NBINS, gamma_fold, max0, rem2pi_nearest};
@@ -66,9 +67,20 @@ fn phase_linearity_triplet(pi: f32, pj: f32, pk: f32) -> f32 {
     if val.is_nan() { 0.5 } else { max0(val) }
 }
 
+/// Phase linearity of an edge at the border of the volume.
+const BORDER_LINEARITY: f32 = 0.9;
+
+/// Whether the edge from position `i` to `i + 1` of an axis with `len` voxels
+/// has a voxel beyond each of its ends.
+#[inline]
+fn has_both_beyond(i: usize, len: usize) -> bool {
+    (i >= 1) & (i + 2 < len)
+}
+
 /// Phase linearity centred on every voxel along the axis with linear step
-/// `stride`, into `out`. Voxels without both neighbours keep their value;
-/// [`calculate_weights_impl`] does not read them.
+/// `stride`, into `out`. The values at the two ends of the axis are not
+/// meaningful: they miss a neighbour, or take one from another row.
+/// [`calculate_weights_impl`] does not use them.
 ///
 /// An edge's linearity is the product of the values at its two voxels, so
 /// each value serves two edges.
@@ -173,17 +185,22 @@ fn calculate_weights_impl<T: Copy + Default>(
                     );
                 }
                 // an edge without voxels beyond both its ends gets the border
-                // value 0.9
-                apply_term(
-                    w,
-                    row_ends(&linearity, row, len, stride)
-                        .enumerate()
-                        .map(|(i, (a, b))| {
-                            let start = row + i;
-                            let inner = (start >= stride) & (start + 2 * stride < n);
-                            if inner { a * b } else { 0.9 }
+                // value
+                if (dim == 1 && !has_both_beyond(j, ny)) || (dim == 2 && !has_both_beyond(k, nz)) {
+                    apply_term(w, repeat_n(BORDER_LINEARITY, len));
+                } else {
+                    let ends = row_ends(&linearity, row, len, stride).enumerate();
+                    apply_term(
+                        w,
+                        ends.map(|(i, (a, b))| {
+                            if dim != 0 || has_both_beyond(i, nx) {
+                                a * b
+                            } else {
+                                BORDER_LINEARITY
+                            }
                         }),
-                );
+                    );
+                }
                 if let Some(mag) = inputs.mag {
                     apply_term(
                         w,

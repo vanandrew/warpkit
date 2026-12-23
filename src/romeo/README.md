@@ -31,3 +31,6 @@ A couple of small behavior choices worth knowing:
   when the median number of turns falls between two integers.
 - An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
   leave the mask in the positive direction of an axis.
+- Phase linearity uses the voxels beyond an edge along its own axis only.
+  At the x and y borders, ROMEO.jl takes them from the neighbouring row or
+  slice, on the opposite side of the volume.
