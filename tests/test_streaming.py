@@ -189,7 +189,7 @@ def test_each_frame_gets_its_own_transform(transform, extension, tmp_path):
 @pytest.mark.parametrize("reference_type", [np.uint8, np.int16, np.float64])
 @pytest.mark.parametrize("frames", [None, 2])
 def test_output_is_float32_whatever_the_reference(frames, reference_type, tmp_path):
-    """An 8-bit mask as the reference used to leave the output with 256 levels."""
+    """An 8-bit mask as the reference must not leave the output with 256 levels."""
     bold = _bold(2) if frames else nib.Nifti1Image(_bold(1).get_fdata()[..., 0], AFFINE)
     reference = nib.Nifti1Image(np.ones(SHAPE, reference_type), AFFINE)
     zero = nib.Nifti1Image(np.zeros(SHAPE, np.float32), AFFINE)

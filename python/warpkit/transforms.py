@@ -8,9 +8,8 @@ they came from. :func:`write_affines` does the opposite.
 
 What each tool writes:
 
-* **AFNI**: base to source, in DICOM (LPS) millimetres but *ignoring obliquity*.
-  The coordinates are those of a grid straightened onto the nearest scanner axes,
-  so on an oblique grid they are not scanner coordinates.
+* **AFNI**: base to source, in DICOM (LPS) millimetres of a grid straightened onto
+  the nearest scanner axes.
 * **FSL**: input to reference, in millimetres along each image's own voxel axes,
   with x flipped for images whose affine has a positive determinant.
 * **ANTs/ITK**: fixed to moving, in LPS scanner millimetres, about a centre stored
@@ -83,8 +82,7 @@ def read_affines(
 
     Notes
     -----
-    A text file with several ITK transforms is read as one per frame, which is how
-    fMRI pipelines store motion. ``antsApplyTransforms`` chains them instead.
+    A text file with several ITK transforms is read as one per frame.
     """
     if format not in AFFINE_FORMATS:
         raise ValueError(
@@ -170,8 +168,7 @@ def write_affines(
     Notes
     -----
     :func:`read_affines` takes a text file with several ITK transforms as one per
-    frame. ``antsApplyTransforms`` applies them one after another instead, so give it
-    a file for each frame.
+    frame.
     """
     if format not in AFFINE_FORMATS:
         raise ValueError(
@@ -247,8 +244,7 @@ def field_to_itk(
     ----------
     warp : nibabel.Nifti1Image
         Displacement field in mm, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
-        FSL fields must hold relative displacements, not absolute ones or FNIRT
-        coefficients.
+        FSL fields must hold relative displacements.
     format : str
         Convention of ``warp``: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
     moving : nibabel.Nifti1Image
@@ -292,7 +288,7 @@ def field_to_itk(
 def field_from_itk(
     warp: nib.Nifti1Image, format: str, moving: nib.Nifti1Image
 ) -> nib.Nifti1Image:
-    """Convert a displacement field for the image a tool will apply it to.
+    """Convert a displacement field for the image it will be applied to.
 
     The opposite of :func:`field_to_itk`, which explains why ``moving`` matters.
 
@@ -304,8 +300,7 @@ def field_from_itk(
     format : str
         Convention to convert to: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
     moving : nibabel.Nifti1Image
-        Image the field leads to: the one the tool will be given to resample. Only
-        its grid is used.
+        Image the field is applied to. Only its grid is used.
 
     Returns
     -------
@@ -459,8 +454,8 @@ def _write_afni(path: Path, matrices: npt.NDArray[np.float64]) -> None:
 def _afni_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     """Matrix from AFNI's coordinates for a grid to LPS scanner millimetres.
 
-    AFNI lays the grid along the scanner axes nearest its own, keeping the first
-    voxel where it is. This is the identity unless the grid is oblique.
+    AFNI's coordinates are those of the grid turned onto the scanner axes nearest
+    its own, with the first voxel kept in place.
     """
     affine = np.asarray(img.affine, dtype=np.float64)
     spacing = np.linalg.norm(affine[:3, :3], axis=0)
@@ -511,10 +506,9 @@ def _write_mcflirt_folder(path: Path, matrices: npt.NDArray[np.float64]) -> None
 
 
 def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
-    """Raise ValueError if FSL may read an image's x axis the other way round."""
+    """Raise ValueError if an image's header is contradictory about left and right."""
     header = img.header
-    # FLIRT flips x only if every stored orientation is right-handed. If the two
-    # differ, one of them has left and right swapped, and tools choose differently.
+    # FSL's x axis depends on the handedness, so the two orientations must agree
     right_handed = {
         bool(np.linalg.det(np.asarray(form)[:3, :3]) > 0)
         for form in (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
@@ -658,8 +652,8 @@ def _itk_matrix(
             f"{', '.join(k.removesuffix('Transform') for k in _ITK_LINEAR)}"
         )
     n_parameters, linear = _ITK_LINEAR[kind]
-    # A centre has three values. Euler transforms add a flag for the rotation order,
-    # which older files leave out; translations have no centre.
+    # A centre has three values. Euler transforms can add a flag for the rotation
+    # order; translations have no centre.
     n_fixed = {"Euler3DTransform": (3, 4), "TranslationTransform": (0,)}
     if len(parameters) != n_parameters or len(fixed) not in n_fixed.get(kind, (3,)):
         raise ValueError(

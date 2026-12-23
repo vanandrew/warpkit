@@ -1,13 +1,9 @@
 //! Phase wrapping in plain arithmetic.
 //!
-//! MEDIC used to wrap phase with `np.angle(np.exp(1j * x))`. numpy hands
-//! complex `exp` and `arctan2` to the platform's C maths library, whose last
-//! bits differ between macOS and Linux, so the wrapped phase, and from it
-//! MEDIC's output, differed by an ulp or two between platforms. [`wrap`]
-//! uses only division, multiplication, subtraction and rounding, which IEEE
-//! 754 rounds correctly everywhere (and Rust never fuses), so it gives the
-//! same bits on every platform. It is also closer to the exact wrap: it
-//! does not go through float32 `cos` and `sin`, and a phase already in
+//! [`wrap`] uses only division, multiplication, subtraction and rounding,
+//! which IEEE 754 rounds correctly everywhere (and Rust never fuses), so it
+//! gives the same bits on every platform. The functions of a platform's C
+//! maths library, such as `exp` and `atan2`, do not. A phase already in
 //! [-pi, pi] comes back unchanged.
 
 /// 2*pi in float64.

@@ -199,8 +199,7 @@ def test_correction_is_orientation_equivariant(axcodes, ras_references):
 @pytest.mark.parametrize(
     "pe_dir, channel, map_field_sign",
     [
-        # The map -> field sign is the same on every axis. world z used to get
-        # +1 here, which reversed the correction for PE along S/I.
+        # The map -> field sign is the same on every axis.
         ("i", 0, -1.0),
         ("j", 1, -1.0),
         ("k", 2, -1.0),
@@ -275,8 +274,7 @@ def test_resample_integer_voxel_shift_every_axis(storage, pe_dir):
 
     A constant field map displacing by exactly two voxels must shift a ramp
     along the PE voxel axis by -2 voxels for a "+" direction and +2 for "-",
-    the same as the RAS ``j`` anchor above. Before 1.6.1 any PE axis lying
-    along world S/I was shifted the other way, doubling the distortion."""
+    the same as the RAS ``j`` anchor above."""
     voxel = (2.0, 3.0, 4.0)
     affine = np.zeros((4, 4))
     affine[3, 3] = 1.0

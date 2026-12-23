@@ -268,12 +268,10 @@ def convert_warp(
     invert : bool, default False
         Invert each frame before the type and format conversion.
     source : PathLike[str] or str or nib.Nifti1Image or None, optional
-        Image the warp is applied to (``applywarp -i``), if it is on another grid
-        than the warp, as for a T1w-to-template warp. Only its grid is used. An FSL
-        field cannot be converted without it, nor can an AFNI one if either grid is
-        oblique, because their vectors include the change from one image's
-        coordinates to the other's. By default the two grids are taken to be the
-        same. Cannot be used with ``invert``.
+        Image the warp is applied to, such as the T1w image for a T1w-to-template
+        warp. Only its grid is used. Needed to convert from or to ``"fsl"`` or
+        ``"afni"`` if that image is on another grid than the warp: by default the
+        two grids are taken to be the same. With ``invert``, they must be.
     verbose : bool, default False
         Print diagnostic output from the inverter. Has no effect without
         ``invert``.
@@ -328,8 +326,7 @@ def convert_warp(
         if invert and not same_grid(frames[0], source_img):
             raise ValueError(
                 "--source cannot be used with --invert if it is on another grid than "
-                "the warp: the inverse is computed on the warp's own grid. Invert it "
-                "with the tool that made it"
+                "the warp"
             )
     elif (
         from_type == "field"
@@ -337,9 +334,9 @@ def convert_warp(
         and (out_type == "map" or from_format != to_format or invert)
     ):
         logger.warning(
-            "An FSL field depends on the grid of the image it is applied to, which "
-            "is taken to be that of the field. If it is another, as for a "
-            "T1w-to-template warp, give that image as --source"
+            "The image this warp is applied to is taken to be on the warp's grid. If "
+            "it is on another, as for a T1w-to-template warp, give that image as "
+            "--source"
         )
 
     in_fmt_label = from_format if from_type == "field" else "n/a"
@@ -395,8 +392,7 @@ def main() -> None:
             "field, or a 5D field (single or series); multiple input files "
             "are read as a flat series. Outputs are either bundled into one "
             "file (pass one --output path) or written one-per-frame (pass N "
-            "output paths). Replaces the older extract_field_from_maps "
-            "script."
+            "output paths)."
         ),
         epilog=epilog,
     )
@@ -460,26 +456,20 @@ def main() -> None:
         "--invert",
         action="store_true",
         help=(
-            "Invert each frame before any type/format conversion. Routing is "
-            "by frame count, not by --from: a single-frame input is inverted "
-            "with the full 3D field inverter (a map is first promoted to a "
-            "field via --axis), and a multi-frame input is routed through "
-            "the per-frame 1D map inverter. For a multi-frame field input, "
-            "only the --axis component is inverted and off-axis components "
-            "are dropped (fine for EPI distortion correction, where "
-            "displacement is along the phase-encoding axis). --axis is "
-            "required for any map input and for multi-frame inversion; "
-            "single-frame field inversion does not require --axis, but "
-            "downstream map output still does."
+            "Invert each frame before any type/format conversion. A single "
+            "frame is inverted in 3D. Several frames are inverted along --axis "
+            "only: other components of a field are dropped, which suits EPI "
+            "distortion correction. --axis is required for maps and for more "
+            "than one frame."
         ),
     )
     parser.add_argument(
         "--source",
         help=(
-            "Image the warp is applied to (applywarp -i), if it is on another grid "
-            "than the warp, as for a T1w-to-template warp. Needed then to convert "
-            "from or to FSL, and AFNI if either grid is oblique; without it the "
-            "result is wrong. Only its grid is used. Cannot be used with --invert."
+            "Image the warp is applied to, such as the T1w image for a "
+            "T1w-to-template warp. Needed to convert from or to fsl or afni if that "
+            "image is on another grid than the warp. Only its grid is used. Cannot "
+            "be used with --invert if the grids differ."
         ),
     )
     add_n_cpus_arg(parser)

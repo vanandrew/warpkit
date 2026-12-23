@@ -319,11 +319,8 @@ def _select_branch(
     # The tie-break weight is the second echo's magnitude because the field
     # comes from phase1 - phase0, whose noise is dominated by the weaker echo;
     # weighting on mag0 lets fast-T2* voxels (air-tissue interfaces) carry full
-    # weight. Over 29 runs the estimator's between-subject offset spread was
-    # 0.43 Hz under mag1**2 vs 0.99 Hz under mag0**2. On ds006131 sub-20828
-    # (field 17.7 Hz, 2.5 Hz under the half-wrap boundary) correct_global
-    # flipped 19 of 243 frames by a full wrap; the tie-break fixes all 19 and
-    # leaves the other 224 untouched.
+    # weight. Over 29 runs the estimator's between-subject offset spread is
+    # 0.43 Hz under mag1**2 vs 0.99 Hz under mag0**2.
     mags = np.stack([mag0, mag1], axis=-1).astype(np.float32)
     evaluated = {
         n: _evaluate_branch(

@@ -420,7 +420,7 @@ def test_affine_command_line(tmp_path, monkeypatch, capsys, caplog):
         "--input m.mat --from-format fsl --to-format ants --output i.txt --invert "
         "--source bold.nii"
     )
-    assert "one after another" in caplog.text
+    assert "give an output path for each" in caplog.text
     assert_allclose(read_affines("i.txt", "itk"), np.linalg.inv(pulls), atol=1e-9)
     # ANTs files need no images
     run("--input i.txt --from-format itk --to-format ants --output same.txt")
@@ -615,7 +615,7 @@ def test_warp_source_on_the_command_line(tmp_path, monkeypatch, capsys, caplog):
     with caplog.at_level(logging.WARNING):
         run(f"{words} --output out.nii.gz --source source.nii.gz")
         assert not caplog.records
-        # wrong for this warp, so it says what it assumes
+        # without the source, it says what it assumes
         run(f"{words} --output wrong.nii.gz")
         assert "give that image as --source" in caplog.text
         caplog.clear()
@@ -630,7 +630,7 @@ def test_warp_source_on_the_command_line(tmp_path, monkeypatch, capsys, caplog):
     assert np.abs(_vectors(Path("wrong.nii.gz")) - expected).max() > 5
 
     for wrong, message in (
-        (f"{words} --invert", "cannot be used with --invert"),
+        (f"{words} --invert", "cannot be used with --invert if"),
         ("--input maps.nii --from map", "between maps"),
     ):
         with pytest.raises(SystemExit) as error:

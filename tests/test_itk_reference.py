@@ -1,10 +1,10 @@
-"""The warp kernels against outputs recorded from the ITK 5.4.5 build they
-replaced (see scripts/generate-itk-reference.py).
+"""The warp kernels against outputs recorded from ITK 5.4.5 filters
+(see scripts/generate-itk-reference.py).
 
 On the platform the references were recorded on (macOS arm64, Apple clang),
 axis-aligned grids reproduce ITK bit for bit. Oblique grids differ in the last
-few bits: ITK inverted the index-to-physical matrix with an SVD, the
-replacement uses the exact adjugate formula. Other platforms differ in their
+few bits: ITK inverts the index-to-physical matrix with an SVD, warpkit uses
+the exact adjugate formula. Other platforms differ in their
 libm and in how the compiler fuses multiply-adds. The tolerances below allow
 for that and nothing more.
 """
@@ -111,9 +111,8 @@ def test_compute_hausdorff_distance_matches_itk(ref, name):
 
 
 def test_resample_output_larger_than_field_on_same_grid(ref):
-    """An output grid that shares the field's geometry but extends past it.
-    ITK 5.4 raised here (its same-grid shortcut assumed the field covered the
-    output); the field is now interpolated, clamped at its edge."""
+    """An output grid that shares the field's geometry but extends past it: the
+    field is interpolated, clamped at its edge."""
     field = ref["ras/field"]
     g = geometry(ref, "ras")
     image = ref["ras/image"]
@@ -145,8 +144,8 @@ def test_hausdorff_rejects_different_grids(ref):
 
 
 def test_resample_rejects_empty_transform(ref):
-    """With no voxels in the field there is nothing to sample; clamping to its
-    edge used to read outside the buffer."""
+    """With no voxels in the field there is nothing to sample, and no edge
+    to clamp to."""
     image = ref["ras/image"]
     g = geometry(ref, "ras")
     shape = np.array(image.shape, dtype=np.float64)

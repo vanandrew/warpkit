@@ -286,7 +286,7 @@ def test_environment_variables_are_ignored(monkeypatch, caplog, variable):
     monkeypatch.setenv(variable, str(AVAILABLE + 1))
     with cpu_limit() as n_cpus:
         assert n_cpus == AVAILABLE
-    warned = "WARPKIT_NUM_THREADS is no longer used" in caplog.text
+    warned = "WARPKIT_NUM_THREADS has no effect" in caplog.text
     assert warned == (variable == "WARPKIT_NUM_THREADS")
 
 

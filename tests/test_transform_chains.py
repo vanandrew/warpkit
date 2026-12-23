@@ -450,19 +450,19 @@ def test_one_map_or_field_is_the_same_as_transform(tmp_path):
         rng.random((*EPI.shape, FRAMES), dtype=np.float32), EPI.affine, EPI.header
     )
     maps = nib.Nifti1Image(_maps(), EPI.affine, EPI.header)
-    old = apply_warp(
+    single = apply_warp(
         input=series,
         transform=[maps],
         transform_type="map",
         phase_encoding_axis="j",
-        output=tmp_path / "old.nii",
+        output=tmp_path / "single.nii",
     )
-    new = apply_warp(
+    steps = apply_warp(
         input=series,
         steps=[TransformStep("map", maps, axis="j")],
-        output=tmp_path / "new.nii",
+        output=tmp_path / "steps.nii",
     )
-    assert old.output.read_bytes() == new.output.read_bytes()
+    assert single.output.read_bytes() == steps.output.read_bytes()
 
 
 def test_resampling_with_the_composed_field_equals_two_resamplings():

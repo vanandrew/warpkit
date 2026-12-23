@@ -250,6 +250,15 @@ uv run pre-commit install
   Ignores that are no longer needed are errors. `scipy-stubs` (dev only) gives
   scipy its types.
 
+## Documentation
+
+- Docstrings, comments, help texts and the README describe the code as it is: no
+  history ("used to", "replaces the older ...") and no mention of removed code.
+- Help text is for users: what an option does and when to give it, not how or why
+  it is built that way.
+- Do not discuss quirks of other imaging tools. Give a hint only if it is needed to
+  run a `wk-*` command, such as which kinds of FSL warp are accepted.
+
 ## Commit and PR style
 
 Use the [gitmoji](https://gitmoji.dev/) standard. Subject line:

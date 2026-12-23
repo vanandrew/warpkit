@@ -67,21 +67,19 @@ def convert_affine(
     output : Sequence[PathLike[str] or str]
         Where to save them: one path for each, or one for all. One path for several
         is an AFNI file with a row for each, a folder like that of
-        ``mcflirt -mats`` for FSL, or an ITK text file, which
-        ``antsApplyTransforms`` cannot use as a series. AFNI names must end in
-        ``.1D``, and ANTs/ITK names in ``.txt``, ``.tfm`` or ``.mat``.
+        ``mcflirt -mats`` for FSL, or an ITK text file holding all of them. AFNI
+        names must end in ``.1D``, and ANTs/ITK names in ``.txt``, ``.tfm`` or
+        ``.mat``.
     from_format : str
         Format of the input: ``"afni"``, ``"fsl"``, ``"ants"`` or ``"itk"``. The last
         two are the same.
     to_format : str
         Format of the output, as for ``from_format``.
     source : PathLike[str] or str or nib.Nifti1Image or None, optional
-        Image that was registered: AFNI's ``-source``, FLIRT's ``-in``, ANTs' moving
-        image. Only its grid is used. Required if either format is ``"afni"`` or
+        Image that was registered (the moving image). Only its grid is used. Required if either format is ``"afni"`` or
         ``"fsl"``, whose files depend on the grids.
     reference : PathLike[str] or str or nib.Nifti1Image or None, optional
-        Image it was registered to: AFNI's ``-base``, FLIRT's ``-ref``, ANTs' fixed
-        image. Only its grid is used. Required like ``source``, but for a series the
+        Image it was registered to (the base or fixed image). Only its grid is used. Required like ``source``, but for a series the
         default is ``source``, as in motion correction.
     invert : bool, default False
         Save the inverse, which leads from ``reference`` to ``source``. The two
@@ -137,8 +135,8 @@ def convert_affine(
     )
     if to_format in ("ants", "itk") and len(output) == 1 < len(matrices):
         logger.warning(
-            "antsApplyTransforms applies all %d transforms in a file one after "
-            "another; to use them per frame there, give an output for each",
+            "All %d transforms are saved in one file. For a file per frame, give an "
+            "output path for each",
             len(matrices),
         )
     paths = write_affines(
@@ -182,8 +180,8 @@ def main() -> None:
         help=(
             "Output path for each affine, or one for all of a series: an AFNI file "
             "with a row for each, a folder of MAT_0000, MAT_0001, ... for FSL, or an "
-            "ITK text file (which antsApplyTransforms cannot use as a series). AFNI "
-            "names must end in .1D, ANTs/ITK names in .txt, .tfm or .mat."
+            "ITK text file. To use a series with antsApplyTransforms, give a path for "
+            "each. AFNI names must end in .1D, ANTs/ITK names in .txt, .tfm or .mat."
         ),
     )
     parser.add_argument(
@@ -201,15 +199,15 @@ def main() -> None:
     parser.add_argument(
         "--source",
         help=(
-            "Image that was registered (3dAllineate -source, flirt -in). Only its "
-            "grid is used. Required if either format is afni or fsl."
+            "Image that was registered (the moving image). Only its grid is used. "
+            " Required if either format is afni or fsl."
         ),
     )
     parser.add_argument(
         "--reference",
         help=(
-            "Image it was registered to (3dAllineate -base, flirt -ref). Only its "
-            "grid is used. Required like --source; for a series, such as motion "
+            "Image it was registered to (the base or fixed image). Only its grid is "
+            "used. Required like --source; for a series, such as motion "
             "correction, the default is --source."
         ),
     )

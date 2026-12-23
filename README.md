@@ -32,7 +32,7 @@ Pre-built wheels are published for Linux (x86_64 + aarch64) and macOS (universal
 
 ### Standalone binaries (no Python required)
 
-Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) containing all seven `wk-*` CLIs as standalone binaries — no Python install needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
+Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) containing all the `wk-*` CLIs as standalone binaries — no Python install needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
 
 ### Docker
 
@@ -132,12 +132,12 @@ displacement_field = displacement_map_to_field(
 
 `format` selects the output convention. Apply with the matching tool:
 
-| `format` | Apply with                 | Notes                                                                  |
-| -------- | -------------------------- | ---------------------------------------------------------------------- |
-| `itk`    | `warpkit.utilities.resample_image` | warpkit's internal format.                                     |
-| `ants`   | `antsApplyTransforms`      | ANTs uses ITK underneath, but its warp convention differs from ours.   |
-| `afni`   | `3dNwarpApply`             |                                                                        |
-| `fsl`    | `applywarp`                | If you'd rather use `fugue`, feed it `field_maps` instead.             |
+| `format` | Apply with                                          |
+| -------- | --------------------------------------------------- |
+| `itk`    | `warpkit.utilities.resample_image`, `wk-apply-warp` |
+| `ants`   | `antsApplyTransforms`                               |
+| `afni`   | `3dNwarpApply`                                      |
+| `fsl`    | `applywarp`                                         |
 
 ### CLI
 
@@ -188,7 +188,7 @@ wk-medic \
 
 Run any `wk-*` CLI with `--help` for the full option list.
 
-`-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`. The environment variables `WARPKIT_NUM_THREADS`, `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS` and `NSLOTS` are no longer used.
+`-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`.
 
 Each command shows one line per processing stage. `--verbose` adds a message for each frame. From Python, the messages go to the `warpkit` logger of the `logging` module, and only warnings are printed unless you set up logging, for example with `warpkit.utilities.setup_logging()`.
 
@@ -225,8 +225,7 @@ wk-apply-warp \
 ```
 
 - **Order**: list the steps in the order the data goes through them, from input to
-  output. `3dNwarpApply -nwarp` and `antsApplyTransforms -t` list them the other
-  way round. The command prints the order it uses.
+  output. The command prints the order it uses.
 - **Where MEDIC goes**: MEDIC's maps fit the data they were computed from. For maps
   computed from the raw echoes, MEDIC comes first, and motion should be estimated
   from the corrected BOLD. If the echoes were motion corrected or gradient unwarped
@@ -236,17 +235,8 @@ wk-apply-warp \
   to; motion correction, with one affine per frame, does not need it. Add
   `invert=true` to apply an affine backwards.
 - **Frames**: each step has one transform, or one for every input frame.
-- **FSL warps**: a field must hold relative displacements in mm. warpkit does not
-  detect the other kinds of FSL warp, so convert them first:
-
-  ```bash
-  # absolute warp
-  convertwarp --ref=ref.nii.gz --warp1=absolute.nii.gz --abs --relout --out=field.nii.gz
-  # FNIRT coefficients (fnirt --cout), with FNIRT's affine included
-  fnirtfileutils --in=coefficients.nii.gz --ref=ref.nii.gz --withaff --out=field.nii.gz
-  ```
-
-  `ref.nii.gz` is the image the warp leads to.
+- **FSL warps**: a field must hold relative displacements in mm. Absolute warps and
+  FNIRT coefficient files are not supported, and warpkit does not detect them.
 
 Convert MEDIC's per-frame displacement maps into per-frame ANTs-format
 displacement fields:
@@ -259,8 +249,8 @@ wk-convert-warp \
 ```
 
 Convert a warp between two grids, such as T1w to MNI, for another tool. `--source`
-is the image the warp is applied to. An FSL warp depends on the grid of that image,
-so leaving it out gives a wrong result (an AFNI warp only if a grid is oblique):
+is the image the warp is applied to. It is needed whenever that image is on another
+grid than the warp and either format is `fsl` or `afni`:
 
 ```bash
 wk-convert-warp \
@@ -269,9 +259,6 @@ wk-convert-warp \
   --source T1w.nii.gz \
   --output T1w_to_MNI_fsl.nii.gz
 ```
-
-`applywarp` takes the warp to be on the grid of its `-r` image. 3dQwarp makes its
-warps larger than the base, so for those give `-r` an image on the warp's own grid.
 
 Convert affines between AFNI, FSL and ANTs. `--source` is the image that was
 registered and `--reference` the one it was registered to:
@@ -283,7 +270,7 @@ wk-convert-affine \
   --output epi2anat.txt --to-format ants \
   --source epi.nii.gz --reference T1w.nii.gz
 
-# motion correction, one affine per frame: AFNI to an mcflirt-style folder
+# motion correction, one affine per frame: AFNI to a folder of FSL matrices
 wk-convert-affine \
   --input motion.aff12.1D --from-format afni \
   --output motion.mat --to-format fsl \

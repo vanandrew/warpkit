@@ -2,7 +2,7 @@
 //!
 //! Both fit, in every voxel, a magnitude-weighted line through the origin to
 //! phase against echo time, as `warpkit.model.weighted_regression` does. The
-//! fit here repeats numpy's arithmetic for the call sites it replaces: each
+//! fit here repeats numpy's arithmetic: each
 //! sum over echoes is added in the order numpy adds it (see [`numpy_sum`] and
 //! [`with_sum_order`]), and the products `w * x` and `w * y` are rounded to
 //! float32 where numpy's type promotion would compute them in float32 (see
@@ -305,11 +305,8 @@ fn correlations(echo_1: &[f32], n_voxels: usize, t: usize, voxels: &[usize]) -> 
 /// closest to the weighted fit through the echoes before it.
 ///
 /// The average adds the selected frames in float32 in frame order and
-/// divides in float64, and the shifts round half to even, as
-/// `check_temporal_consistency_corr` did with numpy. The correlations are
-/// computed in float64 rather than numpy's float32, so a frame whose
-/// correlation lies within float32 rounding of the threshold can be chosen
-/// differently.
+/// divides in float64, and the shifts round half to even, as numpy does. The
+/// correlations are computed in float64.
 pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Result<()> {
     let n_voxels = inputs.mask.len();
     let n_echoes = inputs.tes.len();

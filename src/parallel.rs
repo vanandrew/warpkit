@@ -1,7 +1,7 @@
 //! A process-wide worker pool for the warp kernels.
 //!
 //! One pool is shared by every call. A call runs chunks on its own thread as
-//! well as on the pool's workers (as ITK's pool multithreader did), so when
+//! well as on the pool's workers, so when
 //! Python runs N frames at once on its own threads (each call releases the
 //! GIL) at most N + size() - 1 threads compute, rather than N * size() with a
 //! pool per call. The limits below lower that further.

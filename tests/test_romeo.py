@@ -87,11 +87,9 @@ def test_unwrap_1d_literals(wrapped):
 # ---------------------------------------------------------------------------
 # Weight-calculation literals — ported from ROMEO.jl test/specialcases.jl
 #
-# The NaN-neighbor expected value is 119, not the 157 from the vendored
-# v1.0.0 test file. ROMEO.jl master hardened `phaselinearity` to return 0.5
-# when its input triplet contains a NaN, and its own specialcases.jl now
-# expects 119 (gated on `VERSION ≥ v"1.8"`). The C++ port adopts the master
-# NaN guard because it's more robust and deterministic across platforms.
+# The NaN-neighbor expected value is 119, as in ROMEO.jl master, where
+# `phaselinearity` returns 0.5 when its input triplet contains a NaN. The
+# v1.0.0 test file has 157.
 # ---------------------------------------------------------------------------
 
 
