@@ -9,33 +9,16 @@ from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from nibabel.arrayproxy import ArrayProxy
 
+from ._dataobj import _gzipped_source, _read_from
 from ._progress import Stage
 
 logger = logging.getLogger(__name__)
-
-
-class _FileData(Protocol):
-    """The attributes of nibabel's ``ArrayProxy`` used here, which it leaves untyped."""
-
-    @property
-    def shape(self) -> tuple[int, ...]: ...
-    @property
-    def dtype(self) -> np.dtype[Any]: ...
-    @property
-    def offset(self) -> int: ...
-    @property
-    def slope(self) -> float: ...
-    @property
-    def inter(self) -> float: ...
-    @property
-    def order(self) -> str | None: ...
 
 
 def _require_affines(imgs: Sequence[nib.Nifti1Image]) -> None:
@@ -89,17 +72,6 @@ def _as_series(imgs: list[nib.Nifti1Image]) -> list[nib.Nifti1Image]:
     ]
 
 
-def _gzipped_source(img: nib.Nifti1Image) -> tuple[str | Path, _FileData] | None:
-    """Return the gzipped file an image reads and its proxy, or None if there is none."""
-    proxy = img.dataobj
-    if type(proxy) is not ArrayProxy:
-        return None
-    file_like = proxy.file_like
-    if not isinstance(file_like, str | Path) or not str(file_like).endswith(".gz"):
-        return None
-    return file_like, proxy
-
-
 @contextmanager
 def _decompressed_inputs(
     imgs: Sequence[nib.Nifti1Image], n_cpus: int
@@ -133,7 +105,7 @@ def _decompressed_inputs(
     gzipped = {
         i: source
         for i, img in enumerate(imgs)
-        if (source := _gzipped_source(img)) is not None
+        if (source := _gzipped_source(img.dataobj)) is not None
     }
     if not gzipped:
         yield list(imgs)
@@ -159,8 +131,7 @@ def _decompressed_inputs(
             path = Path(tmp) / f"{i}.nii"
             with gzip.open(source, "rb") as src, open(path, "wb") as dst:
                 shutil.copyfileobj(src, dst, 1 << 22)
-            spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
-            new_proxy = ArrayProxy(str(path), spec, order=proxy.order)
+            new_proxy = _read_from(str(path), proxy)
             return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)
 
         out = list(imgs)

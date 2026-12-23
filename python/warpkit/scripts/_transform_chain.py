@@ -18,7 +18,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _read_slice
+from warpkit._dataobj import FrameReader, _read_slice
 from warpkit._warp_formats import _map_to_vectors
 from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
@@ -454,9 +454,11 @@ def build_transform_getter(
                 cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
                 return 1, "map", lambda _i: cached
 
+            frames = FrameReader(t.dataobj)
+
             def get_map_frame(i: int) -> nib.Nifti1Image:
                 # displacement_map_to_field without the work on the header
-                data = np.asarray(_read_slice(t.dataobj, (..., i)))
+                data = frames.read(i)
                 return nib.Nifti1Image(_map_to_vectors(data, t, axis, "itk"), t.affine)
 
             return n, "map", get_map_frame

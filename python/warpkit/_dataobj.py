@@ -1,10 +1,14 @@
 """Typed access to image data, which nibabel leaves partly unannotated."""
 
+import gzip
+from pathlib import Path
+from threading import Lock
 from types import EllipsisType
 from typing import Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
+from nibabel.arrayproxy import ArrayProxy
 
 type _Index = int | slice | EllipsisType
 
@@ -15,6 +19,8 @@ class _Sliceable(Protocol):
     nibabel's own protocol does not say what type its arrays hold.
     """
 
+    @property
+    def shape(self) -> tuple[int, ...]: ...
     def __getitem__(
         self, index: _Index | tuple[_Index, ...], /
     ) -> npt.NDArray[Any]: ...
@@ -24,6 +30,23 @@ class _HasDataType(Protocol):
     """An image or header, whose data type nibabel leaves untyped."""
 
     def get_data_dtype(self) -> np.dtype[Any]: ...
+
+
+class _FileData(Protocol):
+    """The attributes of nibabel's ``ArrayProxy`` used here, which it leaves untyped."""
+
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+    @property
+    def dtype(self) -> np.dtype[Any]: ...
+    @property
+    def offset(self) -> int: ...
+    @property
+    def slope(self) -> float: ...
+    @property
+    def inter(self) -> float: ...
+    @property
+    def order(self) -> str | None: ...
 
 
 def _data_dtype(source: _HasDataType) -> np.dtype[Any]:
@@ -49,6 +72,79 @@ def _read_slice(
         The values, scaled as the header says, in the image's own dtype.
     """
     return dataobj[index]
+
+
+def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:
+    """Return the gzipped file that ``img.dataobj`` reads and its proxy, or None."""
+    if type(dataobj) is not ArrayProxy:
+        return None
+    file_like = dataobj.file_like
+    if not isinstance(file_like, str | Path) or not str(file_like).endswith(".gz"):
+        return None
+    return file_like, dataobj
+
+
+def _read_from(file: str | gzip.GzipFile, proxy: _FileData) -> ArrayProxy:
+    """Return a proxy that reads what ``proxy`` does from another copy of its file."""
+    spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
+    return ArrayProxy(file, spec, order=proxy.order)
+
+
+class FrameReader:
+    """Read the frames of an image, each once and in about their order in the file.
+
+    nibabel reads a ``.nii.gz`` through ``indexed_gzip``, which notes how to
+    resume in the middle of the file. Without that, decompression takes less than
+    half the time, but only goes forward. So this decompresses the file from start
+    to end, and sets aside frames that it passes on the way to the one asked for.
+
+    Any thread may read. While one decompresses, others that need the same file
+    wait.
+
+    Parameters
+    ----------
+    dataobj : numpy.ndarray or nibabel.arrayproxy.ArrayProxy
+        Data of a 3D or 4D image, ``img.dataobj``. A 3D image is one frame. Only
+        gzipped files are treated as described; other data is read directly.
+    """
+
+    def __init__(self, dataobj: _Sliceable) -> None:
+        self._dataobj = dataobj
+        self._source = _gzipped_source(dataobj)
+        self._is_series = len(dataobj.shape) > 3
+        self._n_frames = dataobj.shape[3] if self._is_series else 1
+        self._lock = Lock()
+        self._file: gzip.GzipFile | None = None
+        self._next = 0
+        self._passed: dict[int, npt.NDArray[Any]] = {}
+
+    def read(self, i: int) -> npt.NDArray[Any]:
+        """Return frame ``i``, as :func:`_read_slice` does.
+
+        Asking for a frame again works, but decompresses the file up to there once
+        more.
+        """
+        if self._source is None:
+            return self._frame(self._dataobj, i)
+        with self._lock:
+            if i in self._passed:
+                return self._passed.pop(i)
+            if self._file is None:
+                path, proxy = self._source
+                self._file = gzip.GzipFile(path, "rb")
+                self._dataobj = _read_from(self._file, proxy)
+            while self._next < i:
+                self._passed[self._next] = self._frame(self._dataobj, self._next)
+                self._next += 1
+            frame = self._frame(self._dataobj, i)
+            self._next = max(self._next, i + 1)
+            if self._next == self._n_frames:
+                self._file.close()
+                self._file = None
+            return frame
+
+    def _frame(self, dataobj: _Sliceable, i: int) -> npt.NDArray[Any]:
+        return np.asarray(_read_slice(dataobj, (..., i) if self._is_series else ...))
 
 
 def _zero_non_finite(data: npt.NDArray[Any]) -> npt.NDArray[Any]:
