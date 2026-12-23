@@ -322,8 +322,12 @@ def _all_frames(chain: list[Step], margin: float) -> tuple[np.ndarray, np.ndarra
     return np.stack([p for p, _ in traces]), np.stack([g for _, g in traces])
 
 
-def _recorded_voxels(seed: int, good: np.ndarray) -> np.ndarray:
-    """Indices into the points of all frames: the same number from each frame."""
+def _choose_voxels(seed: int, good: np.ndarray) -> np.ndarray:
+    """Indices into the points of all frames: the same number from each frame.
+
+    These are recorded too. Rounding, which is not the same on every platform,
+    decides whether a point on the margin is good, and that changes the choice.
+    """
     rng = np.random.RandomState(seed)
     return np.concatenate(
         [
@@ -367,9 +371,8 @@ def test_chain_samples_where_numpy_says(seed, formats, tmp_path):
     assert np.abs(ours - expected)[good].max() < 1e-3
 
     if formats in FORMATS:
-        good = _all_frames(chain, MARGIN[formats])[1]
-        voxels = _recorded_voxels(seed, good)
         with np.load(RECORDED) as recorded:
+            voxels = recorded[f"{seed} {formats} voxels"]
             theirs = recorded[f"{seed} {formats}"]
         found = ours.reshape(-1, 3)[voxels]
         assert np.abs(found - theirs).max() < TOLERANCE[formats]
@@ -389,8 +392,8 @@ def test_tool_samples_where_numpy_says(seed, fmt, needs, tmp_path):
     theirs = _tool_points(chain, fmt, tmp_path)
     expected, good = _all_frames(chain, MARGIN[fmt])
     assert np.abs(theirs - expected)[good].max() < TOLERANCE[fmt]
-    voxels = _recorded_voxels(seed, good)
     with np.load(RECORDED) as recorded:
+        voxels = recorded[f"{seed} {fmt} voxels"]
         assert_allclose(
             theirs.reshape(-1, 3)[voxels], recorded[f"{seed} {fmt}"], atol=2e-3
         )
@@ -615,7 +618,8 @@ def _record() -> dict[str, Any]:
             good = _all_frames(chain, MARGIN[fmt])[1]
             with tempfile.TemporaryDirectory() as folder:
                 points = _tool_points(chain, fmt, Path(folder)).reshape(-1, 3)
-            voxels = _recorded_voxels(seed, good)
+            voxels = _choose_voxels(seed, good)
+            table[f"{seed} {fmt} voxels"] = voxels.astype(np.int32)
             table[f"{seed} {fmt}"] = points[voxels].astype(np.float32)
     return table
 
