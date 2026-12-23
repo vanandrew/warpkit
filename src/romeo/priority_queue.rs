@@ -115,4 +115,10 @@ mod tests {
         assert!(q.is_empty());
         assert_eq!(q.min_bin(), 5);
     }
+
+    #[test]
+    fn item_counts_past_u32_are_an_error() {
+        assert!(check_item_count(u32::MAX as usize).is_ok());
+        assert!(check_item_count(u32::MAX as usize + 1).is_err());
+    }
 }

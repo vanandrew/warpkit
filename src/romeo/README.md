@@ -21,7 +21,7 @@ The port deliberately omits anything warpkit doesn't exercise:
 - `temporal_uncertain_unwrapping`
 - flags 5–6 (`magweight`, `magweight2`)
 
-A couple of small behavior choices worth knowing:
+Behavior choices worth knowing, including where results differ from ROMEO.jl:
 
 - `phase_linearity_triplet` adopts the post-v1.0.0 ROMEO master NaN guard
   (triplet collapses to `0.5` rather than propagating NaN).
