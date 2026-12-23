@@ -39,19 +39,7 @@ jobs:
         id: filter
         env:
           EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "packaging=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # The PR checkout is a merge commit; its first parent is the base.
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          echo "$changed"
-          if echo "$changed" | grep -qE '^(Dockerfile|\.dockerignore|packaging/|pyproject\.toml|uv\.lock|Cargo\.(toml|lock)|\.cargo/|build_backend/|\.github/workflows/build\.yml)'; then
-            echo "packaging=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "packaging=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: .github/scripts/packaging-changed.sh
   lint:
     name: Lint and type-check
     if: github.event.action != 'closed'
@@ -97,7 +85,7 @@ jobs:
   wheels-build:
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
         # Pull requests build the oldest and newest CPython (GIL and
         # free-threaded). Pushes to main, releases and manual runs build every
         # version, so the full matrix is still checked before anything ships.
@@ -107,13 +95,7 @@ jobs:
           || '[{"version":"3.12","glob":"cp312*"},{"version":"3.13","glob":"cp313*"},{"version":"3.14","glob":"cp314-*"},{"version":"3.14t","glob":"cp314t*"},{"version":"3.15","glob":"cp315-*"},{"version":"3.15t","glob":"cp315t*"}]') }}
     name: Python ${{ matrix.python-versions.version }} wheel on ${{ matrix.os }}
     if: github.event.action != 'closed'
-    # Temporary: GitHub is short of macOS runners. While the repository variable
-    # MACOS_RUNNER is set, macOS jobs go to the self-hosted runners with that
-    # label; delete the variable to go back to macos-latest. Forks and releases
-    # always use GitHub's runners.
-    runs-on: >-
-      ${{ matrix.os == 'macos-latest' && !github.event.pull_request.head.repo.fork && github.event_name != 'release' && vars.MACOS_RUNNER
-      || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -194,38 +176,75 @@ jobs:
           name: binaries-${{ matrix.target }}
           path: packaging/pyinstaller/dist/warpkit-*-${{ matrix.target }}.zip
           if-no-files-found: error
-  binaries-build-macos:
-    name: PyInstaller bundle (macos-arm64)
-    needs: changes
-    if: needs.changes.outputs.packaging == 'true'
-    # see wheels-build
-    runs-on: >-
-      ${{ !github.event.pull_request.head.repo.fork && github.event_name != 'release' && vars.MACOS_RUNNER
-      || 'macos-latest' }}
+  macos-build:
+    # Everything for macOS in one job. GitHub is often short of macOS runners
+    # and drops jobs that wait too long for one, so ask for a single runner, and
+    # right away: this job checks for packaging changes itself rather than
+    # waiting for `changes`.
+    name: macOS wheels and PyInstaller bundle
+    if: github.event.action != 'closed'
+    runs-on: macos-latest
     env:
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # the same versions as in wheels-build
+      PYTHON_VERSIONS: >-
+        ${{ github.event_name == 'pull_request'
+        && '3.12 3.15 3.15t'
+        || '3.12 3.13 3.14 3.14t 3.15 3.15t' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
+      - name: Check for packaging changes
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: .github/scripts/packaging-changed.sh
+      - name: Select wheels
+        # 3.14t -> cp314t-*
+        run: |
+          build=""
+          for version in $PYTHON_VERSIONS; do build="$build cp${version/./}-*"; done
+          echo "CIBW_BUILD=${build# }" >> "$GITHUB_ENV"
+      - name: Build wheels
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: Set up Python
-        run: uv python install 3.12
-      - name: Build extension + install dev deps
-        run: uv sync --group dev -v
-      - name: Install PyInstaller
-        run: uv pip install --python .venv/bin/python pyinstaller
+      - name: Test wheels
+        run: |
+          for version in $PYTHON_VERSIONS; do
+            echo "::group::Python $version"
+            # cp314-cp314t for 3.14t, which cp314-* would not tell from 3.14
+            abi="cp${version/./}"
+            uv python install "$version"
+            uv venv --clear --python "$version" .venv-test
+            uv pip install --python .venv-test/bin/python ./wheelhouse/*-"${abi%t}-$abi"-*.whl pytest pybids
+            uv run --no-project --python .venv-test/bin/python pytest --import-mode=append
+            echo "::endgroup::"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: wheel-macos-latest
+          path: ./wheelhouse/*.whl
+          if-no-files-found: error
       - name: Build bundle
-        run: .venv/bin/python packaging/pyinstaller/build_bundle.py --target macos-arm64
+        if: steps.filter.outputs.packaging == 'true'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          uv python install 3.12
+          uv sync --python 3.12 --group dev -v
+          uv pip install --python .venv/bin/python pyinstaller
+          .venv/bin/python packaging/pyinstaller/build_bundle.py --target macos-arm64
       - name: Smoke test (--version per binary)
+        if: steps.filter.outputs.packaging == 'true'
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
           for bin in "$BUNDLE"wk-*; do
             "$bin" --version
           done
       - name: Smoke test (wk-unwrap-phase end-to-end)
+        if: steps.filter.outputs.packaging == 'true'
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
           mkdir -p smoke-out
@@ -236,6 +255,7 @@ jobs:
             --out-prefix smoke-out/unwrap
           ls smoke-out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: steps.filter.outputs.packaging == 'true'
         with:
           name: binaries-macos-arm64
           path: packaging/pyinstaller/dist/warpkit-*-macos-arm64.zip
@@ -243,7 +263,7 @@ jobs:
   binaries-publish:
     name: Attach binaries to release
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [binaries-build-linux, binaries-build-macos]
+    needs: [binaries-build-linux, macos-build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -331,7 +351,7 @@ jobs:
   py-publish:
     name: Publish to PyPI
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [wheels-build, sdist-build]
+    needs: [wheels-build, macos-build, sdist-build]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -455,7 +475,7 @@ jobs:
     # Packaging jobs are skipped on PRs that don't touch packaging files, so
     # `skipped` is accepted; any failure or cancellation fails the gate. If
     # `changes` itself fails, it reports `failure` here.
-    needs: [changes, lint, wheels-build, binaries-build-linux, binaries-build-macos, sdist-build, min-deps, docker-build]
+    needs: [changes, lint, wheels-build, macos-build, binaries-build-linux, sdist-build, min-deps, docker-build]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any needed job failed or was cancelled
