@@ -17,6 +17,7 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit._fieldmaps import _warn_long_readout
 from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
@@ -165,6 +166,8 @@ def convert_fieldmap(
             "(fieldmap); both --from and --to are on the mm side. Use "
             "convert_warp instead."
         )
+
+    _warn_long_readout(total_readout_time)
 
     # _warp_io.read_input_frames knows about map/field only; remap "fieldmap"
     # to "map" since on disk a Hz field map is shaped like a 1-channel map.

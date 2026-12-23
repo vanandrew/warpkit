@@ -15,7 +15,6 @@ from os import PathLike
 
 import nibabel as nib
 
-from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DEBUG_STAGES, DebugOptions
 from warpkit.distortion import medic as _medic_distortion
@@ -31,7 +30,12 @@ from ._cli import (
     debug_from_args,
     start_logging,
 )
-from ._metadata import ensure_images, log_inputs, resolve_acquisition, trim_noise_frames
+from ._metadata import (
+    ensure_images,
+    frames_without_noise,
+    log_inputs,
+    resolve_acquisition,
+)
 from ._outputs import MedicResult, write_medic_outputs
 
 logger = logging.getLogger(__name__)
@@ -145,13 +149,8 @@ def medic(
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
 
-    if noise_frames > 0:
-        logger.info(
-            "Leaving out the last %s of each file", count_of(noise_frames, "frames")
-        )
-    mag_data = trim_noise_frames(mag_data, noise_frames)
-    phase_data = trim_noise_frames(phase_data, noise_frames)
-    log_inputs(phase_data)
+    frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
+    log_inputs(phase_data, frames)
 
     fmaps_native, dmaps, fmaps = _medic_distortion(
         phase_data,
@@ -159,6 +158,7 @@ def medic(
         tes_ms,
         trt,
         ped,
+        frames=frames,
         n_cpus=n_cpus,
         debug=DebugOptions.resolve(debug, skip=DEBUG_STAGES),
         phase_in_radians=phase_in_radians,

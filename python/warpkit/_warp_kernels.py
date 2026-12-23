@@ -181,6 +181,7 @@ def _invert_maps(
         nib.Nifti1Image(new_data, maps_ras.affine, maps_ras.header),
         from_canonical,
     )
+    _store_as_float(inv_displacement_maps)
 
     # return inverted maps
     return inv_displacement_maps
@@ -587,6 +588,7 @@ def compute_jacobian_determinant(
         ),
         from_canonical,
     )
+    _store_as_float(jacobian_determinant_image)
 
     # return jacobian determinant
     return jacobian_determinant_image

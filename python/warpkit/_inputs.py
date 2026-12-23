@@ -52,6 +52,32 @@ def _same_affine(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
     return np.allclose(a.affine, b.affine, rtol=1e-3, atol=1e-3)
 
 
+def _check_echo_times(tes: Sequence[float] | npt.NDArray[np.floating[Any]]) -> None:
+    """Raise a :class:`ValueError` unless there are two or more echo times, all different."""
+    if len(tes) < 2:
+        raise ValueError(f"at least two echoes are needed; got {len(tes)}")
+    if len(np.unique(tes)) < len(tes):
+        listed = ", ".join(f"{te:g}" for te in tes)
+        raise ValueError(f"every echo must have its own echo time; got {listed} ms")
+
+
+def _check_frames(frames: Sequence[int] | None, img: nib.Nifti1Image) -> None:
+    """Raise a :class:`ValueError` if ``frames`` is empty or not all in ``img``.
+
+    None stands for every frame. A 3D image has one frame.
+    """
+    if frames is None:
+        return
+    if len(frames) == 0:
+        raise ValueError("frames is empty; give at least one, or None for all")
+    n_frames = img.shape[3] if img.ndim > 3 else 1
+    outside = [int(f) for f in frames if not -n_frames <= f < n_frames]
+    if outside:
+        raise ValueError(
+            f"frames {outside} are out of range; the images have {n_frames} frame(s)"
+        )
+
+
 def _select_frames(
     imgs: list[nib.Nifti1Image], frames: list[int] | None
 ) -> list[nib.Nifti1Image]:

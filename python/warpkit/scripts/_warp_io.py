@@ -208,7 +208,9 @@ def bundle_frames_to_3d_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image
     data = np.stack([f.get_fdata() for f in frames], axis=-1).astype(np.float32)
     header = frames[0].header.copy()
     header.set_intent("none", (), "")
-    return nib.Nifti1Image(data, frames[0].affine, header)
+    out = nib.Nifti1Image(data, frames[0].affine, header)
+    _store_as_float(out)
+    return out
 
 
 def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Image:
@@ -251,8 +253,8 @@ def write_output(
     bundled into one series (see :func:`bundle_frames_to_3d_series` and
     :func:`bundle_frames_to_field_series`). If the number of output paths
     equals the number of frames, frame ``i`` is written to ``out_paths[i]``;
-    per-frame map outputs have their header intent code set to none. Fields are
-    always saved as floating point.
+    per-frame map outputs have their header intent code set to none. Everything
+    is saved as floating point.
 
     Parameters
     ----------
@@ -291,7 +293,7 @@ def write_output(
             else:
                 # a copy: the frame may be the caller's own image
                 img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
-                _store_as_float(img)
+            _store_as_float(img)
             img.to_filename(str(path))
     else:
         raise ValueError(

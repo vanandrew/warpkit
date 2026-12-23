@@ -9,7 +9,7 @@ Provides helpers to:
 * resolve those acquisition parameters from either sidecars or direct
   arguments (the "``--metadata`` or direct arguments, not both" rule shared
   by ``wk-medic``, ``wk-unwrap-phase`` and ``wk-compute-fieldmap``),
-* drop trailing noise frames from 4D images,
+* leave out trailing noise frames,
 * log what is about to be processed.
 
 Validation errors are raised as :class:`ValueError`.
@@ -30,7 +30,6 @@ import nibabel as nib
 
 from warpkit import __version__
 from warpkit._core import thread_count
-from warpkit._dataobj import _read_slice
 from warpkit._fieldmaps import _validate_acquisition
 from warpkit._progress import count_of
 
@@ -77,15 +76,22 @@ def ensure_images(
     return [ensure_image(x) for x in xs]
 
 
-def log_inputs(echoes: Sequence[nib.Nifti1Image]) -> None:
+def log_inputs(
+    echoes: Sequence[nib.Nifti1Image], frames: Sequence[int] | None = None
+) -> None:
     """Log the warpkit version and the size of the input.
 
     Parameters
     ----------
     echoes : Sequence[nibabel.Nifti1Image]
         One 3D or 4D image per echo.
+    frames : Sequence[int] or None, optional
+        Indices of the frames to be processed. None stands for all.
     """
-    n_frames = echoes[0].shape[3] if echoes and echoes[0].ndim > 3 else 1
+    if frames is not None:
+        n_frames = len(frames)
+    else:
+        n_frames = echoes[0].shape[3] if echoes and echoes[0].ndim > 3 else 1
     logger.info(
         "warpkit %s | %d %s, %s, %s",
         __version__,
@@ -258,23 +264,26 @@ def resolve_acquisition(
     return list(tes or []), total_readout_time, phase_encoding_direction
 
 
-def trim_noise_frames(images: list[nib.Nifti1Image], n: int) -> list[nib.Nifti1Image]:
-    """Drop the last ``n`` frames from each 4D image.
+def frames_without_noise(images: Sequence[nib.Nifti1Image], n: int) -> list[int] | None:
+    """Return the indices of all but the last ``n`` frames.
+
+    Pass them on as ``frames``, so that each frame is only read when its turn
+    comes. Cutting the images instead would hold whole series in memory, as
+    float64 where the file has a scale factor.
 
     Parameters
     ----------
-    images : list[nibabel.Nifti1Image]
-        Images to trim. When ``n`` is greater than 0, each must be 4D with
-        more than ``n`` frames.
+    images : Sequence[nibabel.Nifti1Image]
+        Images with the same number of frames. When ``n`` is greater than 0,
+        each must be 4D with more than ``n`` frames.
     n : int
-        Number of trailing frames to drop (for example noise frames). Must be
-        non-negative.
+        Number of trailing frames to leave out (for example noise frames). Must
+        be non-negative.
 
     Returns
     -------
-    list[nibabel.Nifti1Image]
-        The input list itself when ``n`` is 0; otherwise new images holding
-        all but the last ``n`` frames, with the original affines and headers.
+    list[int] or None
+        Indices of the frames to keep, or None, for all, when ``n`` is 0.
 
     Raises
     ------
@@ -282,11 +291,8 @@ def trim_noise_frames(images: list[nib.Nifti1Image], n: int) -> list[nib.Nifti1I
         If ``n`` is negative, or if ``n`` is greater than 0 and any image is
         not 4D or has ``n`` or fewer frames.
     """
-    # The 4D / frame-count checks guard ``[..., :-n]``, which would otherwise
-    # chop the Z axis of a 3D volume or yield an empty series that crashes
-    # downstream consumers.
     if n == 0:
-        return images
+        return None
     if n < 0:
         raise ValueError(f"noise_frames must be non-negative; got {n}.")
     for idx, img in enumerate(images):
@@ -301,9 +307,5 @@ def trim_noise_frames(images: list[nib.Nifti1Image], n: int) -> list[nib.Nifti1I
                 f"noise_frames={n} would leave 0 frames in image #{idx} "
                 f"(has {n_frames} frame(s))."
             )
-    return [
-        nib.Nifti1Image(
-            _read_slice(img.dataobj, (..., slice(-n))), img.affine, img.header
-        )
-        for img in images
-    ]
+    logger.info("Leaving out the last %s of each file", count_of(n, "frames"))
+    return list(range(images[0].shape[-1] - n))

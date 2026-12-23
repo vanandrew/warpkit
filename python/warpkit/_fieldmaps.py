@@ -4,6 +4,7 @@ Includes the last step of MEDIC, which turns native-space field maps into
 displacement maps and undistorted-space field maps.
 """
 
+import logging
 from typing import Any
 
 import nibabel as nib
@@ -12,9 +13,11 @@ import numpy.typing as npt
 from nibabel.arrayproxy import ArrayLike
 
 from ._dataobj import _read_slice
-from ._warp_formats import AXIS_MAP, PE_DIRECTIONS
+from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _store_as_float
 from ._warp_kernels import _invert_maps
 from .concurrency import limits_cpus
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_acquisition(
@@ -43,6 +46,20 @@ def _validate_acquisition(
         raise ValueError(
             "total readout time must be a positive number of seconds; "
             f"got {total_readout_time!r}"
+        )
+
+
+def _warn_long_readout(total_readout_time: float) -> None:
+    """Log a warning if a total readout time looks like milliseconds.
+
+    EPI readouts take 10 to 200 ms. A time over 1 s is not an error, because it
+    cancels out where the same one is used in both directions.
+    """
+    if total_readout_time > 1:
+        logger.warning(
+            "the total readout time is %g seconds, which is unusually long. "
+            "Did you forget to convert it from ms?",
+            total_readout_time,
         )
 
 
@@ -112,7 +129,9 @@ def field_maps_to_displacement_maps(
 
     new_data = data * total_readout_time * voxel_size
 
-    return nib.Nifti1Image(new_data, field_maps.affine, field_maps.header)
+    result = nib.Nifti1Image(new_data, field_maps.affine, field_maps.header)
+    _store_as_float(result)
+    return result
 
 
 def displacement_maps_to_field_maps(
@@ -152,7 +171,11 @@ def displacement_maps_to_field_maps(
     if flip_sign:
         new_data *= -1
 
-    return nib.Nifti1Image(new_data, displacement_maps.affine, displacement_maps.header)
+    result = nib.Nifti1Image(
+        new_data, displacement_maps.affine, displacement_maps.header
+    )
+    _store_as_float(result)
+    return result
 
 
 # count, means, centered sums of squares and cross-products of two field maps

@@ -492,6 +492,7 @@ def displacement_field_to_map(
     map_header = field_ras.header.copy()
     map_header.set_intent("none", (), "")
     map_ras = nib.Nifti1Image(map_data, field_ras.affine, map_header)
+    _store_as_float(map_ras)
     return _reorient(map_ras, from_canonical)
 
 

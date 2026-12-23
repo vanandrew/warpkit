@@ -49,3 +49,16 @@ def _read_slice(
         The values, scaled as the header says, in the image's own dtype.
     """
     return dataobj[index]
+
+
+def _zero_non_finite(data: npt.NDArray[Any]) -> npt.NDArray[Any]:
+    """Return ``data`` with NaN and infinite values set to 0.
+
+    ``data`` is not modified, and is returned as it is if all of it is finite.
+    """
+    finite = np.isfinite(data)
+    if finite.all():
+        return data
+    data = data.copy()
+    data[~finite] = 0
+    return data

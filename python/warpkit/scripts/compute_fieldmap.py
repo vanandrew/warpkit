@@ -15,6 +15,7 @@ from os import PathLike
 
 import nibabel as nib
 
+from warpkit._fieldmaps import _warn_long_readout
 from warpkit.concurrency import limits_cpus
 from warpkit.unwrap import compute_field_maps
 from warpkit.utilities import reconstruct_displacement_and_field_maps
@@ -125,6 +126,7 @@ def compute_fieldmap(
         require_trt_pe=True,
     )
     assert trt is not None and ped is not None
+    _warn_long_readout(trt)
 
     if len(tes_ms) != len(unwrapped) or len(tes_ms) != len(magnitude):
         raise ValueError(

@@ -11,8 +11,13 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._fieldmaps import _validate_acquisition
-from warpkit._inputs import _require_affines, _same_affine
+from warpkit._fieldmaps import _validate_acquisition, _warn_long_readout
+from warpkit._inputs import (
+    _check_echo_times,
+    _check_frames,
+    _require_affines,
+    _same_affine,
+)
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
@@ -112,8 +117,11 @@ def medic(
         ``warpkit.utilities.PE_DIRECTIONS``, if ``total_readout_time`` is not
         positive, if any input image has no affine, if ``phase`` and ``mag``
         have different lengths, if the affines or shapes differ between
-        echoes, or if ``phase_in_radians`` is True but the phase spans more
-        than 2*pi. All but the last are checked before any processing.
+        echoes, if there are fewer than two echoes or two with the same echo
+        time, if ``frames`` is empty or out of range, if the phase of the first
+        requested frame has no finite values, or if ``phase_in_radians`` is
+        True but the phase spans more than 2*pi. All but the last two are
+        checked before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.
@@ -135,6 +143,8 @@ def medic(
     """
     # reject bad acquisition parameters before the (slow) unwrapping
     _validate_acquisition(phase_encoding_direction, total_readout_time)
+    _warn_long_readout(total_readout_time)
+    _check_echo_times(tes)
 
     # make sure affines/shapes are all correct
     _require_affines((*phase, *mag))
@@ -149,6 +159,8 @@ def medic(
                 raise ValueError(
                     f"Affines and shapes must match; echoes {i} and {j} differ"
                 )
+
+    _check_frames(frames, phase[0])
 
     # unwrap phase and compute field maps
     try:

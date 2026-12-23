@@ -17,7 +17,6 @@ from pathlib import Path
 
 import nibabel as nib
 
-from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_phases
@@ -32,7 +31,12 @@ from ._cli import (
     debug_from_args,
     start_logging,
 )
-from ._metadata import ensure_images, log_inputs, resolve_acquisition, trim_noise_frames
+from ._metadata import (
+    ensure_images,
+    frames_without_noise,
+    log_inputs,
+    resolve_acquisition,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,18 +164,14 @@ def unwrap_phase(
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
 
-    if noise_frames > 0:
-        logger.info(
-            "Leaving out the last %s of each file", count_of(noise_frames, "frames")
-        )
-    mag_data = trim_noise_frames(mag_data, noise_frames)
-    phase_data = trim_noise_frames(phase_data, noise_frames)
-    log_inputs(phase_data)
+    frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
+    log_inputs(phase_data, frames)
 
     unwrapped_imgs, masks_img = unwrap_phases(
         phase_data,
         mag_data,
         list(tes_ms),
+        frames=frames,
         n_cpus=n_cpus,
         debug=debug,
         phase_in_radians=phase_in_radians,

@@ -700,7 +700,7 @@ def test_unwrap_phase_metadata_missing_echotime(argv, capsys, tmp_path):
 
 def test_medic_noiseframes_consumes_all_frames(argv, capsys, tmp_path):
     """``-f`` >= n_frames now raises a clean parser error in medic too: the
-    check moved into ``trim_noise_frames`` so every caller is protected from
+    check is in ``frames_without_noise`` so every caller is protected from
     silently producing an empty 4D series."""
     mag = _write_nifti(tmp_path / "m.nii", (4, 4, 4, 5))
     phase = _write_nifti(tmp_path / "p.nii", (4, 4, 4, 5))
