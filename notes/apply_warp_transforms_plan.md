@@ -70,7 +70,8 @@ branch.
    per voxel. Applies to the image only; displacement fields stay linearly
    interpolated.
 3. **Streaming.** Write frames as they finish and stop caching every converted
-   field. Today 10,000 frames at 110x110x72 need about 70 GB.
+   field. Before this, 10,000 frames at 110x110x72 needed about 70 GB, and each
+   frame of a compressed or scaled map series read the whole series again.
    Interpolated images must then be saved as float32: a scale factor needs the
    whole series, and today the output takes the reference's data type, so an
    8-bit mask as `--reference` leaves BOLD with 256 levels.

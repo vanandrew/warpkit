@@ -30,6 +30,7 @@ from warpkit.utilities import (
 
 from . import epilog
 from ._cli import add_version_arg
+from ._frame_writer import FrameWriter
 from ._metadata import ensure_image, ensure_images
 
 
@@ -52,7 +53,7 @@ class ApplyWarpResult:
 
 
 def _build_transform_getter(
-    transforms: list[nib.Nifti1Image],
+    sources: Sequence[PathLike[str] | str | nib.Nifti1Image],
     transform_type: str,
     phase_encoding_axis: str | None,
     in_format: str,
@@ -61,9 +62,9 @@ def _build_transform_getter(
 
     Parameters
     ----------
-    transforms : list[nib.Nifti1Image]
-        Loaded transform images. More than one image is a per-frame series of
-        4D ``(X, Y, Z, 3)`` displacement fields.
+    sources : Sequence[PathLike[str] or str or nib.Nifti1Image]
+        Transforms, as file paths or loaded images. More than one is a per-frame
+        series of 4D ``(X, Y, Z, 3)`` displacement fields.
     transform_type : str
         ``"map"`` for a 1-channel displacement map or ``"field"`` for a
         3-channel displacement field.
@@ -95,9 +96,9 @@ def _build_transform_getter(
         missing for a map; or if a map is not 3D/4D or a field is not
         ``(X, Y, Z, 3)`` or ``(X, Y, Z, T, 3)``.
     """
-    # Single-frame transforms are converted to ITK once, up front. A
-    # multi-file field series is converted lazily and cached per file; a 4D
-    # map series and a 5D field series are converted on every call.
+    transforms = ensure_images(sources)
+    # Single-frame transforms are converted to ITK once, up front. The frames of
+    # a series are read and converted on each call, so only one is in memory.
     if len(transforms) > 1:
         if transform_type != "field":
             raise ValueError(
@@ -111,14 +112,14 @@ def _build_transform_getter(
                     "when transform is a series, each file must be a 4D "
                     f"3-channel field (X,Y,Z,3); got shape {t.shape}"
                 )
-        cache: list[nib.Nifti1Image | None] = [None] * len(transforms)
 
         def get_series(i: int) -> nib.Nifti1Image:
-            entry = cache[i]
-            if entry is None:
-                entry = convert_warp(transforms[i], in_type=in_format, out_type="itk")
-                cache[i] = entry
-            return entry
+            # Load the file again rather than reading through transforms[i],
+            # which would keep hold of its data and, for a compressed file, of
+            # a buffer of several MB.
+            t = ensure_image(sources[i])
+            frame_img = nib.Nifti1Image(np.asarray(t.dataobj), t.affine, t.header)
+            return convert_warp(frame_img, in_type=in_format, out_type="itk")
 
         return len(transforms), "field", get_series
 
@@ -188,7 +189,9 @@ def apply_warp(
 
     A 3D input is resampled once. A 4D input is resampled frame by frame:
     with an N-frame transform, input frame i uses transform frame i; a
-    single-frame transform is applied to every input frame.
+    single-frame transform is applied to every input frame. Frames are read,
+    resampled and written one at a time, so memory use does not grow with the
+    length of a series given as files.
 
     Parameters
     ----------
@@ -201,7 +204,9 @@ def apply_warp(
         or 5D ``(X, Y, Z, T, 3)`` for a series). Several transforms form a
         per-frame series and must each be a 4D ``(X, Y, Z, 3)`` field.
     output : PathLike[str] or str
-        Path of the output NIfTI.
+        Path of the output NIfTI. It is written under a temporary name in the
+        same folder and put in place when complete. Saved as float32, except for
+        integer labels resampled with ``"nearest"``.
     transform_type : str
         ``"map"`` for 1-channel displacement maps (mm) along
         ``phase_encoding_axis``, or ``"field"`` for 3-channel displacement
@@ -256,7 +261,6 @@ def apply_warp(
         )
 
     input_img = ensure_image(input)
-    transforms = ensure_images(transform)
 
     reference_img: nib.Nifti1Image
     if reference is not None:
@@ -271,7 +275,7 @@ def apply_warp(
         )
 
     n_transform, post_transform_type, get_transform = _build_transform_getter(
-        transforms,
+        transform,
         transform_type=transform_type,
         phase_encoding_axis=phase_encoding_axis,
         in_format=format,
@@ -303,36 +307,45 @@ def apply_warp(
         f"(type={post_transform_type}); interpolation: {interpolation}"
     )
 
-    if n_input == 1:
-        out_img = resample_image(
-            reference_img, input_img, get_transform(0), interpolation
-        )
-    else:
-        out_frames = []
+    is_series = input_img.ndim == 4
+    # "nearest" keeps integer labels as they are. Anything else is saved as
+    # float32: the reference's data type may be too coarse, and scaling to an
+    # integer type would need the range of the whole series.
+    in_dtype = np.asarray(input_img.dataobj[(slice(1),) * input_img.ndim]).dtype
+    keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
+    header = cast(nib.Nifti1Header, reference_img.header).copy()
+    zoom_t = None
+    if is_series:
+        in_header = cast(nib.Nifti1Header, input_img.header)
+        zoom_t = float(np.asarray(in_header.get_zooms())[3])
+        header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
+
+    writer = FrameWriter(
+        Path(str(output)).resolve(),
+        (*reference_img.shape[:3], n_input) if is_series else reference_img.shape[:3],
+        np.asarray(reference_img.affine),
+        header,
+        in_dtype if keep_integers else np.float32,
+        zoom_t=zoom_t,
+    )
+    print(f"Saving resampled image to {writer.path}...")
+    with writer:
         for i in range(n_input):
-            frame_data = np.asarray(input_img.dataobj[..., i])
-            frame_img = nib.Nifti1Image(frame_data, input_img.affine, input_img.header)
-            t_idx = i if n_transform > 1 else 0
-            resampled = resample_image(
-                reference_img, frame_img, get_transform(t_idx), interpolation
+            data = input_img.dataobj[..., i] if is_series else input_img.dataobj
+            frame_img = nib.Nifti1Image(
+                np.asarray(data), input_img.affine, input_img.header
             )
-            out_frames.append(np.asarray(resampled.dataobj))
+            resampled = resample_image(
+                reference_img,
+                frame_img,
+                get_transform(i if n_transform > 1 else 0),
+                interpolation,
+            )
+            writer.write(np.asarray(resampled.dataobj))
             if (i + 1) % 10 == 0 or (i + 1) == n_input:
                 print(f"  resampled frame {i + 1}/{n_input}")
-        out_data = np.stack(out_frames, axis=-1)
-        # integers only come from integer labels resampled with "nearest"
-        keep_integers = np.issubdtype(out_data.dtype, np.integer)
-        if not keep_integers:
-            out_data = out_data.astype(np.float32)
-        out_img = nib.Nifti1Image(out_data, reference_img.affine, reference_img.header)
-        if keep_integers:
-            out_img.set_data_dtype(out_data.dtype)
-
-    output_path = Path(str(output)).resolve()
-    print(f"Saving resampled image to {output_path}...")
-    out_img.to_filename(str(output_path))
     print("Done.")
-    return ApplyWarpResult(output=output_path)
+    return ApplyWarpResult(output=writer.path)
 
 
 def main():

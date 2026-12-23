@@ -951,6 +951,15 @@ def displacement_map_to_field(
     axis_code = AXIS_MAP[axis]
     displacement_map = cast(nib.Nifti1Image, displacement_map)
 
+    # select the frame before anything else: reorienting a 4D image reads all of
+    # it, which made converting a series frame by frame quadratic in its length
+    if displacement_map.ndim == 4:
+        displacement_map = nib.Nifti1Image(
+            np.asarray(displacement_map.dataobj[..., frame]),
+            displacement_map.affine,
+            displacement_map.header,
+        )
+
     # Build the field along the grid's own axes, in RAS order: the scalar goes in
     # the channel its voxel axis maps to, negated from the map's content-shift
     # convention to the field's sampling convention (_MAP_FIELD_SIGN).
@@ -962,11 +971,7 @@ def displacement_map_to_field(
     reorient_sign = float(to_canonical_arr[axis_code, 1])
     map_field_sign = _MAP_FIELD_SIGN
 
-    # frame-select (spatial reorientation leaves the trailing frame axis intact)
-    if len(displacement_map_ras.shape) == 4:
-        data = np.asarray(displacement_map_ras.dataobj[..., frame])
-    else:  # otherwise just get the data
-        data = displacement_map_ras.get_fdata()
+    data = np.asarray(displacement_map_ras.dataobj)
 
     # create a new array to hold the displacement field (built in RAS)
     new_data = np.zeros((*data.shape, 3), dtype=np.float32)
@@ -1357,7 +1362,8 @@ def resample_image(
     nibabel.Nifti1Image
         Resampled image on the grid of ``reference_image``. With
         ``"nearest"``, an unscaled integer ``input_image`` gives an image of the
-        same integer type, so labels are saved exactly.
+        same integer type, so labels are saved exactly. Otherwise it saves as
+        floating point.
 
     Raises
     ------
@@ -1442,6 +1448,8 @@ def resample_image(
             out.astype(in_dtype), resampled_image.affine, resampled_image.header
         )
         resampled_image.set_data_dtype(in_dtype)
+    else:
+        _store_as_float(resampled_image)
 
     # return resampled image
     return cast(nib.Nifti1Image, resampled_image)
@@ -1480,22 +1488,22 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
         raise ValueError(f"{label} type {format} not recognized")
 
 
-def _store_field_as_float(field: nib.Nifti1Image) -> None:
-    """Make a displacement field save as floating point, in place.
+def _store_as_float(img: nib.Nifti1Image) -> None:
+    """Make an image save as floating point, in place.
 
-    A field derived from scanner data inherits its header, often with an integer
-    data type. nibabel would then save the vectors as scaled integers, and ITK
-    does not apply the scaling to vector images, so ANTs would read the raw
-    integers as mm.
+    Results take their header from another image, often with an integer data
+    type. nibabel would then save them as scaled integers. That loses precision
+    (an 8-bit header leaves 256 levels), and ITK does not apply the scaling to
+    vector images, so ANTs would read a displacement field's raw integers as mm.
 
     Parameters
     ----------
-    field : nibabel.Nifti1Image
-        Displacement field. Its header is set to float32 unless its data type is
-        already floating point; its data is not touched.
+    img : nibabel.Nifti1Image
+        Image whose header is set to float32, unless its data type is already
+        floating point. Its data is not touched.
     """
-    if not np.issubdtype(field.get_data_dtype(), np.floating):
-        field.set_data_dtype(np.float32)
+    if not np.issubdtype(img.get_data_dtype(), np.floating):
+        img.set_data_dtype(np.float32)
 
 
 def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
@@ -1521,7 +1529,7 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     out = nib.Nifti1Image(data, warp.affine, warp.header)
     # ANTs needs the vector intent; it has no effect on FSL/AFNI
     cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
-    _store_field_as_float(out)
+    _store_as_float(out)
     return out
 
 
