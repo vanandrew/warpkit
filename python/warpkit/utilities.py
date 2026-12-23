@@ -827,7 +827,14 @@ def afni_orientation(affine: npt.NDArray) -> npt.NDArray[np.float64]:
         Row ``q`` is ``(n, f)``: voxel axis ``q`` runs along world (RAS) axis ``n``
         with sign ``f``, as returned by ``io_orientation``.
     """
+    # The grid axes, made perpendicular in turn as the NIfTI library does. That
+    # matters only for a sheared sform. It leaves projections up to 1e-4 alone.
     directions = affine[:3, :3] / np.linalg.norm(affine[:3, :3], axis=0)
+    for axis, earlier in ((1, 0), (2, 0), (2, 1)):
+        projection = directions[:, axis] @ directions[:, earlier]
+        if abs(projection) > 1e-4:
+            directions[:, axis] -= projection * directions[:, earlier]
+            directions[:, axis] /= np.linalg.norm(directions[:, axis])
     handedness = np.linalg.det(directions)
     best, best_score = np.zeros((3, 2)), -np.inf
     for world_axes in itertools.permutations(range(3)):

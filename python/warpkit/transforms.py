@@ -399,8 +399,13 @@ def _itk_euler(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
 
 def _itk_versor(parameters: npt.NDArray, fixed: npt.NDArray) -> _Linear:
     """Rigid transform whose rotation is the vector part of a unit quaternion."""
-    x, y, z = parameters[:3]
-    w = np.sqrt(max(0.0, 1.0 - (x * x + y * y + z * z)))
+    vector = np.asarray(parameters[:3], dtype=np.float64)
+    norm = np.linalg.norm(vector)
+    if norm >= 1 - 1e-10:
+        # too long for a rotation, if only by rounding: ITK shortens it like this
+        vector = vector / (norm + 1e-10 * norm)
+    x, y, z = vector
+    w = np.sqrt(1.0 - (x * x + y * y + z * z))
     rotation = np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],

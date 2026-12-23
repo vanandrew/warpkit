@@ -45,6 +45,9 @@ STORAGES = ("RAS", "LAS", "LPS", "LPI", "RSA", "ASR", "PIL")
 # rotations about x, y and z in degrees. nibabel and AFNI disagree on the axes
 # nearest to the last one.
 TILTS = {"flat": (0, 0, 0), "oblique": (20, 0, 10), "near45": (39, 18, 46)}
+# grid axes that are not perpendicular, as a registration's sform can have. AFNI
+# straightens this one onto other axes than its columns are nearest to.
+SHEAR = np.array([[0.64, 0.0, 0.1], [0.77, 1.0, 0.0], [0.0, -0.1, 1.0]])
 
 LINEAR = [[1.02, 0.03, -0.05], [-0.04, 0.97, 0.06], [0.02, -0.07, 1.01]]
 OFFSET = [2.5, -1.5, 3.0]
@@ -72,6 +75,17 @@ ITK_TRANSFORMS = {
         CENTRE,
     ),
     "translation": ("TranslationTransform_double_3_3", OFFSET, []),
+    # the vector part of a rotation cannot be longer than 1: ITK shortens it
+    "versor-too-long": (
+        "VersorRigid3DTransform_double_3_3",
+        [0.8, 0.8, 0.1, *OFFSET],
+        CENTRE,
+    ),
+    "similarity-too-long": (
+        "Similarity3DTransform_double_3_3",
+        [0.8, 0.8, 0.1, *OFFSET, 1.1],
+        CENTRE,
+    ),
 }
 
 
@@ -88,7 +102,7 @@ def _rotation(degrees) -> np.ndarray:
     return rotation
 
 
-def _grid(storage: str, tilt, shape, zooms) -> nib.Nifti1Image:
+def _grid(storage: str, tilt, shape, zooms, shear=None) -> nib.Nifti1Image:
     """An empty image stored as ``storage`` and tilted, centred near the origin."""
     affine = np.eye(4)
     affine[:3, :3] = 0
@@ -98,16 +112,23 @@ def _grid(storage: str, tilt, shape, zooms) -> nib.Nifti1Image:
             1 if code in "RAS" else -1
         )
     affine[:3, :3] = _rotation(tilt) @ affine[:3, :3]
+    if shear is not None:
+        affine[:3, :3] = shear @ affine[:3, :3]
     affine[:3, 3] = -affine[:3, :3] @ ((np.array(shape) - 1) / 2) + [3, -4, 5]
     img = nib.Nifti1Image(np.zeros(shape, dtype=np.float32), affine)
     img.set_sform(affine, 1)
-    img.set_qform(affine, 1)
+    img.set_qform(affine if shear is None else None, int(shear is None))  # no shear
     return img
 
 
 def _grids(storage: str, tilt: str) -> tuple[nib.Nifti1Image, nib.Nifti1Image]:
     """A moving and a reference grid, stored and tilted differently."""
     other = STORAGES[(STORAGES.index(storage) + 1) % len(STORAGES)]
+    if tilt == "sheared":  # one storage: AFNI would move two apart
+        return (
+            _grid(storage, (0, 0, 0), MOVING_SHAPE, MOVING_ZOOMS, SHEAR),
+            _grid(storage, (0, 0, 0), REFERENCE_SHAPE, REFERENCE_ZOOMS, SHEAR),
+        )
     angles = np.array(TILTS[tilt])
     return (
         _grid(storage, angles, MOVING_SHAPE, MOVING_ZOOMS),
@@ -229,7 +250,7 @@ def _tool_voxel_matrix(
     return matrix
 
 
-GRID_CASES = [(s, t) for t in TILTS for s in STORAGES]
+GRID_CASES = [(s, t) for t in (*TILTS, "sheared") for s in STORAGES]
 CASES = [(tool, s, t) for tool in ("afni", "fsl") for s, t in GRID_CASES] + [
     # scanner coordinates whatever the grid, so one grid covers the other types
     ("affine", "LAS", "flat"),
@@ -578,6 +599,23 @@ def test_near45_grids_are_the_ones_nibabel_and_afni_disagree_on(storage):
     orientation = afni_orientation(affine)
     assert (orientation != nib.orientations.io_orientation(affine)).any()
     assert sorted(orientation[:, 0]) == [0, 1, 2]
+
+
+def test_afni_orientation_of_a_sheared_grid():
+    """The axes ``3dinfo -orient`` gives; the columns are nearest to R, A and S."""
+    affine = np.eye(4)
+    c, s = np.cos(np.deg2rad(50)), np.sin(np.deg2rad(50))
+    affine[:3, :3] = [[c, 0, 0], [s, 1, 0], [0, 0, 1]]
+    codes = nib.orientations.ornt2axcodes(afni_orientation(affine))
+    assert codes == ("A", "L", "S")
+
+
+@pytest.mark.parametrize("kind", ["versor-too-long", "similarity-too-long"])
+def test_too_long_versor_adds_no_scaling(kind, tmp_path):
+    (matrix,) = read_affines(_write(kind, tmp_path), "itk")
+    scale = 1.1 if kind.startswith("similarity") else 1.0
+    linear = matrix[:3, :3] / scale
+    assert_allclose(linear @ linear.T, np.eye(3), atol=1e-9)
 
 
 if __name__ == "__main__":
