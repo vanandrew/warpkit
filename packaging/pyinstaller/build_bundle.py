@@ -24,6 +24,7 @@ SCRIPTS = [
     "wk-compute-fieldmap",
     "wk-apply-warp",
     "wk-convert-warp",
+    "wk-convert-affine",
     "wk-convert-fieldmap",
     "wk-compute-jacobian",
 ]

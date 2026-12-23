@@ -151,6 +151,7 @@ with same-named tools from FSL/ANTs/AFNI/etc.:
 | `wk-compute-fieldmap`  | Stage 2: take stage-1 outputs → native + displacement + undistorted-space field maps. |
 | `wk-apply-warp`        | Resample an image through a displacement map / field (single or per-frame series).   |
 | `wk-convert-warp`      | Convert between maps ↔ fields and between ITK / FSL / ANTs / AFNI; `--invert` warps. |
+| `wk-convert-affine`    | Convert affines between AFNI, FSL and ANTs files; `--invert` them.                    |
 | `wk-convert-fieldmap`  | Convert between mm displacement maps/fields and Hz B0 field maps.                    |
 | `wk-compute-jacobian`  | Per-voxel Jacobian determinant (1 = no change, <1 = compression, >1 = expansion).     |
 
@@ -256,6 +257,41 @@ wk-convert-warp \
   --from map --to field --axis j --to-format ants \
   --output field_{0..14}.nii.gz
 ```
+
+Convert a warp between two grids, such as T1w to MNI, for another tool. `--source`
+is the image the warp is applied to. An FSL warp depends on the grid of that image,
+so leaving it out gives a wrong result (an AFNI warp only if a grid is oblique):
+
+```bash
+wk-convert-warp \
+  --input T1w_to_MNI_ants.nii.gz --from field \
+  --from-format ants --to-format fsl \
+  --source T1w.nii.gz \
+  --output T1w_to_MNI_fsl.nii.gz
+```
+
+`applywarp` takes the warp to be on the grid of its `-r` image. 3dQwarp makes its
+warps larger than the base, so for those give `-r` an image on the warp's own grid.
+
+Convert affines between AFNI, FSL and ANTs. `--source` is the image that was
+registered and `--reference` the one it was registered to:
+
+```bash
+# one affine, for antsApplyTransforms
+wk-convert-affine \
+  --input epi2anat.mat --from-format fsl \
+  --output epi2anat.txt --to-format ants \
+  --source epi.nii.gz --reference T1w.nii.gz
+
+# motion correction, one affine per frame: AFNI to an mcflirt-style folder
+wk-convert-affine \
+  --input motion.aff12.1D --from-format afni \
+  --output motion.mat --to-format fsl \
+  --source bold.nii.gz
+```
+
+Add `--invert` to save the inverse. From Python, use `warpkit.api.convert_affine`, or
+`read_affines` and `write_affines` in `warpkit.transforms` for the matrices.
 
 Compute the per-frame Jacobian determinant (volume-change map) of those
 displacement maps:

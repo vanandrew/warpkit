@@ -35,7 +35,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   `[project.scripts]` in `pyproject.toml`. All CLIs ship with a `wk-` prefix
   to avoid colliding with same-named tools from FSL/ANTs/AFNI/etc.:
   `wk-medic`, `wk-unwrap-phase`, `wk-compute-fieldmap`, `wk-apply-warp`,
-  `wk-convert-warp`, `wk-convert-fieldmap`, `wk-compute-jacobian`. Adding a
+  `wk-convert-warp`, `wk-convert-affine`, `wk-convert-fieldmap`,
+  `wk-compute-jacobian`. Adding a
   new CLI means adding a new file under `python/warpkit/scripts/` *and* a new
   line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
   and argument checks used by the `wk-convert-*`, `wk-compute-jacobian` and
@@ -86,8 +87,9 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   `print` and no root logger. Messages about single frames are DEBUG.
   `utilities.setup_logging` is only called by the CLIs, through
   `scripts/_cli.py:start_logging`.
-- `python/warpkit/transforms.py` — `read_affines`, for affine files from AFNI,
-  FSL and ANTs/ITK. The tools are the reference for these conventions:
+- `python/warpkit/transforms.py` — `read_affines` and `write_affines`, for affine
+  files of AFNI, FSL and ANTs/ITK, and `field_to_itk` / `field_from_itk`, for fields
+  between two grids. The tools are the reference for these conventions:
   `tests/data/affines/` holds files they wrote and a record of where they
   sample, remade by `python tests/test_transforms.py` with the tools installed.
   AFNI's nearest axes come from `utilities.afni_orientation`, not nibabel's

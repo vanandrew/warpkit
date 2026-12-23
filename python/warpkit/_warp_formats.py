@@ -590,7 +590,8 @@ def convert_warp(
 
     The field is taken to lead to an image on its own grid. For FSL and AFNI fields
     between two grids, such as a T1w-to-template warp, use
-    :func:`warpkit.transforms.field_to_itk`.
+    :func:`warpkit.transforms.field_to_itk` and
+    :func:`warpkit.transforms.field_from_itk`.
 
     Parameters
     ----------

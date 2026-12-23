@@ -25,7 +25,7 @@ import numpy as np
 import pytest
 from nibabel.affines import apply_affine, voxel_sizes
 from numpy.testing import assert_allclose
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import binary_erosion, gaussian_filter, map_coordinates
 from test_transform_chains import (
     FORMATS,
     SUFFIX,
@@ -38,7 +38,7 @@ from test_transform_chains import (
 from test_transforms import _grid, _lps, _run
 from test_warp_formats import _load
 
-from warpkit.api import TransformStep, apply_warp
+from warpkit.api import TransformStep, apply_warp, convert_affine, convert_warp
 from warpkit.utilities import displacement_map_to_field
 
 RECORDED = Path(__file__).parent / "data" / "affines" / "random_chains.npz"
@@ -214,9 +214,14 @@ def _index_image(grid: nib.Nifti1Image) -> np.ndarray:
     return np.moveaxis(np.indices(grid.shape), 0, -1).astype(np.float32)
 
 
-def _tool_points(chain: list[Step], fmt: str, folder: Path) -> np.ndarray:
-    """EPI voxel sampled for each output voxel, per frame, by the tool."""
-    names = _write_chain(chain, fmt, folder)
+def _tool_points(
+    chain: list[Step], fmt: str, folder: Path, names: list[list[str]] | None = None
+) -> np.ndarray:
+    """EPI voxel sampled for each output voxel, per frame, by the tool.
+
+    ``names`` are files to use instead of the chain's own, as from ``_write_chain``.
+    """
+    names = names or _write_chain(chain, fmt, folder)
     source = chain[0].start
     nib.Nifti1Image(_index_image(source), source.affine, source.header).to_filename(
         folder / "index.nii"
@@ -588,6 +593,135 @@ def test_fnirt_registration(register, needs):
         _run(command, folder)
     steps = [TransformStep("field", folder / "field.nii", format="fsl")]
     _assert_same_as_tool(steps, folder, "mov.nii", "fix.nii")
+
+
+def _apply_field(tool: str, field: str, folder: Path) -> np.ndarray:
+    """The moving image through one field, by the tool itself, on the fixed grid."""
+    fixed = nib.Nifti1Image.from_filename(folder / "fix.nii")
+    warp = nib.Nifti1Image.from_filename(folder / field)
+    # applywarp takes the warp to be on the grid of -r, and 3dQwarp pads its own
+    grid = nib.Nifti1Image(np.zeros(warp.shape[:3], dtype=np.float32), warp.affine)
+    for form in (grid.set_qform, grid.set_sform):
+        form(warp.affine, 1)
+    grid.to_filename(folder / "grid.nii")
+    _run(
+        {
+            "ants": "antsApplyTransforms -d 3 -i mov.nii -r fix.nii -n Linear "
+            f"-t {field} -o {tool}.nii",
+            "afni": "3dNwarpApply -source mov.nii -master fix.nii -interp linear "
+            f"-nwarp {field} -prefix {tool}.nii",
+            "fsl": "applywarp --rel -i mov.nii -r grid.nii --interp=trilinear "
+            f"-w {field} -o {tool}.nii",
+        }[tool],
+        folder,
+    )
+    image = _load(folder / f"{tool}.nii").squeeze()
+    if tool != "fsl":
+        return image
+    first = (
+        np.linalg.solve(np.asarray(warp.affine), np.asarray(fixed.affine))[:3, 3]
+        .round()
+        .astype(int)
+    )
+    return image[
+        tuple(slice(i, i + n) for i, n in zip(first, fixed.shape, strict=True))
+    ]
+
+
+@pytest.mark.parametrize("made_by", FORMATS)
+def test_registration_converted_for_the_other_tools(made_by, register, needs):
+    """Warps with the affine in them, so between two grids: the tools agree."""
+    needs("antsApplyTransforms", "3dNwarpApply", "applywarp")
+    folder = register((0, 0, 0))
+    if made_by == "ants":
+        needs("antsRegistration")
+        _run(
+            "antsRegistration -d 3 -o w_ -r [fix.nii,mov.nii,1] "
+            "-m MI[fix.nii,mov.nii,1,32,Regular,0.5] -t Affine[0.1] "
+            "-c [100x50,1e-6,10] -s 1x0vox -f 2x1 -m CC[fix.nii,mov.nii,1,2] "
+            "-t SyN[0.2,3,0] -c [30x20,1e-6,10] -s 1x0vox -f 2x1",
+            folder,
+        )
+        _run(
+            "antsApplyTransforms -d 3 -i mov.nii -r fix.nii -o [warp.nii,1] "
+            "-t w_1Warp.nii.gz -t w_0GenericAffine.mat",
+            folder,
+        )
+    elif made_by == "afni":
+        needs("3dAllineate", "3dQwarp", "3dNwarpCat")
+        for command in (
+            "3dAllineate -base fix.nii -source mov.nii -1Dmatrix_save al.aff12.1D "
+            "-prefix al.nii -float -cost lpa",
+            "3dQwarp -base fix.nii -source al.nii -prefix q.nii -minpatch 9 -quiet",
+            "3dNwarpCat -prefix warp.nii -warp1 q_WARP.nii -warp2 al.aff12.1D",
+        ):
+            _run(command, folder)
+    else:
+        needs("flirt", "fnirt", "fnirtfileutils")
+        for command in (
+            "flirt -in mov.nii -ref fix.nii -omat f.mat",
+            "fnirt --in=mov.nii --ref=fix.nii --aff=f.mat --cout=coefficients "
+            "--iout=warped --subsamp=2,1 --miter=5,5 --infwhm=4,2 --reffwhm=2,0 "
+            "--lambda=100,50 --warpres=15,15,15 --estint=0 --applyrefmask=0 "
+            "--applyinmask=0 --intmod=none",
+            "fnirtfileutils --in=coefficients --ref=fix.nii --withaff --out=warp",
+        ):
+            _run(command, folder)
+    images = {made_by: _apply_field(made_by, "warp.nii", folder)}
+    for tool in FORMATS:
+        if tool != made_by:
+            convert_warp(
+                input=[folder / "warp.nii"],
+                output=[folder / f"for_{tool}.nii"],
+                from_type="field",
+                from_format=made_by,
+                to_format=tool,
+                source=folder / "mov.nii",
+            )
+            images[tool] = _apply_field(tool, f"for_{tool}.nii", folder)
+    target = _load(folder / "fix.nii")
+    # the tools fill in the outside of the moving image differently
+    inside = np.logical_and.reduce([image != 0 for image in images.values()])
+    inside = binary_erosion(inside)
+    assert inside.mean() > 0.4
+    assert np.corrcoef(images[made_by][inside], target[inside])[0, 1] > 0.97
+    for image in images.values():
+        difference = np.abs(image - images[made_by])[inside]
+        assert difference.max() < 0.02 * target.std()
+
+
+def test_registered_affine_converted_for_the_other_tools(register, needs):
+    """FLIRT's matrix, used by ``antsApplyTransforms`` and ``3dAllineate``."""
+    needs("flirt", "antsApplyTransforms", "3dAllineate")
+    folder = register((0, 0, 0))
+    _run("flirt -in mov.nii -ref fix.nii -omat f.mat", folder)
+    for tool, name in (("ants", "a.mat"), ("afni", "a.aff12.1D")):
+        convert_affine(
+            input=[folder / "f.mat"],
+            output=[folder / name],
+            from_format="fsl",
+            to_format=tool,
+            source=folder / "mov.nii",
+            reference=folder / "fix.nii",
+        )
+    commands = {
+        "fsl": "flirt -in mov.nii -ref fix.nii -applyxfm -init f.mat "
+        "-interp trilinear -noresampblur -datatype float -out fsl.nii",
+        "ants": "antsApplyTransforms -d 3 -i mov.nii -r fix.nii -n Linear -t a.mat "
+        "-o ants.nii",
+        "afni": "3dAllineate -source mov.nii -master fix.nii -1Dmatrix_apply "
+        "a.aff12.1D -final linear -float -prefix afni.nii",
+    }
+    images = {}
+    for tool, command in commands.items():
+        _run(command, folder)
+        images[tool] = _load(folder / f"{tool}.nii").squeeze()
+    inside = np.logical_and.reduce([image != 0 for image in images.values()])
+    inside = binary_erosion(inside)
+    assert inside.mean() > 0.4
+    for image in images.values():
+        difference = np.abs(image - images["fsl"])[inside]
+        assert difference.max() < 0.02 * images["fsl"].std()
 
 
 def test_absolute_fsl_warp_converted_to_relative(needs, tmp_path):

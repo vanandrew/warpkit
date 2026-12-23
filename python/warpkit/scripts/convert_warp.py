@@ -21,6 +21,7 @@ import numpy as np
 
 from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
+from warpkit.transforms import field_from_itk, field_to_itk, same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -41,6 +42,7 @@ from ._cli import (
     name_frame_flag,
     start_logging,
 )
+from ._metadata import ensure_image
 from ._warp_io import (
     FrameSeries,
     check_choice,
@@ -159,6 +161,7 @@ def _convert_frame(
     in_format: str,
     out_format: str,
     axis: str | None,
+    source: nib.Nifti1Image | None,
 ) -> nib.Nifti1Image:
     """Convert a displacement frame to another type or field convention.
 
@@ -180,12 +183,24 @@ def _convert_frame(
         Axis the maps are along (a key of
         :data:`warpkit.utilities.AXIS_MAP`). Required when converting between
         maps and fields.
+    source : nib.Nifti1Image or None
+        Image the field leads to. None stands for one on the grid of ``img``.
 
     Returns
     -------
     nib.Nifti1Image
         The converted frame, or ``img`` itself if it needs no conversion.
     """
+    if source is not None:
+        if in_type == "map":
+            assert axis is not None
+            itk = displacement_map_to_field(img, axis=axis, format="itk", frame=0)
+        else:
+            itk = field_to_itk(img, in_format, source)
+        if out_type == "field":
+            return field_from_itk(itk, out_format, source)
+        assert axis is not None
+        return displacement_field_to_map(itk, axis=axis, format="itk")
     if in_type == out_type:
         if in_type == "map" or in_format == out_format:
             return img
@@ -208,6 +223,7 @@ def convert_warp(
     axis: str | None = None,
     frame: int | None = None,
     invert: bool = False,
+    source: PathLike[str] | str | nib.Nifti1Image | None = None,
     verbose: bool = False,
     n_cpus: int | None = None,
 ) -> ConvertWarpResult:
@@ -251,6 +267,13 @@ def convert_warp(
         0-based index of a single frame to convert. Defaults to all frames.
     invert : bool, default False
         Invert each frame before the type and format conversion.
+    source : PathLike[str] or str or nib.Nifti1Image or None, optional
+        Image the warp is applied to (``applywarp -i``), if it is on another grid
+        than the warp, as for a T1w-to-template warp. Only its grid is used. An FSL
+        field cannot be converted without it, nor can an AFNI one if either grid is
+        oblique, because their vectors include the change from one image's
+        coordinates to the other's. By default the two grids are taken to be the
+        same. Cannot be used with ``invert``.
     verbose : bool, default False
         Print diagnostic output from the inverter. Has no effect without
         ``invert``.
@@ -267,8 +290,9 @@ def convert_warp(
     ValueError
         If ``from_type``, ``to_type``, ``from_format``, ``to_format`` or
         ``axis`` is not an accepted value; if ``frame`` is out of range; if
-        ``axis`` is required but missing; if an input has an unsupported
-        shape; or if the number of output paths is neither 1 nor the number
+        ``axis`` is required but missing; if ``source`` is given for a
+        conversion between maps, or with ``invert`` and on another grid than the
+        warp; if an input has an unsupported shape; or if the number of output paths is neither 1 nor the number
         of frames.
     """
     if from_type not in ("map", "field"):
@@ -297,6 +321,27 @@ def convert_warp(
             "single axis)."
         )
 
+    source_img = None if source is None else ensure_image(source)
+    if source_img is not None:
+        if from_type == out_type == "map":
+            raise ValueError("--source does not apply to a conversion between maps")
+        if invert and not same_grid(frames[0], source_img):
+            raise ValueError(
+                "--source cannot be used with --invert if it is on another grid than "
+                "the warp: the inverse is computed on the warp's own grid. Invert it "
+                "with the tool that made it"
+            )
+    elif (
+        from_type == "field"
+        and "fsl" in (from_format, to_format if out_type == "field" else None)
+        and (out_type == "map" or from_format != to_format or invert)
+    ):
+        logger.warning(
+            "An FSL field depends on the grid of the image it is applied to, which "
+            "is taken to be that of the field. If it is another, as for a "
+            "T1w-to-template warp, give that image as --source"
+        )
+
     in_fmt_label = from_format if from_type == "field" else "n/a"
     out_fmt_label = to_format if out_type == "field" else "n/a"
     invert_label = " (inverted)" if invert else ""
@@ -323,6 +368,7 @@ def convert_warp(
             in_format=post_format,
             out_format=to_format,
             axis=axis,
+            source=source_img,
         )
     )
 
@@ -427,6 +473,15 @@ def main() -> None:
             "downstream map output still does."
         ),
     )
+    parser.add_argument(
+        "--source",
+        help=(
+            "Image the warp is applied to (applywarp -i), if it is on another grid "
+            "than the warp, as for a T1w-to-template warp. Needed then to convert "
+            "from or to FSL, and AFNI if either grid is oblique; without it the "
+            "result is wrong. Only its grid is used. Cannot be used with --invert."
+        ),
+    )
     add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
@@ -444,6 +499,7 @@ def main() -> None:
             axis=args.axis,
             frame=args.frame,
             invert=args.invert,
+            source=args.source,
             verbose=args.verbose,
             n_cpus=args.n_cpus,
         )
