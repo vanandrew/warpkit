@@ -18,7 +18,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines
+from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -276,6 +276,10 @@ def _resolve(
     if moving is None and step.format in ("afni", "fsl"):
         raise ValueError(_unknown_grid(step))
     first = ensure_image(step.sources[0])
+    for source, name_i in zip(step.sources[1:], names[1:], strict=True):
+        # the next step starts from this step's grid, so there can be only one
+        if not same_grid(ensure_image(source), first):
+            raise ValueError(f"{name_i} is not on the same grid as {names[0]}")
     n_frames, _, get = build_transform_getter(
         step.sources,
         transform_type=step.kind,
@@ -403,7 +407,8 @@ def build_transform_getter(
                 "Pass a single 4D map series or use transform_type='field'."
             )
         for t in transforms:
-            if t.ndim != 4 or t.shape[-1] != 3:
+            # (X,Y,Z,1,3) is how ANTs and AFNI store a single field
+            if t.shape[3:] not in ((3,), (1, 3)):
                 raise ValueError(
                     "when transform is a series, each file must be a 4D "
                     f"3-channel field (X,Y,Z,3); got shape {t.shape}"

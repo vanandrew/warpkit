@@ -575,6 +575,47 @@ def test_a_grid_that_is_not_known_must_be_given(tmp_path):
     )
 
 
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_one_field_file_per_frame(fmt, tmp_path):
+    """As the tools store them: ANTs and AFNI fields have a fourth axis of size 1."""
+    maps = nib.Nifti1Image(_maps(), EPI.affine, EPI.header)
+    paths = [tmp_path / f"field{t}.nii" for t in range(FRAMES)]
+    for t, path in enumerate(paths):
+        displacement_map_to_field(maps, axis="j", format=fmt, frame=t).to_filename(path)
+    chain = TransformChain([TransformStep("field", paths, format=fmt)], EPI, FRAMES)
+    for t in range(FRAMES):
+        assert_allclose(
+            np.asarray(chain.displacements(EPI)(t).get_fdata()),
+            np.asarray(displacement_map_to_field(maps, axis="j", frame=t).get_fdata()),
+            atol=1e-5,
+        )
+
+
+def test_field_files_of_one_step_share_a_grid(tmp_path):
+    """The step after them starts from one grid."""
+    paths = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    for path, grid in zip(paths, (EPI, T1W), strict=True):
+        _save_field(np.zeros((*grid.shape, 3)), "ants", grid, path)
+    step = TransformStep("field", paths, format="ants")
+    with pytest.raises(ValueError, match=r"b\.nii is not on the same grid as .*a\.nii"):
+        TransformChain([step], EPI, 2)
+
+
+@pytest.mark.parametrize("contradictory", ["field", "input"])
+def test_fsl_field_refuses_a_contradictory_header(contradictory):
+    """``applywarp`` moves such an image the other way along x."""
+    images = {
+        "field": _random_field(_grid("RAS", (0, 0, 0), (8, 9, 7), (2.0, 2.0, 2.0))),
+        "input": _grid("RAS", (0, 0, 0), (8, 9, 7), (2.0, 2.0, 2.0)),
+    }
+    field_to_itk(images["field"], "fsl", images["input"])
+    img = images[contradictory]
+    img.set_qform(np.asarray(img.affine) @ np.diag([-1, 1, 1, 1]), 1)
+    with pytest.raises(ValueError, match="disagree about left and right"):
+        field_to_itk(images["field"], "fsl", images["input"])
+    field_to_itk(images["field"], "ants", images["input"])
+
+
 def test_field_to_itk_is_convert_warp_on_one_grid():
     for fmt in FORMATS:
         field = _random_field(EPI)

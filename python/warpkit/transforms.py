@@ -158,6 +158,9 @@ def field_to_itk(
         If the shape or the format is not supported, or an image has a
         contradictory header.
     """
+    if format == "fsl":
+        for img in (warp, moving):
+            _check_fsl_handedness(img)
     to_lps = {"afni": _afni_to_lps, "fsl": _fsl_to_lps}.get(format)
     if to_lps is None or same_grid(warp, moving):
         return convert_warp(warp, in_type=format, out_type="itk")
@@ -305,13 +308,8 @@ def _read_fsl(path: Path) -> npt.NDArray[np.float64]:
     return table[None]
 
 
-def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
-    """Matrix from FSL's coordinates for a grid to LPS scanner millimetres.
-
-    FSL measures millimetres along the voxel axes from the first voxel, or from the
-    last one along x when the affine has a positive determinant.
-    """
-    affine = np.asarray(img.affine, dtype=np.float64)
+def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
+    """Raise ValueError if FSL may read an image's x axis the other way round."""
     header = cast(nib.Nifti1Header, img.header)
     # FLIRT flips x only if every stored orientation is right-handed. If the two
     # differ, one of them has left and right swapped, and tools choose differently.
@@ -322,9 +320,19 @@ def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     }
     if len(right_handed) > 1:
         raise ValueError(
-            "cannot use FSL affines with an image whose sform and qform disagree "
+            "cannot use FSL transforms with an image whose sform and qform disagree "
             "about left and right; correct its header first"
         )
+
+
+def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
+    """Matrix from FSL's coordinates for a grid to LPS scanner millimetres.
+
+    FSL measures millimetres along the voxel axes from the first voxel, or from the
+    last one along x when the affine has a positive determinant.
+    """
+    affine = np.asarray(img.affine, dtype=np.float64)
+    _check_fsl_handedness(img)
     spacing = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
     voxel_to_fsl = np.diag([*spacing, 1.0])
     if np.linalg.det(affine[:3, :3]) > 0:
