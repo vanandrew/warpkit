@@ -14,6 +14,8 @@ import numpy.typing as npt
 from ._core import romeo_unwrap3d, romeo_unwrap4d, wrap_phase
 from ._masks import _brain_mask_base, _finish_brain_mask
 
+logger = logging.getLogger(__name__)
+
 # Candidate global 2*pi branches scanned by the intercept selector. One wrap is
 # 1/dTE Hz of global field (~59 Hz for a 17 ms echo spacing), and ROMEO's
 # ``correct_global`` already pins |median field| below 1/(2*dTE), so +/-1 covers
@@ -462,7 +464,7 @@ def _mcpc_3d_s(
         voxel_mask,
         evaluated_out=evaluated,
     )
-    logging.info(
+    logger.debug(
         "branch selection: n=%+d (intercepts=%s)",
         n_wraps,
         {n: f"{s_:.4e}" for n, s_ in scores.items()},

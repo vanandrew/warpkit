@@ -8,11 +8,14 @@ provides the result type and the writer they share.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
 
 import nibabel as nib
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,8 +58,7 @@ def write_medic_outputs(
     """Write the three MEDIC output images to disk under an output prefix.
 
     Writes ``<prefix>_fieldmaps_native.nii``, ``<prefix>_displacementmaps.nii``
-    and ``<prefix>_fieldmaps.nii``, overwriting existing files, and prints
-    progress messages to standard output.
+    and ``<prefix>_fieldmaps.nii``, overwriting existing files.
 
     Parameters
     ----------
@@ -77,14 +79,16 @@ def write_medic_outputs(
         Absolute paths of the three written files.
     """
     out_prefix_str = str(out_prefix)
-    print("Saving field maps and displacement maps to file...")
     fmap_native_path = Path(f"{out_prefix_str}_fieldmaps_native.nii").resolve()
     dmap_path = Path(f"{out_prefix_str}_displacementmaps.nii").resolve()
     fmap_path = Path(f"{out_prefix_str}_fieldmaps.nii").resolve()
-    fieldmap_native.to_filename(str(fmap_native_path))
-    displacement_map.to_filename(str(dmap_path))
-    fieldmap.to_filename(str(fmap_path))
-    print("Done.")
+    for image, path in (
+        (fieldmap_native, fmap_native_path),
+        (displacement_map, dmap_path),
+        (fieldmap, fmap_path),
+    ):
+        image.to_filename(str(path))
+        logger.info("Saved %s", path)
     return MedicResult(
         fieldmap_native=fmap_native_path,
         displacement_map=dmap_path,

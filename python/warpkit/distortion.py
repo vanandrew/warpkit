@@ -30,6 +30,7 @@ def medic(
     svd_filt: int = 10,
     n_cpus: int = 4,
     debug: bool | DebugOptions = False,
+    phase_in_radians: bool = False,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
     """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
@@ -46,7 +47,7 @@ def medic(
         echoes must share the same shape and affine. Values may be in radians
         or any linear scaling of them (for example scanner integer units):
         they are linearly rescaled to [-pi, pi] using the minimum and maximum
-        of the first processed frame.
+        of the first processed frame, unless ``phase_in_radians`` is True.
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one per echo and in the same order as ``phase``, with
         the same shape and affine as the phase images.
@@ -83,6 +84,9 @@ def medic(
         Which intermediate images to save, where, and which stages to skip.
         True saves all of them to the current working directory and skips the
         temporal phase-consistency correction across frames.
+    phase_in_radians : bool, default False
+        Whether the phase is in radians already. It is then used as it is;
+        otherwise it is rescaled to ``[-pi, pi]``.
 
     Returns
     -------
@@ -106,8 +110,9 @@ def medic(
         If ``phase_encoding_direction`` is not one of
         ``warpkit.utilities.PE_DIRECTIONS``, if ``total_readout_time`` is not
         positive, if any input image has no affine, if ``phase`` and ``mag``
-        have different lengths, or if the affines or shapes differ between
-        echoes. These are checked before any processing.
+        have different lengths, if the affines or shapes differ between
+        echoes, or if ``phase_in_radians`` is True but the phase spans more
+        than 2*pi. All but the last are checked before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.
@@ -156,6 +161,7 @@ def medic(
             frames=frames,
             n_cpus=n_cpus,
             debug=debug,
+            phase_in_radians=phase_in_radians,
         )
     except IndexError as e:
         raise IndexError(

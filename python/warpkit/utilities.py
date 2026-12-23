@@ -14,6 +14,7 @@ Phase rescaling and logging setup are defined here.
 """
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from ._masks import (
     fill_holes,
     get_largest_connected_component,
 )
+from ._progress import PROGRESS, TerminalHandler
 from ._warp_formats import (
     AXIS_MAP,
     PE_DIRECTIONS,
@@ -80,13 +82,16 @@ __all__ = [
 ]
 
 
-def setup_logging(log_file: str | None = None) -> None:
-    """Configure the root logger to write INFO-level messages.
+def setup_logging(log_file: str | None = None, verbose: bool = False) -> None:
+    """Configure the root logger to write messages to standard output.
 
-    Messages are formatted as ``[time] LEVEL: message`` and always written to
-    standard output. The configuration is applied with
-    :func:`logging.basicConfig`, so it has no effect if the root logger
-    already has handlers.
+    On a terminal, each processing stage is one line that updates in place.
+    Elsewhere, and in ``log_file``, messages are formatted as ``[time] LEVEL:
+    message``. It has no effect if the root logger already has handlers.
+
+    warpkit logs to the ``warpkit`` logger. Programs that set up logging
+    themselves can use it to filter or silence the messages, and do not need
+    this function.
 
     Parameters
     ----------
@@ -94,7 +99,13 @@ def setup_logging(log_file: str | None = None) -> None:
         Path to a log file that also receives the messages. Parent directories
         are created as needed and an existing file is overwritten. If None, log
         only to standard output.
+    verbose : bool, default False
+        Whether to include warpkit's messages about each frame (DEBUG level).
     """
+    root = logging.getLogger()
+    if root.handlers:
+        return
+
     # create handlers list
     handlers: list[logging.Handler] = []
 
@@ -112,7 +123,21 @@ def setup_logging(log_file: str | None = None) -> None:
         )  # will overwrite logs if they exist at path
 
     # add stdout streaming to handlers
-    handlers.append(logging.StreamHandler(sys.stdout))
+    on_terminal = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    if on_terminal:
+        handlers.append(TerminalHandler(sys.stdout))
+    else:
+        handlers.append(logging.StreamHandler(sys.stdout))
+
+    # only the terminal wants a record for every step of a stage
+    for handler in handlers:
+        if verbose:
+            handler.setLevel(logging.DEBUG)
+        elif isinstance(handler, TerminalHandler):
+            handler.setLevel(PROGRESS)
+        else:
+            handler.setLevel(logging.INFO)
+    logging.getLogger("warpkit").setLevel(logging.DEBUG if verbose else PROGRESS)
 
     # setup log output config
     logging.basicConfig(

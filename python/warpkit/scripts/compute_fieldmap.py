@@ -16,14 +16,17 @@ from os import PathLike
 import nibabel as nib
 
 from warpkit.unwrap import compute_field_maps
-from warpkit.utilities import (
-    reconstruct_displacement_and_field_maps,
-    setup_logging,
-)
+from warpkit.utilities import reconstruct_displacement_and_field_maps
 
 from . import epilog
-from ._cli import add_n_cpus_arg, add_trt_pe_args, add_version_arg
-from ._metadata import ensure_image, ensure_images, resolve_acquisition
+from ._cli import (
+    add_n_cpus_arg,
+    add_trt_pe_args,
+    add_verbose_arg,
+    add_version_arg,
+    start_logging,
+)
+from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
 from ._outputs import MedicResult, write_medic_outputs
 
 # wk-compute-fieldmap writes and returns the same three NIfTIs as wk-medic.
@@ -131,6 +134,7 @@ def compute_fieldmap(
     mag_imgs = ensure_images(magnitude)
     unwrapped_imgs = ensure_images(unwrapped)
     masks_img = ensure_image(masks)
+    log_inputs(unwrapped_imgs, n_cpus)
 
     border_filt_list = list(border_filt)
     if len(border_filt_list) != 2:
@@ -236,10 +240,10 @@ def main() -> None:
         help="SVD components for global denoising (default: 10).",
     )
     add_n_cpus_arg(parser)
+    add_verbose_arg(parser)
 
     args = parser.parse_args()
-    setup_logging()
-    print(f"wk-compute-fieldmap: {args}")
+    start_logging(args)
 
     try:
         compute_fieldmap(

@@ -14,6 +14,7 @@ import numpy.typing as npt
 
 from . import _core
 from ._dataobj import _read_slice
+from ._progress import Stage
 from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
@@ -24,6 +25,8 @@ from ._warp_formats import (
     get_ras_orient_transform,
 )
 from .concurrency import run_executor
+
+logger = logging.getLogger(__name__)
 
 # image interpolation modes of resample_image, also the CLI ``choices=`` list
 INTERPOLATIONS = ("nearest", "linear", "cubic", "lanczos")
@@ -118,7 +121,6 @@ def invert_displacement_maps(
 
     # invert maps
     new_data = np.zeros(data.shape, dtype=np.float32)
-    logging.info("Inverting displacement maps...")
 
     def frames() -> Iterator[tuple[npt.NDArray[Any]]]:
         for i_vol in range(data.shape[-1]):
@@ -138,7 +140,7 @@ def invert_displacement_maps(
         )
 
     def store_frame(i_vol: int, inverted: npt.NDArray[np.float64]) -> None:
-        logging.info(f"Inverted frame: {i_vol}")
+        logger.debug("Inverted the displacement map of frame %d", i_vol)
         # crop the padding and convert back to the native data-space convention
         new_data[..., i_vol] = (
             inverted[
@@ -146,13 +148,15 @@ def invert_displacement_maps(
             ]
             * sign
         )
+        stage.step()
 
-    run_executor(
-        ncpus=n_cpus,
-        fn=invert_frame,
-        iterator=frames(),
-        post_fn=store_frame,
-    )
+    with Stage("Inverting displacement maps", data.shape[-1]) as stage:
+        run_executor(
+            ncpus=n_cpus,
+            fn=invert_frame,
+            iterator=frames(),
+            post_fn=store_frame,
+        )
 
     # make new image in original orientation
     inv_displacement_maps = _reorient(

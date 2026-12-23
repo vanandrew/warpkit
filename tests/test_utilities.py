@@ -149,22 +149,27 @@ def test_get_x_orient_transform_roundtrip_lps():
 # ---------------------------------------------------------------------------
 
 
-def test_setup_logging_with_file(tmp_path):
-    log_file = tmp_path / "subdir" / "warpkit.log"
-    setup_logging(str(log_file))
-    # creates the parent directory and writes a file handler that points at it.
-    assert log_file.parent.exists()
-    # log a message and verify it lands.
-    logging.getLogger().info("hello-from-test")
-    # FileHandler buffers; flush all root handlers.
-    for h in logging.getLogger().handlers:
-        h.flush()
-    assert log_file.exists()
+@pytest.mark.parametrize("verbose", [False, True])
+def test_setup_logging_with_file(tmp_path, clean_logging, verbose):
+    with clean_logging():
+        log_file = tmp_path / "subdir" / "warpkit.log"
+        setup_logging(str(log_file), verbose=verbose)
+        logging.getLogger("warpkit.unwrap").info("about the run")
+        logging.getLogger("warpkit.unwrap").debug("about a frame")
+        logging.getLogger("other").debug("from another library")
+        text = log_file.read_text()
+        assert "INFO: about the run" in text
+        assert ("DEBUG: about a frame" in text) == verbose
+        assert "another library" not in text
 
 
-def test_setup_logging_no_file_does_not_raise():
-    # smoke test: the no-file branch just adds a stdout handler.
-    setup_logging(None)
+def test_setup_logging_leaves_existing_handlers_alone(clean_logging):
+    with clean_logging():
+        handler = logging.NullHandler()
+        logging.getLogger().addHandler(handler)
+        setup_logging(verbose=True)
+        assert logging.getLogger().handlers == [handler]
+        assert logging.getLogger("warpkit").level == logging.NOTSET
 
 
 # ---------------------------------------------------------------------------

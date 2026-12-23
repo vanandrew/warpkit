@@ -106,6 +106,8 @@ Returns are `nibabel.Nifti1Image` objects:
 - `displacement_maps` — displacement in undistorted space (mm). Convert with `displacement_map_to_field` before applying.
 - `field_maps` — field maps in undistorted space (Hz). Equivalent to topup/fugue output, but framewise.
 
+Phase can be in any units: its lowest and highest values are rescaled to -π and π. If yours is in radians already, pass `phase_in_radians=True` (`--phase-in-radians` for `wk-medic` and `wk-unwrap-phase`) to use it as it is. This matters when the values do not reach ±π, because rescaling would then stretch them.
+
 To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
 
 ```python
@@ -182,6 +184,8 @@ wk-medic \
 `--TEs` is in **milliseconds**, `--total-readout-time` in **seconds**, and `--phase-encoding-direction` is one of `i, j, k, i-, j-, k-, x, y, z, x-, y-, z-`.
 
 Run any `wk-*` CLI with `--help` for the full option list.
+
+Each command shows one line per processing stage. `--verbose` adds a message for each frame. From Python, the messages go to the `warpkit` logger of the `logging` module, and only warnings are printed unless you set up logging, for example with `warpkit.utilities.setup_logging()`.
 
 #### Common follow-on workflows
 

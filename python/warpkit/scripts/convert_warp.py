@@ -9,6 +9,7 @@ point; :func:`main` is the command-line interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -17,6 +18,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
+from warpkit._progress import count_of
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -24,14 +26,18 @@ from warpkit.utilities import (
     displacement_map_to_field,
     invert_displacement_field,
     invert_displacement_maps,
-    setup_logging,
 )
 from warpkit.utilities import (
     convert_warp as _convert_warp_image,
 )
 
 from . import epilog
-from ._cli import add_version_arg, name_frame_flag
+from ._cli import (
+    add_verbose_arg,
+    add_version_arg,
+    name_frame_flag,
+    start_logging,
+)
 from ._warp_io import (
     check_choice,
     frame_to_itk_field,
@@ -39,6 +45,8 @@ from ._warp_io import (
     select_frame,
     write_output,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,8 +297,8 @@ def convert_warp(
     in_fmt_label = from_format if from_type == "field" else "n/a"
     out_fmt_label = to_format if out_type == "field" else "n/a"
     invert_label = " (inverted)" if invert else ""
-    print(
-        f"wk-convert-warp: {len(frames)} frame(s); "
+    logger.info(
+        f"{count_of(len(frames), 'frames')}: "
         f"{from_type}({in_fmt_label}) -> {out_type}({out_fmt_label}){invert_label}"
     )
 
@@ -315,7 +323,8 @@ def convert_warp(
 
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
     write_output(converted, [str(p) for p in out_paths_resolved], out_type)
-    print("Done.")
+    for path in out_paths_resolved:
+        logger.info("Saved %s", path)
     return ConvertWarpResult(output=out_paths_resolved)
 
 
@@ -413,14 +422,10 @@ def main() -> None:
             "downstream map output still does."
         ),
     )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Pass-through to the underlying inverter (no effect without --invert).",
-    )
+    add_verbose_arg(parser)
 
     args = parser.parse_args()
-    setup_logging()
+    start_logging(args)
 
     try:
         convert_warp(

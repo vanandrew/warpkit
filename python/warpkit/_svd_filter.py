@@ -7,6 +7,8 @@ import numpy as np
 import numpy.typing as npt
 from scipy.ndimage import gaussian_filter
 
+logger = logging.getLogger(__name__)
+
 
 def _replace_in_union(
     field_maps: npt.NDArray[np.floating[Any]],
@@ -118,7 +120,7 @@ def svd_filtering(
         Number of SVD components kept in the global denoising stage.
     """
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
-        logging.info("Performing spatial/temporal filtering of border voxels...")
+        logger.debug("Filtering the border voxels")
         # smooth each frame spatially by a 4 mm kernel (a zero sigma on the
         # frame axis leaves frames independent, as a per-frame loop would)
         sigma = (4 / voxel_size) / 2.355
@@ -147,8 +149,7 @@ def svd_filtering(
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
-        logging.info("Denoising field maps with SVD...")
-        logging.info(f"Keeping {svd_filt} components...")
+        logger.debug("Denoising with %d SVD components", svd_filt)
 
         # compute the union of all the masks
         union_mask = np.sum(new_masks, axis=-1) > 0

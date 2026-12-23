@@ -59,6 +59,13 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving
   must never change the results; only skipping a stage may.
+- `python/warpkit/_progress.py` — status messages. Wrap a processing stage in
+  `Stage(title, total)` and call `step()` from the thread that collects the
+  results (`post_fn`). `TerminalHandler` draws stages in place; log files get
+  plain lines. Everything goes through `logging.getLogger(__name__)`: no
+  `print` and no root logger. Messages about single frames are DEBUG.
+  `utilities.setup_logging` is only called by the CLIs, through
+  `scripts/_cli.py:start_logging`.
 - `python/warpkit/transforms.py` — `read_affines`, for affine files from AFNI,
   FSL and ANTs/ITK. The tools are the reference for these conventions:
   `tests/data/affines/` holds files they wrote and a record of where they

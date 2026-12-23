@@ -47,11 +47,14 @@ from ._masks import (
     get_largest_connected_component,
 )
 from ._phase_offset import _mcpc_3d_s
+from ._progress import Stage
 from ._svd_filter import svd_filtering
 from .concurrency import run_executor
 from .debug import DebugOptions, DebugWriter
 from .model import weighted_regression
 from .utilities import rescale_phase
+
+logger = logging.getLogger(__name__)
 
 
 def unwrap_phase(
@@ -112,7 +115,7 @@ def unwrap_phase(
         otherwise it is ``mask_data`` as 0/1.
     """
     if idx is not None:
-        logging.info(f"Processing frame: {idx}")
+        logger.debug("Unwrapping frame %d", idx)
 
     # the brain mask of the shortest echo is used up to three times below;
     # the morphology behind it is the costly part, so build it once
@@ -294,7 +297,7 @@ def check_temporal_consistency_corr(
         with the same result. Compute it once when calling this for many
         frames.
     """
-    logging.info(f"Computing temporal consistency check for frame: {t}")
+    logger.debug("Checking the temporal consistency of frame %d", t)
 
     # generate brain mask (with 1 voxel erosion)
     echo_idx = np.argmin(tes)
@@ -354,7 +357,7 @@ def compute_field_map(
     numpy.ndarray
         Field map in Hz, shape ``(x, y, z)``.
     """
-    logging.info(f"Computing field map for frame: {frame_num}")
+    logger.debug("Computing the field map of frame %d", frame_num)
     mag_data = np.stack(
         [_read_slice(m.dataobj, (..., frame_num)) for m in mag], axis=-1
     ).astype(np.float32)
@@ -420,6 +423,41 @@ def compute_offset(
     return mode(int_map, axis=0, keepdims=False).mode
 
 
+def _phase_range(
+    phase: list[nib.Nifti1Image], frame: int, in_radians: bool
+) -> tuple[float, float] | None:
+    """Return the values that stand for -pi and pi, or None for phase in radians.
+
+    They are the most common minimum and maximum across echoes of one frame.
+
+    Raises
+    ------
+    ValueError
+        If ``in_radians`` is True but an echo spans clearly more than 2*pi.
+    """
+    firsts = [_read_slice(p.dataobj, (..., frame)) for p in phase]
+    lows, highs = [f.min() for f in firsts], [f.max() for f in firsts]
+    if in_radians:
+        for low, high in zip(lows, highs, strict=True):
+            if float(high) - float(low) > 2 * np.pi * 1.01:
+                raise ValueError(
+                    f"the phase goes from {low:g} to {high:g}, which is more than "
+                    "2*pi, so it is not wrapped phase in radians; leave out "
+                    "phase_in_radians to have it rescaled"
+                )
+        logger.info("Phase is in radians: not rescaled")
+        return None
+    low = float(mode(lows, keepdims=False).mode)
+    high = float(mode(highs, keepdims=False).mode)
+    logger.info("Phase rescaled from [%g, %g] to [-pi, pi]", low, high)
+    if np.pi < high - low < 2 * np.pi * 0.99:
+        logger.warning(
+            "the phase spans a little less than 2*pi. If it is in radians already, "
+            "rescaling changes it: use phase_in_radians (--phase-in-radians)"
+        )
+    return low, high
+
+
 def unwrap_phases(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -430,6 +468,7 @@ def unwrap_phases(
     frames: list[int] | None = None,
     n_cpus: int = 4,
     debug: bool | DebugOptions = False,
+    phase_in_radians: bool = False,
 ) -> tuple[list[nib.Nifti1Image], nib.Nifti1Image]:
     """Unwrap multi-echo phase frame by frame and enforce temporal consistency.
 
@@ -441,7 +480,7 @@ def unwrap_phases(
 
     Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
     using the most common minimum and maximum across echoes of the first
-    requested frame.
+    requested frame, unless ``phase_in_radians`` is True.
 
     Parameters
     ----------
@@ -477,6 +516,9 @@ def unwrap_phases(
         Which intermediate images to save, where, and whether to skip the
         temporal consistency step. True saves all of them to the current
         working directory and skips that step.
+    phase_in_radians : bool, default False
+        Whether the phase is in radians already. It is then used as it is;
+        otherwise it is rescaled to ``[-pi, pi]``.
 
     Returns
     -------
@@ -495,13 +537,14 @@ def unwrap_phases(
     ValueError
         If any input image has no affine, if the affines or shapes of the
         phase and magnitude images do not all match, if the images are not
-        3D or 4D, or if the number of echo times differs from the number of
-        phase or magnitude images.
+        3D or 4D, if the number of echo times differs from the number of
+        phase or magnitude images, or if ``phase_in_radians`` is True but the
+        phase spans more than 2*pi.
     """
     # check tes if < 0.1, tell user they probably need to convert to ms
     if np.min(tes) < 0.1:
-        logging.warning(
-            "WARNING: tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
+        logger.warning(
+            "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
         )
 
     # convert tes to np array
@@ -563,6 +606,8 @@ def unwrap_phases(
     phase = [phase[i] for i in echo_order]
     mag = [mag[i] for i in echo_order]
 
+    phase_range = _phase_range(phase, frames[0], phase_in_radians)
+
     # allocate space for unwrapped phases and per-frame masks
     # Fortran order keeps each frame (and each echo of it) contiguous: frames
     # are written and read one at a time, and the outputs are NIfTI volumes.
@@ -607,29 +652,16 @@ def unwrap_phases(
         # this will always reindex the frames to be contiguous however
         # e.g. if the user passes in frames [3, 5, 13] it will be reindexed to [0, 1, 2]
 
-        # estimate the min and max phase values, we assume the phase ranges from -pi to pi
-        min_phases: list[Any] = []
-        max_phases: list[Any] = []
-        for phase_echo in phase:
-            # only look at the first frame
-            first_frame = _read_slice(phase_echo.dataobj, (..., frames[0]))
-            # get the min and max phase value
-            min_phases.append(first_frame.min())
-            max_phases.append(first_frame.max())
-        min_phase = float(mode(min_phases, keepdims=False).mode)
-        max_phase = float(mode(max_phases, keepdims=False).mode)
-        logging.info("Estimated min phase: %f", min_phase)
-        logging.info("Estimated max phase: %f", max_phase)
-
         for idx, frame_idx in enumerate(frames):
             # get the phase and magnitude data from each echo
-            phase_data: npt.NDArray[np.float32] = rescale_phase(
-                np.stack(
-                    [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
-                ),
-                min=min_phase,
-                max=max_phase,
-            ).astype(np.float32)
+            raw_phase = np.stack(
+                [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
+            )
+            if phase_range is not None:
+                raw_phase = rescale_phase(
+                    raw_phase, min=phase_range[0], max=phase_range[1]
+                )
+            phase_data: npt.NDArray[np.float32] = raw_phase.astype(np.float32)
             mag_data: npt.NDArray[np.float32] = np.stack(
                 [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
             ).astype(np.float32)
@@ -649,24 +681,22 @@ def unwrap_phases(
         idx: int, result: tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]
     ) -> None:
         # get the unwrapped image
-        logging.info(f"Collecting frame: {idx}")
         # store in the captured unwrapped and new_mask_data arrays
         unwrapped[..., idx], new_masks[..., idx] = result
+        stage.step()
 
     # unwrap the phase of each frame. romeo_unwrap* releases the GIL around the
     # Rust kernel, so threads parallelize it as well as processes while avoiding
     # per-frame array pickling and per-worker memory copies.
-    run_executor(
-        ncpus=n_cpus,
-        fn=unwrap_phase,
-        iterator=phase_iterator(
-            phase, mag, tes, mask, frames, automask, automask_dilation
-        ),
-        post_fn=save_unwrapped_and_mask,
-    )
-
-    def post_temporal_consistency_check(idx: int, result: None) -> None:
-        logging.info(f"Temporal consistency check for frame {idx} complete.")
+    with Stage("Unwrapping phase", len(frames)) as stage:
+        run_executor(
+            ncpus=n_cpus,
+            fn=unwrap_phase,
+            iterator=phase_iterator(
+                phase, mag, tes, mask, frames, automask, automask_dilation
+            ),
+            post_fn=save_unwrapped_and_mask,
+        )
 
     if "temporal" not in options.skip:
         # Make a copy of the first echo data, as frames are corrected in place
@@ -690,13 +720,13 @@ def unwrap_phases(
                 echo_1_sum=echo_1_sum,
             )
 
-        logging.info("Computing temporal consistency...")
-        run_executor(
-            ncpus=n_cpus,
-            fn=check_frame,
-            iterator=enumerate(frames),
-            post_fn=post_temporal_consistency_check,
-        )
+        with Stage("Checking consistency", len(frames)) as stage:
+            run_executor(
+                ncpus=n_cpus,
+                fn=check_frame,
+                iterator=enumerate(frames),
+                post_fn=lambda _idx, _result: stage.step(),
+            )
 
     # Map each echo in the caller's order to its slot in the sorted buffer.
     # Outputs are views into that slot (no copy of the 5D buffer), labelled
@@ -826,32 +856,33 @@ def compute_field_maps(
             int,
         ]
     ]:
-        logging.info("Running field map computation...")
         tes_mat = tes[:, np.newaxis]
         for frame_num in range(unwrapped_arr.shape[-1]):
             yield (unwrapped_arr[..., frame_num], mag, tes.shape[0], tes_mat, frame_num)
 
     def post_field_map(idx: int, result: npt.NDArray[np.floating[Any]]) -> None:
-        logging.info(f"Field map computation for frame {idx} complete.")
         field_maps[..., idx] = result
+        stage.step()
 
-    run_executor(
-        ncpus=n_cpus,
-        fn=compute_field_map,
-        iterator=field_map_iterator(unwrapped_arr, mag, tes),
-        post_fn=post_field_map,
-    )
+    with Stage("Computing field maps", n_frames) as stage:
+        run_executor(
+            ncpus=n_cpus,
+            fn=compute_field_map,
+            iterator=field_map_iterator(unwrapped_arr, mag, tes),
+            post_fn=post_field_map,
+        )
 
     # border-aware + global SVD filtering of the field maps
     if filtering:
-        svd_filtering(
-            field_maps,
-            new_masks,
-            unwrapped[0].header.get_zooms()[0],
-            n_frames,
-            border_filt,
-            svd_filt,
-        )
+        with Stage("Filtering field maps"):
+            svd_filtering(
+                field_maps,
+                new_masks,
+                unwrapped[0].header.get_zooms()[0],
+                n_frames,
+                border_filt,
+                svd_filt,
+            )
 
     return nib.Nifti1Image(field_maps, unwrapped[0].affine, unwrapped[0].header)
 
@@ -869,6 +900,7 @@ def unwrap_and_compute_field_maps(
     frames: list[int] | None = None,
     n_cpus: int = 4,
     debug: bool | DebugOptions = False,
+    phase_in_radians: bool = False,
 ) -> nib.Nifti1Image:
     """Unwrap multi-echo phase and compute native-space field maps.
 
@@ -910,6 +942,9 @@ def unwrap_and_compute_field_maps(
         Which intermediate images to save, where, and which stages to skip.
         True saves all of them to the current working directory and skips the
         temporal consistency step.
+    phase_in_radians : bool, default False
+        Whether the phase is in radians already. It is then used as it is;
+        otherwise it is rescaled to ``[-pi, pi]``.
 
     Returns
     -------
@@ -937,6 +972,7 @@ def unwrap_and_compute_field_maps(
             frames=frames,
             n_cpus=n_cpus,
             debug=debug,
+            phase_in_radians=phase_in_radians,
         )
         # compute_field_maps pairs output frame i with magnitude frame i, so
         # give it the magnitude frames that were unwrapped (as 4D, for 3D

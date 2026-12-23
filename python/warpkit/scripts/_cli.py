@@ -2,8 +2,8 @@
 
 Provides builders for options that are defined identically in several
 ``wk-*`` scripts: ``--version``, ``-n/--n-cpus``, the EPI
-``--total-readout-time`` / ``--phase-encoding-direction`` pair, and the
-``--debug`` family. Also words errors about ``--frame`` for the command line.
+``--total-readout-time`` / ``--phase-encoding-direction`` pair,
+``--phase-in-radians``, ``-v/--verbose``, and the ``--debug`` family. Also words errors about ``--frame`` for the command line.
 """
 
 # Args whose help text is worded per script (``--magnitude``, ``--metadata``,
@@ -12,11 +12,14 @@ Provides builders for options that are defined identically in several
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 
 from warpkit import __version__
 from warpkit.debug import DEBUG_IMAGES, DebugOptions
-from warpkit.utilities import PE_DIRECTIONS
+from warpkit.utilities import PE_DIRECTIONS, setup_logging
+
+logger = logging.getLogger(__name__)
 
 
 def add_version_arg(parser: argparse.ArgumentParser) -> None:
@@ -47,6 +50,52 @@ def add_n_cpus_arg(parser: argparse.ArgumentParser) -> None:
     """
     parser.add_argument(
         "-n", "--n-cpus", type=int, default=4, help="Number of CPUs to use."
+    )
+
+
+def add_verbose_arg(parser: argparse.ArgumentParser) -> None:
+    """Add the standard ``-v/--verbose`` option to an argument parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the option to; modified in place.
+    """
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print the arguments and a message for each frame.",
+    )
+
+
+def start_logging(args: argparse.Namespace) -> None:
+    """Set up logging as asked for with :func:`add_verbose_arg`.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments; logged at DEBUG level.
+    """
+    setup_logging(verbose=args.verbose)
+    logger.debug("arguments: %s", vars(args))
+
+
+def add_phase_in_radians_arg(parser: argparse.ArgumentParser) -> None:
+    """Add the ``--phase-in-radians`` option to an argument parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the option to; modified in place.
+    """
+    parser.add_argument(
+        "--phase-in-radians",
+        action="store_true",
+        help=(
+            "Use the phase as it is, because it is in radians already. By default "
+            "its lowest and highest values are rescaled to -pi and pi."
+        ),
     )
 
 
