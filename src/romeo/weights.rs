@@ -2,7 +2,6 @@
 //! src/weights.jl (flags 1-4; flags 5-6, `magweight` and `magweight2`, are
 //! not ported).
 
-use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use super::Dims;
@@ -145,16 +144,6 @@ fn calculate_weights_impl<T: Copy + Default>(
         return weights;
     }
 
-    // ROMEO's `mag .* mask` pre-pass: a masked-out voxel has magnitude 0
-    let mag: Option<Cow<[f32]>> = inputs.mag.map(|mag| match mask {
-        Some(mask) => mag
-            .iter()
-            .zip(mask)
-            .map(|(&m, &inside)| if inside { m } else { 0.0 })
-            .collect(),
-        None => Cow::Borrowed(mag),
-    });
-
     let mut linearity = vec![0.0f32; n];
     let mut row_weights = vec![0.0f32; nx];
     for (dim, stride) in [1, nx, nx * ny].into_iter().enumerate() {
@@ -195,7 +184,7 @@ fn calculate_weights_impl<T: Copy + Default>(
                             if inner { a * b } else { 0.9 }
                         }),
                 );
-                if let Some(mag) = &mag {
+                if let Some(mag) = inputs.mag {
                     apply_term(
                         w,
                         row_ends(mag, row, len, stride).map(|(a, b)| {
@@ -215,8 +204,10 @@ fn calculate_weights_impl<T: Copy + Default>(
                         }
                     }
                     Some(mask) => {
-                        for ((edge, &w), &inside) in edges.zip(&*w).zip(&mask[row..row + len]) {
-                            edge[dim] = if inside { rescale(w) } else { T::default() };
+                        let starts = &mask[row..row + len];
+                        let ends = &mask[row + stride..row + stride + len];
+                        for ((edge, &w), (&a, &b)) in edges.zip(&*w).zip(starts.iter().zip(ends)) {
+                            edge[dim] = if a & b { rescale(w) } else { T::default() };
                         }
                     }
                 }

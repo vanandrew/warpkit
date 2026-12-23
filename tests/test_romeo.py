@@ -119,6 +119,34 @@ def test_weight_calc_literals(phase, expected):
     )
 
 
+def _edges_inside(mask):
+    """Edges with both voxels in the volume and in the mask, (3, nx, ny, nz)."""
+    inside = np.zeros((3, *mask.shape), dtype=bool)
+    inside[0, :-1] = mask[:-1] & mask[1:]
+    inside[1, :, :-1] = mask[:, :-1] & mask[:, 1:]
+    inside[2, :, :, :-1] = mask[:, :, :-1] & mask[:, :, 1:]
+    return inside
+
+
+@pytest.mark.parametrize("with_mag", [False, True])
+def test_weights_are_zero_on_edges_that_leave_the_mask(with_mag):
+    """An edge needs both its voxels in the mask, whichever side it leaves on;
+    the other edges do not depend on the mask."""
+    from warpkit._core import calculate_weights
+
+    rng = np.random.default_rng(0)
+    phase = rng.uniform(-1, 1, (7, 6, 5)).astype(np.float32)
+    mag = rng.uniform(1, 2, phase.shape).astype(np.float32) if with_mag else None
+    mask = rng.random(phase.shape) < 0.7
+
+    masked = calculate_weights(phase, mag, mask=mask)
+    unmasked = calculate_weights(phase, mag)
+
+    np.testing.assert_array_equal(
+        masked, np.where(_edges_inside(mask), unmasked, 0).astype(np.uint8)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Property tests on the 4D Phase.nii / Mag.nii fixtures — ported from mri.jl
 # ---------------------------------------------------------------------------

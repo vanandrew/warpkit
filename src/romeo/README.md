@@ -29,3 +29,5 @@ A couple of small behavior choices worth knowing:
   tie-breaking across voxels is deterministic.
 - `correct_global` always shifts by whole turns. ROMEO.jl shifts by half a turn
   when the median number of turns falls between two integers.
+- An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
+  leave the mask in the positive direction of an axis.
