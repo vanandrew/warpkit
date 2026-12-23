@@ -1,9 +1,9 @@
 """Helpers for running a function over many argument sets, serially or in parallel.
 
 Provides :func:`run_executor`, which maps a function over an iterator of
-argument tuples using a thread pool, a process pool, or (for a single CPU) a
-synchronous in-thread executor, and :class:`DummyExecutor`, the synchronous
-executor it uses.
+argument tuples using a thread pool or (for a single CPU) a synchronous
+in-thread executor, and :class:`DummyExecutor`, the synchronous executor it
+uses. Threads are enough because the compiled kernels release the GIL.
 """
 
 from collections.abc import Callable, Iterator
@@ -11,7 +11,6 @@ from concurrent.futures import (
     FIRST_COMPLETED,
     Executor,
     Future,
-    ProcessPoolExecutor,
     ThreadPoolExecutor,
     wait,
 )
@@ -86,10 +85,8 @@ class DummyExecutor(Executor):
 
 def run_executor(
     ncpus: int,
-    type: str,
     fn: Callable,
     iterator: Iterator,
-    initializer: Callable | None = None,
     post_fn: Callable | None = None,
 ):
     """Call a function on every argument tuple from an iterator, optionally in parallel.
@@ -97,8 +94,7 @@ def run_executor(
     Each item yielded by ``iterator`` is unpacked as positional arguments to
     ``fn``. With ``ncpus == 1`` every call runs synchronously in the current
     thread (via :class:`DummyExecutor`); otherwise the calls are distributed
-    over a :class:`~concurrent.futures.ThreadPoolExecutor` or
-    :class:`~concurrent.futures.ProcessPoolExecutor` with ``ncpus`` workers.
+    over a :class:`~concurrent.futures.ThreadPoolExecutor` with ``ncpus`` workers.
     Results are passed to ``post_fn`` as they complete, which may be out of
     submission order. The iterator is consumed lazily: at most
     ``2 * ncpus`` calls are queued or running at a time, so only that many
@@ -109,18 +105,11 @@ def run_executor(
     ncpus : int
         Number of workers. ``1`` runs everything serially in the current
         thread.
-    type : str
-        Kind of pool to use when ``ncpus`` is not 1: ``"thread"`` or
-        ``"process"``. Ignored when ``ncpus`` is 1.
     fn : Callable
         Function to call once per item of ``iterator``, with the item unpacked
         as positional arguments.
     iterator : Iterator
         Iterator yielding one tuple of positional arguments per call.
-    initializer : Callable or None, optional
-        Function called with no arguments to initialize each worker. When
-        ``ncpus`` is 1 it is called once in the current thread before any work
-        is run.
     post_fn : Callable or None, optional
         Function called as ``post_fn(idx, result)`` for each completed call,
         where ``idx`` is the zero-based position of the call's arguments in
@@ -129,26 +118,13 @@ def run_executor(
 
     Raises
     ------
-    ValueError
-        If ``ncpus`` is not 1 and ``type`` is neither ``"thread"`` nor
-        ``"process"``.
     Exception
         Any exception raised by a call to ``fn`` is re-raised, whether or not
         ``post_fn`` is given. With a pool (``ncpus`` not 1), calls that have
         not started yet are cancelled; serially, every call has already run
         by the time the exception is raised.
     """
-    # Create executor
-    if ncpus == 1:
-        if initializer is not None:
-            initializer()
-        executor = DummyExecutor()
-    elif type == "thread":
-        executor = ThreadPoolExecutor(ncpus, initializer=initializer)
-    elif type == "process":
-        executor = ProcessPoolExecutor(ncpus, initializer=initializer)
-    else:
-        raise ValueError("type must be either 'thread' or 'process'")
+    executor = DummyExecutor() if ncpus == 1 else ThreadPoolExecutor(ncpus)
 
     # Keep a bounded window of jobs in flight rather than submitting the whole
     # iterator up front: the iterator typically builds a frame's arrays per

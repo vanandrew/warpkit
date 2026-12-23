@@ -14,38 +14,10 @@ from warpkit.unwrap import (
     _select_branch,
     compute_field_maps,
     compute_offset,
-    reject_outliers,
     svd_filtering,
     unwrap_and_compute_field_maps,
     unwrap_phases,
 )
-
-# ---------------------------------------------------------------------------
-# reject_outliers: median + MAD, threshold m=2.0
-# ---------------------------------------------------------------------------
-
-
-def test_reject_outliers_keeps_inliers():
-    """Tightly clustered data (`s = d/mdev` < 2) all survives the m=2.0 cut."""
-    data = np.array([10.0, 10.1, 10.0, 10.1, 10.0])
-    out = reject_outliers(data)
-    assert_allclose(np.sort(out), np.sort(data))
-
-
-def test_reject_outliers_drops_far_value():
-    data = np.array([10.0, 10.1, 10.0, 10.1, 10.0, 50.0])
-    out = reject_outliers(data)
-    assert 50.0 not in out
-    assert_allclose(np.sort(out), np.array([10.0, 10.0, 10.0, 10.1, 10.1]))
-
-
-def test_reject_outliers_zero_mad_returns_all():
-    """If MAD is 0 (all values equal), the function falls back to keeping
-    everything (s = zeros, so all `s < m` is True)."""
-    data = np.array([5.0, 5.0, 5.0, 5.0])
-    out = reject_outliers(data)
-    assert_allclose(out, data)
-
 
 # ---------------------------------------------------------------------------
 # compute_offset: regression-based 2π offset estimation
@@ -445,7 +417,7 @@ def test_branch_selector_recovers_injected_wrap(test_data):
 
 
 def _branch_flip_frame(branch_flip_data, index):
-    """Reconstruct one fixture frame's selector inputs, as mcpc_3d_s would."""
+    """Reconstruct one fixture frame's selector inputs, as _mcpc_3d_s would."""
     from warpkit._core import romeo_unwrap3d
     from warpkit.utilities import create_brain_mask, rescale_phase
 
@@ -530,20 +502,17 @@ def test_romeo_unwrap3d_rejects_unknown_weight_preset():
 
 @pytest.mark.parametrize("index", [0, 1])
 def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
-    """_mcpc_3d_s returns the phase offset mcpc_3d_s computes and, as the
-    selected branch's unwrap, exactly what romeo_unwrap4d gives on the first
-    two echoes with that offset removed."""
+    """_mcpc_3d_s returns the selected branch's phase offset and, as that
+    branch's unwrap, exactly what romeo_unwrap4d gives on the first two echoes
+    with the offset removed."""
     from warpkit._core import romeo_unwrap4d
-    from warpkit.unwrap import _mcpc_3d_s, mcpc_3d_s
+    from warpkit.unwrap import _mcpc_3d_s
 
     _, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask = _branch_flip_frame(
         branch_flip_data, index
     )
     args = (mag0, mag1, phase0, phase1, te0, te1, mask)
     offset, unwrapped_diff, pair = _mcpc_3d_s(*args, voxel_mask=score_mask)
-    public_offset, public_diff = mcpc_3d_s(*args, voxel_mask=score_mask)
-    assert offset.tobytes() == public_offset.tobytes()
-    assert unwrapped_diff.tobytes() == public_diff.tobytes()
     expected_offset = wrap_phase(phase0 - ((te0 * unwrapped_diff) / (te1 - te0)))
     assert offset.tobytes() == expected_offset.tobytes()
 
@@ -595,11 +564,10 @@ def test_unwrap_phases_echo_order_does_not_change_results(test_data):
 def _temporal_reference(unwrapped_data, unwrapped_echo_1, tes, mag, t, masks, thr):
     """The numpy implementation check_temporal_consistency_corr replaced."""
     from warpkit.model import weighted_regression
-    from warpkit.utilities import corr2_coeff, create_brain_mask
+    from warpkit.utilities import create_brain_mask
 
     brain_mask = create_brain_mask(mag[np.argmin(tes)].dataobj[..., t], -1)
-    current = unwrapped_echo_1[brain_mask, t][:, np.newaxis]
-    corr = corr2_coeff(current, unwrapped_echo_1[brain_mask, :]).ravel()
+    corr = np.corrcoef(unwrapped_echo_1[brain_mask, :], rowvar=False)[t]
     indices = np.where(corr > thr)[0]
     mask = masks[..., t] > 0
     mean_voxels = np.mean(unwrapped_echo_1[mask][:, indices], axis=-1)

@@ -10,11 +10,9 @@ from scipy.ndimage import binary_fill_holes, generate_binary_structure
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
-    build_low_pass_filter,
     compute_hausdorff_distance,
     compute_jacobian_determinant,
     convert_warp,
-    corr2_coeff,
     create_brain_mask,
     displacement_field_to_map,
     displacement_map_to_field,
@@ -26,23 +24,14 @@ from warpkit.utilities import (
     get_x_orient_transform,
     invert_displacement_field,
     invert_displacement_maps,
-    normalize,
     reconstruct_displacement_and_field_maps,
     rescale_phase,
     setup_logging,
 )
 
 # ---------------------------------------------------------------------------
-# normalize / rescale_phase
+# rescale_phase
 # ---------------------------------------------------------------------------
-
-
-def test_normalize_maps_to_unit_interval():
-    data = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
-    out = normalize(data)
-    assert out.min() == pytest.approx(0.0)
-    assert out.max() == pytest.approx(1.0)
-    assert_allclose(out, np.array([0.0, 0.25, 0.5, 0.75, 1.0]))
 
 
 def test_rescale_phase_default_range():
@@ -56,39 +45,14 @@ def test_rescale_phase_wide_int16_range_does_not_overflow():
     """int16 phase spanning more than 32767 must be rescaled in float, not in
     the input dtype (where data - min and max - min overflow)."""
     data = np.array([-32000, -16000, 0, 16000, 32000], dtype=np.int16)
-    out = rescale_phase(data, min=data.min(), max=data.max())
+    low, high = cast(float, data.min()), cast(float, data.max())
+    out = rescale_phase(data, min=low, max=high)
     assert_allclose(out, [-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi], atol=1e-12)
 
 
 def test_rescale_phase_rejects_empty_range():
     with pytest.raises(ValueError, match="phase range is empty"):
         rescale_phase(np.zeros(3), min=5, max=5)
-
-
-# ---------------------------------------------------------------------------
-# corr2_coeff
-# ---------------------------------------------------------------------------
-
-
-def test_corr2_coeff_identical():
-    a = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]]).T
-    b = a.copy()
-    assert_allclose(corr2_coeff(a, b), np.ones((3, 3)))
-
-
-def test_corr2_coeff_negative():
-    a = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]]).T
-    b = -a
-    assert_allclose(corr2_coeff(a, b), -np.ones((3, 3)))
-
-
-def test_corr2_coeff_known():
-    rng = np.random.default_rng(42)
-    size = 10
-    a = rng.random((size, size))
-    b = rng.random((size, 1))
-    expected = np.array([np.corrcoef(b[:, 0], a[:, i])[0, 1] for i in range(size)])
-    assert_allclose(corr2_coeff(b, a).ravel(), expected)
 
 
 # ---------------------------------------------------------------------------
@@ -198,20 +162,6 @@ def test_setup_logging_with_file(tmp_path):
 def test_setup_logging_no_file_does_not_raise():
     # smoke test: the no-file branch just adds a stdout handler.
     setup_logging(None)
-
-
-# ---------------------------------------------------------------------------
-# build_low_pass_filter
-# ---------------------------------------------------------------------------
-
-
-def test_build_low_pass_filter_returns_butterworth():
-    b, a = build_low_pass_filter(tr_in_sec=1.0, critical_freq=0.1, filter_order=4)
-    # Butterworth IIR with order 4 → 5-tap b and a coefficients.
-    assert b.shape == (5,)
-    assert a.shape == (5,)
-    # a[0] is normalized to 1.0 for SciPy butterworth output.
-    assert a[0] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------

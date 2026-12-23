@@ -4,7 +4,7 @@ This module holds the helpers shared by the MEDIC pipeline and the ``wk-*``
 command-line tools: conversion between field maps (Hz) and displacement maps
 (mm), conversion between displacement maps, displacement fields and the
 ITK/FSL/ANTs/AFNI warp conventions, warp inversion and resampling, Jacobian
-determinants, brain masking, phase rescaling, filtering and logging setup.
+determinants, brain masking, phase rescaling and logging setup.
 """
 
 import itertools
@@ -17,7 +17,6 @@ from typing import Any, cast
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from scipy import signal
 from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
@@ -157,58 +156,6 @@ def setup_logging(log_file: str | None = None) -> None:
         format="[%(asctime)s] %(levelname)s: %(message)s",
         handlers=handlers,
     )
-
-
-def normalize(data: npt.NDArray) -> npt.NDArray:
-    """Min-max normalize an array to the range [0, 1].
-
-    Parameters
-    ----------
-    data : numpy.ndarray
-        Array to normalize. It should not be constant, because the range
-        ``max - min`` is used as the divisor.
-
-    Returns
-    -------
-    numpy.ndarray
-        Array of the same shape with its minimum mapped to 0 and its maximum
-        mapped to 1.
-    """
-    return (data - np.min(data)) / (np.max(data) - np.min(data))
-
-
-def corr2_coeff(a: npt.NDArray, b: npt.NDArray) -> npt.NDArray:
-    """Compute Pearson correlation coefficients between the columns of two arrays.
-
-    Parameters
-    ----------
-    a : numpy.ndarray
-        First 2D array, shape ``(n, p)``. Each column is one variable with
-        ``n`` observations.
-    b : numpy.ndarray
-        Second 2D array, shape ``(n, q)``, with the same number of rows as
-        ``a``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Array of shape ``(p, q)`` whose element ``[i, j]`` is the correlation
-        between column ``i`` of ``a`` and column ``j`` of ``b``.
-    """
-    # Transpose A and B
-    a = a.T
-    b = b.T
-
-    # Rowwise mean of input arrays & subtract from input arrays themeselves
-    a_ma = a - a.mean(axis=1, keepdims=True)
-    b_mb = b - b.mean(axis=1, keepdims=True)
-
-    # Sum of squares across rows
-    ss_a = (a_ma**2).sum(axis=1, keepdims=True)
-    ss_b = (b_mb**2).sum(axis=1, keepdims=True).T
-
-    # Finally get corr coeff
-    return np.dot(a_ma, b_mb.T) / np.sqrt(np.dot(ss_a, ss_b))
 
 
 def rescale_phase(
@@ -1284,7 +1231,6 @@ def invert_displacement_maps(
 
     run_executor(
         ncpus=n_cpus,
-        type="thread",
         fn=invert_frame,
         iterator=frames(),
         post_fn=store_frame,
@@ -1711,43 +1657,6 @@ def convert_warp(
     _check_warp(in_warp, in_type, "Input")
     _check_warp(in_warp, out_type, "Output")
     return _finish_warp(_convert_components(in_warp, in_type, out_type), out_type)
-
-
-def build_low_pass_filter(
-    tr_in_sec: float,
-    critical_freq: float = 0.01,
-    filter_order: int = 6,
-) -> tuple[npt.NDArray, npt.NDArray]:
-    """Design a Butterworth low-pass IIR filter for a time series.
-
-    Parameters
-    ----------
-    tr_in_sec : float
-        Repetition time (sampling interval) in seconds.
-    critical_freq : float, default 0.01
-        Cutoff frequency in Hz. Must be below the Nyquist frequency
-        ``1 / (2 * tr_in_sec)``.
-    filter_order : int, default 6
-        Order of the filter.
-
-    Returns
-    -------
-    b : numpy.ndarray
-        Numerator coefficients of the filter transfer function.
-    a : numpy.ndarray
-        Denominator coefficients of the filter transfer function.
-    """
-
-    fs = 1.0 / tr_in_sec  # Sampling frequency (Hz)
-    fn = fs / 2.0  # Nyquist frequency (Hz)
-    w0_cutoff = critical_freq / fn  # Normalized cutoff frequency
-    b, a = cast(
-        tuple[npt.NDArray, npt.NDArray],
-        signal.iirfilter(
-            filter_order, w0_cutoff, btype="lowpass", output="ba", ftype="butter"
-        ),
-    )
-    return b, a
 
 
 def compute_hausdorff_distance(

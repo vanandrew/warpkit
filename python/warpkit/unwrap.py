@@ -57,31 +57,6 @@ from .utilities import (
 BRANCH_CANDIDATES = (-1, 0, 1)
 
 
-def reject_outliers(data, m=2.0):
-    """Remove outliers from an array using a median-absolute-deviation test.
-
-    Parameters
-    ----------
-    data : numpy.ndarray
-        1D array of values to filter.
-    m : float, default 2.0
-        Cutoff, in units of the median absolute deviation from the median.
-        Elements whose absolute deviation from the median is at least ``m``
-        times the median absolute deviation are removed.
-
-    Returns
-    -------
-    numpy.ndarray
-        The elements of ``data`` that are not outliers, in their original
-        order. If the median absolute deviation is zero, every element is kept
-        (for ``m > 0``).
-    """
-    d = np.abs(data - np.median(data))
-    mdev = np.median(d)
-    s = d / mdev if mdev else np.zeros(len(d))
-    return data[s < m]
-
-
 def get_dual_echo_fieldmap(phases, tes, mags, mask):
     """Unwrap multi-echo phase and compute a field map from the first two echoes.
 
@@ -424,7 +399,7 @@ def _select_branch(
     return min(consistent, key=lambda n: abs(fields[n])), scores
 
 
-def mcpc_3d_s(
+def _mcpc_3d_s(
     mag0: npt.NDArray[np.float32],
     mag1: npt.NDArray[np.float32],
     phase0: npt.NDArray[np.float32],
@@ -433,7 +408,7 @@ def mcpc_3d_s(
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     voxel_mask: npt.NDArray[np.bool_] | None = None,
-):
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray[np.float32]]:
     """Estimate the per-voxel phase offset with MCPC-3D-S.
 
     The complex phase difference between the two echoes is unwrapped in 3D
@@ -463,34 +438,6 @@ def mcpc_3d_s(
     voxel_mask : numpy.ndarray or None, default None
         Brain mask used to score the branch candidates, shape ``(x, y, z)``.
         If None, it is computed as ``create_brain_mask(mag0, -2)``.
-
-    Returns
-    -------
-    phase_offset : numpy.ndarray
-        Phase offset in radians, in ``[-pi, pi]``, shape ``(x, y, z)``.
-    unwrapped_diff : numpy.ndarray
-        Unwrapped phase difference ``phase1 - phase0`` in radians after branch
-        selection, shape ``(x, y, z)``.
-    """
-    phase_offset, unwrapped_diff, _ = _mcpc_3d_s(
-        mag0, mag1, phase0, phase1, te0, te1, mask, voxel_mask
-    )
-    return phase_offset, unwrapped_diff
-
-
-def _mcpc_3d_s(
-    mag0: npt.NDArray[np.float32],
-    mag1: npt.NDArray[np.float32],
-    phase0: npt.NDArray[np.float32],
-    phase1: npt.NDArray[np.float32],
-    te0: np.float32 | float,
-    te1: np.float32 | float,
-    mask: npt.NDArray[np.bool_],
-    voxel_mask: npt.NDArray[np.bool_] | None = None,
-) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray[np.float32]]:
-    """Run :func:`mcpc_3d_s` and also return the selected branch's unwrap.
-
-    Parameters are those of :func:`mcpc_3d_s`.
 
     Returns
     -------
@@ -663,7 +610,7 @@ def unwrap_phase(
         tes[0],
         tes[1],
         mask_data,
-        # mcpc_3d_s scores branches over the eroded brain mask of echo 0; reuse
+        # _mcpc_3d_s scores branches over the eroded brain mask of echo 0; reuse
         # the shared base when echo 0 is the shortest echo
         voxel_mask=_finish_brain_mask(brain_mask_base, -2) if echo_idx == 0 else None,
     )
@@ -746,7 +693,6 @@ def check_temporal_consistency_corr(
     frame_idx,
     masks: npt.NDArray,
     threshold: float = 0.98,
-    echo_1_frames: npt.NDArray | None = None,
     echo_1_sum: npt.NDArray | None = None,
 ):
     """Make one frame's unwrapping solution temporally consistent.
@@ -788,9 +734,6 @@ def check_temporal_consistency_corr(
     threshold : float, default 0.98
         Minimum correlation with frame ``t`` for a frame to contribute to the
         voxelwise average.
-    echo_1_frames : numpy.ndarray or None, default None
-        Ignored. Accepted for backwards compatibility: it was a frame-major
-        copy of ``unwrapped_echo_1`` that sped up the voxelwise average.
     echo_1_sum : numpy.ndarray or None, default None
         ``warpkit._core.sum_frames(unwrapped_echo_1)``, shape ``(x, y, z)``.
         Optional: when every frame correlates with frame ``t``, the voxelwise
@@ -798,7 +741,6 @@ def check_temporal_consistency_corr(
         with the same result. Compute it once when calling this for many
         frames.
     """
-    del echo_1_frames  # accepted for backwards compatibility; no longer needed
     logging.info(f"Computing temporal consistency check for frame: {t}")
 
     # generate brain mask (with 1 voxel erosion)
@@ -1303,7 +1245,6 @@ def unwrap_phases(
     # per-frame array pickling and per-worker memory copies.
     run_executor(
         ncpus=n_cpus,
-        type="thread",
         fn=unwrap_phase,
         iterator=phase_iterator(
             phase, mag, tes, mask, frames, automask, automask_dilation
@@ -1344,7 +1285,6 @@ def unwrap_phases(
 
         run_executor(
             ncpus=n_cpus,
-            type="thread",
             fn=check_frame,
             iterator=temporal_consistency_iterator(
                 unwrapped, unwrapped_echo_1, tes, mag, frames, new_masks
@@ -1486,7 +1426,6 @@ def compute_field_maps(
 
     run_executor(
         ncpus=n_cpus,
-        type="thread",
         fn=compute_field_map,
         iterator=field_map_iterator(unwrapped_arr, mag, tes),
         post_fn=post_field_map,
