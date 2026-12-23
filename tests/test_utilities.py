@@ -1166,7 +1166,11 @@ def test_split_affine_matches_transforms3d():
     rng = np.random.default_rng(0)
     for i in range(500):
         affine = np.eye(4)
-        rotation = np.eye(3) if i % 5 == 0 else Rotation.random(rng=rng).as_matrix()
+        rotation = (
+            np.eye(3)
+            if i % 5 == 0
+            else Rotation.from_quat(rng.normal(size=4)).as_matrix()
+        )
         flips = np.diag(rng.choice([-1.0, 1.0], 3))
         shears = np.eye(3)
         if i % 2:
@@ -1184,6 +1188,16 @@ def test_split_affine_matches_transforms3d():
 def test_split_affine_needs_an_affine():
     with pytest.raises(ValueError, match="no affine"):
         _split_affine(None)
+
+
+@pytest.mark.parametrize(
+    "function",
+    [compute_jacobian_determinant, invert_displacement_field, get_ras_orient_transform],
+)
+def test_warp_functions_need_an_affine(function):
+    field = nib.Nifti1Image(np.zeros((4, 4, 4, 3), dtype=np.float32), None)
+    with pytest.raises(ValueError, match="no affine"):
+        function(field)
 
 
 def test_warpkit_does_not_import_test_dependencies():

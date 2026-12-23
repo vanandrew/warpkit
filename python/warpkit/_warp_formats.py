@@ -88,7 +88,14 @@ def get_x_orient_transform(
         ``(N, 2)`` array for :meth:`nibabel.Nifti1Image.as_reoriented`.
     from_canonical : numpy.ndarray
         Orientation transform from ``x`` back to the image orientation.
+
+    Raises
+    ------
+    ValueError
+        If the image has no affine.
     """
+    if img.affine is None:
+        raise ValueError("The image has no affine.")
     img_orientation = nib.orientations.io_orientation(img.affine)
     x_orientation = nib.orientations.axcodes2ornt(x)
     return (

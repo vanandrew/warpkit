@@ -12,6 +12,7 @@ from scipy.ndimage import (
     binary_dilation,
     binary_erosion,
     binary_fill_holes,
+    find_objects,
     generate_binary_structure,
 )
 from scipy.ndimage import label as nd_label
@@ -171,15 +172,25 @@ def get_largest_connected_component(
     structure = generate_binary_structure(values.ndim, values.ndim)
     largest: npt.NDArray[np.bool_] = np.zeros(values.shape, dtype=np.bool_)
     best = (0, 0)
-    for value in np.unique(values[values != 0]):
-        labels, _ = nd_label(values == value, structure)
+    # number the values from 1, for find_objects: each is then labelled only
+    # within its bounding box, not once over the whole image
+    distinct, numbers = np.unique(values, return_inverse=True)
+    boxes = find_objects(numbers.reshape(values.shape) + 1)
+    for value, box in zip(distinct, boxes, strict=True):
+        if value == 0 or box is None:
+            continue
+        labels, _ = nd_label(values[box] == value, structure)
         # voxel count of each component (label 0 is everything else); argmax
         # takes the lowest label, the one that starts first
         areas = np.bincount(labels.ravel())[1:]
         component = labels == int(np.argmax(areas)) + 1
-        rank = (int(areas.max()), -int(np.argmax(component)))
+        first = np.unravel_index(int(np.argmax(component)), component.shape)
+        start = [int(i) + side.start for i, side in zip(first, box, strict=True)]
+        rank = (int(areas.max()), -int(np.ravel_multi_index(start, values.shape)))
         if rank > best:
-            best, largest = rank, component
+            best = rank
+            largest[...] = False
+            largest[box] = component
     return largest
 
 
