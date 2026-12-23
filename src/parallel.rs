@@ -386,6 +386,18 @@ impl<'a, T: Copy> SharedMut<'a, T> {
         assert!(i < self.len);
         unsafe { *self.ptr.add(i) = value };
     }
+
+    /// The `len` elements from `start` on, for a chunk that owns them all.
+    ///
+    /// # Safety
+    /// Nothing else may access these elements while the slice is in use.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice_mut(&self, start: usize, len: usize) -> &mut [T] {
+        assert!(start <= self.len && len <= self.len - start);
+        // SAFETY: in bounds as just checked, and the caller has them to itself.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(start), len) }
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ imaging/linear-algebra crate for them. The Rust crate's only dependencies are
 The ROMEO and warp modules are step-for-step ports of the earlier C++
 implementation (`include/` before the Rust switch). Built without FMA contraction
 (`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
-outputs for the warp kernels. ROMEO differs from it, and from ROMEO.jl, only in
+outputs for the warp kernels, apart from Lanczos resampling and the inversion of
+displacement maps, which agree with it to rounding. ROMEO differs from it, and from ROMEO.jl, only in
 the ways `src/romeo/README.md` lists; add to that list if you change its
 results. Rust never fuses multiply-adds by itself, so keep arithmetic in the
 order it is written: do not reach for `mul_add` or reassociate sums in the
@@ -48,10 +49,15 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   it once, keep no frame, and let `write_output` write them as they come. Only a
   series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
   whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
-  a float64 copy stays on the image. `wk-apply-warp`
-  reads, resamples and writes one frame at a time through `_frame_writer.py`:
+  a float64 copy stays on the image. `wk-apply-warp` reads frames in order on the
+  calling thread (a compressed file cannot be read in any other order), resamples
+  several at a time and writes them in order through `_frame_writer.py`
+  (`run_executor(in_order=True)`, at most two frames per CPU in memory):
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
-  both of which read (and may cache) the whole series.
+  both of which read (and may cache) the whole series. Keep the work per frame in
+  numpy and the kernels. Building nibabel images or working out orientations for
+  every frame is many small Python steps, which threads can only take in turn:
+  use `_ras_grid` (remembered per grid), `_map_to_vectors` and `_resample_frame`.
 - `python/warpkit/utilities.py` is only the public door to the helpers, which
   live by subject in private modules: `_masks.py` (brain masks, morphology),
   `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
@@ -81,7 +87,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   together, and nested limits only lower it. A function with an `n_cpus`
   argument is decorated with `@limits_cpus(default=...)` and passes
   `thread_count()` to `run_executor`, which spreads frames first and gives the
-  kernels the CPUs left over. No environment variable sets the number.
+  kernels the CPUs left over. Results come as they finish, or in order with
+  `in_order=True`. No environment variable sets the number.
 - `python/warpkit/_progress.py` — status messages. Wrap a processing stage in
   `Stage(title, total)` and call `step()` from the thread that collects the
   results (`post_fn`). `TerminalHandler` draws stages in place; log files get
@@ -127,7 +134,18 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   handling), so outputs match the old ITK build bit for bit on axis-aligned
   grids and to ~1e-13 on oblique ones (ITK inverted the index-to-physical
   matrix with an SVD; we use the exact adjugate). Keep that structure when
-  editing them: `tests/test_itk_reference.py` checks them against outputs
+  editing them. Two are arranged for speed instead and match to rounding
+  (~1e-14 of the image's largest value, ~1e-13 mm): `interpolate_lanczos` sums
+  one axis at a time with weights from three sines and cosines, and
+  `invert_along_axis` inverts a map line by line when it moves points along one
+  voxel axis, as MEDIC's always do. Any other map goes through `invert_field`,
+  and tests hold the two inversions together. Where rounding could decide if a
+  point is inside the grid or if the iteration goes on (`CLOSE_CALL`),
+  `invert_along_axis` gives up and the map is inverted as a field. A field that
+  folds over itself has no inverse: there the iteration magnifies rounding
+  errors, so compare inversions on smooth fields. `resample` returns undisplaced voxels as they
+  are when input and output share a grid.
+  `tests/test_itk_reference.py` checks them against outputs
   recorded from the ITK build (`tests/data/itk_reference/`, made by
   `scripts/generate-itk-reference.py`, which only runs on the old build).
   `src/geometry.rs` has the 3x3 matrix and grid helpers; `src/parallel.rs`

@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
+from warpkit._warp_formats import _map_to_vectors
 from warpkit.distortion import medic
 from warpkit.scripts.convert_warp import convert_warp as convert_warp_files
 from warpkit.utilities import (
@@ -484,7 +485,7 @@ def test_map_moves_content_along_its_voxel_axis(fmt, axis, storage, tilt):
 
 def test_map_to_field_rejects_what_no_converter_can_read():
     affine = _affine("RAS", 0)
-    with pytest.raises(ValueError, match="must be 4D or 5D"):
+    with pytest.raises(ValueError, match="must be 3D or 4D"):
         displacement_map_to_field(
             nib.Nifti1Image(np.zeros((*SHAPE, 2, 2), np.float32), affine), axis="j"
         )
@@ -575,3 +576,15 @@ def test_inverting_a_map_does_not_depend_on_tilt(frames, tmp_path):
     # the single-frame inverter caps its steps by the largest voxel-scaled
     # residual, which rounding can shift slightly
     assert_allclose(tilted, flat, atol=1e-4)
+
+
+def test_vectors_of_a_map_are_products_in_double_precision():
+    """Whatever type NumPy gives the product of a float32 array and a scalar."""
+    data = np.random.default_rng(0).normal(0, 3, (6, 5, 4)).astype(np.float32)
+    img = nib.Nifti1Image(data, _affine("LAS", 20))
+    unit = nib.Nifti1Image(np.ones_like(data), img.affine)
+    direction = _map_to_vectors(np.asarray(unit.dataobj), unit, "j", "itk")[0, 0, 0]
+    assert np.count_nonzero(direction) > 1
+    vectors = _map_to_vectors(data, img, "j", "itk")
+    assert vectors.dtype == np.float64
+    assert_array_equal(vectors, data.astype(np.float64)[..., None] * direction)

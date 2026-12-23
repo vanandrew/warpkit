@@ -1,4 +1,5 @@
-"""Image interpolation modes of the resampler, checked against scipy."""
+"""Image interpolation modes of the resampler, checked against scipy and, for
+Lanczos, a plain numpy sum."""
 
 import sys
 from typing import Any
@@ -12,9 +13,14 @@ from scipy.ndimage import map_coordinates
 
 from warpkit import _core
 from warpkit.concurrency import cpu_limit
+from warpkit.scripts._transform_chain import TransformStep
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.apply_warp import main as apply_warp_main
-from warpkit.utilities import INTERPOLATIONS, resample_image
+from warpkit.utilities import (
+    INTERPOLATIONS,
+    displacement_map_to_field,
+    resample_image,
+)
 
 SHAPE = (14, 11, 9)
 
@@ -49,13 +55,26 @@ def _source_index(image_affine, out_affine, field) -> np.ndarray:
     return np.moveaxis(source, -1, 0)
 
 
+def _lanczos(image, source) -> np.ndarray:
+    """Lanczos-windowed sinc, radius 5, at the points `source` (3, n), with zeros
+    around the image."""
+    weights = []
+    for size, x in zip(image.shape, source, strict=True):
+        base = np.floor(x)[:, None]
+        voxel = np.arange(size)
+        distance = x[:, None] - voxel
+        used = (voxel >= base - 4) & (voxel <= base + 5)
+        weights.append(np.where(used, np.sinc(distance) * np.sinc(distance / 5), 0))
+    return np.einsum("ijk,ni,nj,nk->n", image, *weights, optimize=True)
+
+
 def _load(path) -> nib.Nifti1Image:
     return nib.Nifti1Image.from_filename(path)
 
 
-@pytest.mark.parametrize("mode", sorted(SCIPY))
+@pytest.mark.parametrize("mode", INTERPOLATIONS)
 @pytest.mark.parametrize("shape", [SHAPE, (14, 11, 1), (2, 3, 9)])
-def test_matches_scipy_across_grids(mode, shape):
+def test_matches_reference_across_grids(mode, shape):
     """Different input and output grids, both tilted, with points inside, in the
     outer half voxel and outside the input."""
     in_affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0))
@@ -72,8 +91,11 @@ def test_matches_scipy_across_grids(mode, shape):
     inside = ((source >= -0.5) & (source < size - 0.5)).all(axis=0)
     beyond_centers = ((source < 0) | (source > size - 1)).any(axis=0)
     assert inside.any() and (~inside).any() and (inside & beyond_centers).any()
-    expected = map_coordinates(image, source, **SCIPY[mode])
-    assert_allclose(out[inside], expected[inside], atol=1e-9)
+    if mode == "lanczos":
+        expected = _lanczos(image, source[:, inside])
+    else:
+        expected = map_coordinates(image, source[:, inside], **SCIPY[mode])
+    assert_allclose(out[inside], expected, atol=1e-9)
     assert_array_equal(out[~inside], 0)
 
 
@@ -90,15 +112,54 @@ def test_identity_and_whole_voxel_shift_return_the_input(mode):
     assert_array_equal(shifted.get_fdata()[-2:], 0)
 
 
+@pytest.mark.parametrize(
+    "offset",
+    # -1e-17 is so close to voxel 0 that its distance from voxel -1 rounds to 1
+    [-1e-17, -1e-300, 1e-300, 1e-160, 1e-100, 1e-14, 1e-6, 0.5, 1 - 1e-6, 1 - 1e-14],
+)
+def test_lanczos_next_to_a_voxel(offset):
+    """Points at, or a rounding error away from, a voxel's centre."""
+    image = np.random.default_rng(0).standard_normal(SHAPE)
+    field = np.zeros((*SHAPE, 3))
+    field[..., 1] = offset
+    out = _core.resample(
+        image, np.zeros(3), np.eye(3), np.ones(3), np.array(SHAPE, dtype=float),
+        np.zeros(3), np.eye(3), np.ones(3), field,
+        np.zeros(3), np.eye(3), np.ones(3),
+    )  # fmt: skip
+    source = np.indices(SHAPE).astype(float)
+    source[1] += offset
+    inside = source[1] < SHAPE[1] - 0.5
+    assert_allclose(out[inside], _lanczos(image, source[:, inside]), atol=1e-13)
+    assert_array_equal(out[~inside], 0)
+
+
+@pytest.mark.parametrize("mode", INTERPOLATIONS)
+def test_undisplaced_voxels_keep_their_value(mode):
+    """To the last bit, on a tilted grid too, and whatever is next to them."""
+    affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0))
+    data = np.random.default_rng(0).standard_normal(SHAPE)
+    data[5, 5, 5] = np.nan
+    image = nib.Nifti1Image(data, affine)
+    field = np.zeros((*SHAPE, 3))
+    field[8:, ..., 1] = 1.0
+    out = resample_image(image, image, nib.Nifti1Image(field, affine), mode)
+    assert_array_equal(out.get_fdata()[:8], data[:8])
+
+
 @pytest.mark.parametrize("mode", ["nearest", "linear"])
-def test_nan_reaches_only_points_that_use_it(mode):
+@pytest.mark.parametrize("shift", [0, 1])
+def test_nan_reaches_only_points_that_use_it(mode, shift):
     affine = np.eye(4)
     data = np.ones(SHAPE)
     data[5, 5, 5] = np.nan
     image = nib.Nifti1Image(data, affine)
-    field = nib.Nifti1Image(np.zeros((*SHAPE, 3)), affine)
-    out = resample_image(image, image, field, mode).get_fdata()
-    assert_array_equal(np.isnan(out), np.isnan(data))
+    field = np.zeros((*SHAPE, 3))
+    field[..., 0] = shift
+    out = resample_image(image, image, nib.Nifti1Image(field, affine), mode)
+    expected = np.zeros(SHAPE, bool)
+    expected[5 - shift, 5, 5] = True
+    assert_array_equal(np.isnan(out.get_fdata()), expected)
 
 
 def test_lanczos_is_the_default():
@@ -132,6 +193,79 @@ def test_unknown_mode_is_rejected(tmp_path):
             interpolation="bogus",
         )
     assert not (tmp_path / "out.nii").exists()
+
+
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("kind", ["map", "field", "steps"])
+def test_series_do_not_depend_on_thread_count(tmp_path, extension, kind):
+    """Frames are resampled several at a time and written in order, each as
+    resample_image gives it, on a grid that is not stored in RAS order."""
+    rng = np.random.default_rng(0)
+    shape, n_frames = (12, 10, 9), 23
+    affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0)) @ np.diag([-1, 1, 1, 1])
+    series = nib.Nifti1Image(
+        rng.integers(-900, 900, (*shape, n_frames)).astype(np.int16), affine
+    )
+    maps = nib.Nifti1Image(
+        rng.uniform(-4, 4, (*shape, n_frames)).astype(np.float32), affine
+    )
+    nib.save(series, tmp_path / f"in{extension}")
+    nib.save(maps, tmp_path / f"map{extension}")
+    # a file holds the affine in float32
+    series, maps = (
+        _load(tmp_path / f"in{extension}"),
+        _load(tmp_path / f"map{extension}"),
+    )
+    affine = series.affine
+    fields = [
+        displacement_map_to_field(maps, axis="j", frame=t) for t in range(n_frames)
+    ]
+    stacked = np.stack([f.get_fdata() for f in fields], axis=3)
+    nib.save(nib.Nifti1Image(stacked, affine), tmp_path / f"field{extension}")
+
+    transform = tmp_path / f"{'field' if kind == 'field' else 'map'}{extension}"
+    how: dict[str, Any] = {
+        "map": {
+            "transform": [transform],
+            "transform_type": "map",
+            "phase_encoding_axis": "j",
+        },
+        "field": {"transform": [transform], "transform_type": "field"},
+        "steps": {"steps": [TransformStep("map", [transform], axis="j")]},
+    }[kind]
+    outputs = []
+    for n_cpus in (1, 4):
+        out = tmp_path / f"out{n_cpus}{extension}"
+        apply_warp(input=tmp_path / f"in{extension}", output=out, n_cpus=n_cpus, **how)
+        outputs.append(np.asarray(_load(out).dataobj))
+    assert_array_equal(outputs[1], outputs[0])
+
+    first = nib.Nifti1Image(np.asarray(series.dataobj)[..., 0], affine)
+    for t in range(n_frames):
+        frame = nib.Nifti1Image(np.asarray(series.dataobj)[..., t], affine)
+        expected = resample_image(first, frame, fields[t]).get_fdata()
+        assert_array_equal(outputs[0][..., t], expected.astype(np.float32))
+
+
+def test_no_output_is_left_when_a_frame_cannot_be_read(tmp_path, monkeypatch):
+    """The error comes from one of the threads."""
+    series = nib.Nifti1Image(np.ones((6, 5, 4, 12), np.float32), np.eye(4))
+    maps = nib.Nifti1Image(np.ones((6, 5, 4, 12), np.float32), np.eye(4))
+
+    def fail(*_args) -> None:
+        raise OSError("cannot read")
+
+    monkeypatch.setattr("warpkit.scripts._transform_chain._map_to_vectors", fail)
+    with pytest.raises(OSError, match="cannot read"):
+        apply_warp(
+            input=series,
+            transform=[maps],
+            output=tmp_path / "out.nii",
+            transform_type="map",
+            phase_encoding_axis="j",
+            n_cpus=4,
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_results_do_not_depend_on_thread_count():

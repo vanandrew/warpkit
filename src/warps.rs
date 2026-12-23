@@ -6,8 +6,10 @@
 //! WarpImageFilter with a Lanczos WindowedSincInterpolateImageFunction,
 //! DisplacementFieldJacobianDeterminantFilter, HausdorffDistanceImageFilter).
 //! Each follows the corresponding ITK algorithm step for step, including its
-//! boundary handling, and is checked against outputs recorded from the ITK
-//! build (tests/test_itk_reference.py).
+//! boundary handling, with two exceptions that change the rounding: the Lanczos
+//! interpolation sums the same terms in another order, and a displacement map
+//! along one voxel axis is inverted line by line. All are checked against outputs
+//! recorded from the ITK build (tests/test_itk_reference.py).
 //!
 //! Conventions: every image is a Fortran-ordered buffer whose first three
 //! axes are voxel indices (i, j, k); a vector field has a trailing axis of 3
@@ -17,6 +19,7 @@
 //! mm.
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
 use crate::geometry::{Grid, Index3, Mat3, Vec3, det3_rows, floor_index, inverse, mul};
@@ -216,13 +219,95 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
+/// How near a limit, in voxels, a value may be before rounding could put it on
+/// either side. Far above the rounding errors of an inversion that converges.
+const CLOSE_CALL: f64 = 1e-9;
+
+/// When an inversion stops: after `iterations` steps, or once the largest
+/// voxel-scaled residual is <= 0.1 or the mean is <= 0.001.
+struct Convergence {
+    iterations: i64,
+    verbose: bool,
+    /// steps begun so far
+    iteration: i64,
+    max_error: f64,
+    mean_error: f64,
+}
+
+impl Convergence {
+    const MAX_ERROR_TOLERANCE: f64 = 0.1;
+    const MEAN_ERROR_TOLERANCE: f64 = 0.001;
+
+    fn new(iterations: i64, verbose: bool) -> Self {
+        if verbose {
+            println!("Maximum number of iterations: {iterations}");
+            println!(
+                "Max error tolerance threshold: {}",
+                fmt_g(Self::MAX_ERROR_TOLERANCE)
+            );
+            println!(
+                "Mean error tolerance threshold: {}",
+                fmt_g(Self::MEAN_ERROR_TOLERANCE)
+            );
+        }
+        Convergence {
+            iterations,
+            verbose,
+            iteration: 0,
+            max_error: f64::MAX,
+            mean_error: f64::MAX,
+        }
+    }
+
+    /// Whether to take another step. A NaN mean ends the inversion.
+    fn begin_step(&mut self) -> bool {
+        let continuing = self.iteration < self.iterations
+            && self.max_error > Self::MAX_ERROR_TOLERANCE
+            && self.mean_error > Self::MEAN_ERROR_TOLERANCE;
+        if continuing {
+            if self.verbose {
+                println!(
+                    "Iteration {}: mean error norm = {}, max error norm = {}",
+                    self.iteration,
+                    fmt_g(self.mean_error),
+                    fmt_g(self.max_error)
+                );
+            }
+            self.iteration += 1;
+        }
+        continuing
+    }
+
+    /// Whether an error is so close to its tolerance that rounding decides if the
+    /// inversion goes on.
+    fn is_close_call(&self) -> bool {
+        (self.max_error - Self::MAX_ERROR_TOLERANCE).abs() < CLOSE_CALL
+            || (self.mean_error - Self::MEAN_ERROR_TOLERANCE).abs() < CLOSE_CALL
+    }
+
+    /// Record the residual of the current estimate, given as the sum and the
+    /// largest value in each slab, and return the step's damping factor.
+    fn measured(&mut self, slabs: &[(f64, f64)], num_voxels: usize) -> f64 {
+        self.mean_error = 0.0;
+        self.max_error = 0.0;
+        // in slab order, so the sum does not depend on thread scheduling
+        for &(sum, max) in slabs {
+            self.mean_error += sum;
+            if self.max_error < max {
+                self.max_error = max;
+            }
+        }
+        self.mean_error /= num_voxels as f64;
+        if self.iteration == 1 { 0.75 } else { 0.5 }
+    }
+}
+
 /// Iteratively invert a displacement field (the fixed-point scheme of
 /// itk::InvertDisplacementFieldImageFilter, as modified for warpkit).
 ///
 /// Each iteration composes the field with the current inverse estimate and
 /// steps the estimate against the residual, damped by epsilon and capped at
-/// epsilon times the largest residual. Stops after `iterations` steps or once
-/// the largest voxel-scaled residual is <= 0.1 or the mean is <= 0.001. The
+/// epsilon times the largest residual, until [`Convergence`] stops it. The
 /// inverse is pinned to zero on the outer face of the grid.
 ///
 /// `field` is the forward field and `inverse` the output, both
@@ -234,9 +319,6 @@ pub fn invert_field(
     verbose: bool,
     inverse: &mut [f64],
 ) {
-    const MAX_ERROR_TOLERANCE: f64 = 0.1;
-    const MEAN_ERROR_TOLERANCE: f64 = 0.001;
-
     let n = grid.num_voxels();
     inverse.fill(0.0);
     if n == 0 {
@@ -252,46 +334,13 @@ pub fn invert_field(
 
     let forward = VectorField { data: field, grid };
 
-    let mut max_error = f64::MAX;
-    let mut mean_error = f64::MAX;
-    let mut iteration: i64 = 0;
-
-    if verbose {
-        println!("Maximum number of iterations: {iterations}");
-        println!(
-            "Max error tolerance threshold: {}",
-            fmt_g(MAX_ERROR_TOLERANCE)
-        );
-        println!(
-            "Mean error tolerance threshold: {}",
-            fmt_g(MEAN_ERROR_TOLERANCE)
-        );
-    }
-
-    // Per-slab partial sums, combined in slab order so the result does not
-    // depend on thread scheduling.
-    let num_slabs = (grid.size[2] as usize).max(1);
-    let mut slab_sum = vec![0.0; num_slabs];
-    let mut slab_max = vec![0.0; num_slabs];
+    let num_slabs = grid.size[2] as usize;
     let slab_size = n / num_slabs;
+    // sum and largest value of the residual norm in each slab
+    let mut slabs = vec![(0.0, 0.0); num_slabs];
 
-    loop {
-        let continuing = iteration < iterations
-            && max_error > MAX_ERROR_TOLERANCE
-            && mean_error > MEAN_ERROR_TOLERANCE;
-        iteration += 1;
-        if !continuing {
-            break;
-        }
-        if verbose {
-            println!(
-                "Iteration {}: mean error norm = {}, max error norm = {}",
-                iteration - 1,
-                fmt_g(mean_error),
-                fmt_g(max_error)
-            );
-        }
-
+    let mut convergence = Convergence::new(iterations, verbose);
+    while convergence.begin_step() {
         // residual of the current estimate: composed = estimate o forward
         let estimate = VectorField {
             data: inverse,
@@ -303,8 +352,7 @@ pub fn invert_field(
         {
             let composed = SharedMut::new(&mut composed);
             let scaled_norm = SharedMut::new(&mut scaled_norm);
-            let slab_sum = SharedMut::new(&mut slab_sum);
-            let slab_max = SharedMut::new(&mut slab_max);
+            let slabs = SharedMut::new(&mut slabs);
             parallel_for(num_slabs, |begin, end| {
                 for s in begin..end {
                     let mut local_sum = 0.0;
@@ -327,24 +375,12 @@ pub fn invert_field(
                             unsafe { composed.set(v + d * n, -composed.get(v + d * n)) };
                         }
                     }
-                    unsafe {
-                        slab_sum.set(s, local_sum);
-                        slab_max.set(s, local_max);
-                    }
+                    unsafe { slabs.set(s, (local_sum, local_max)) };
                 }
             });
         }
-        mean_error = 0.0;
-        max_error = 0.0;
-        for s in 0..num_slabs {
-            mean_error += slab_sum[s];
-            if max_error < slab_max[s] {
-                max_error = slab_max[s];
-            }
-        }
-        mean_error /= n as f64;
-
-        let epsilon = if iteration == 1 { 0.75 } else { 0.5 };
+        let epsilon = convergence.measured(&slabs, n);
+        let max_error = convergence.max_error;
 
         // step the estimate
         let composed = &composed;
@@ -373,6 +409,143 @@ pub fn invert_field(
             }
         });
     }
+}
+
+/// The voxel axis that a displacement along physical axis `axis` moves points
+/// along, and the voxels it moves them by per mm. None if it moves them along
+/// more than one.
+fn voxel_axis_of(grid: &Grid, axis: usize) -> Option<(usize, f64)> {
+    let mut moved = (0..3)
+        .map(|d| (d, grid.physical_to_index[d][axis]))
+        .filter(|&(_, voxels_per_mm)| voxels_per_mm != 0.0);
+    match (moved.next(), moved.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// [`invert_field`] for a field with one nonzero component, `map`, which moves
+/// points along voxel axis `along` by `voxels_per_mm`. Returns that component of
+/// the inverse.
+///
+/// The other components stay zero throughout, so each line of voxels is
+/// interpolated on its own, between two neighbours. `inverse_spacing` scales the
+/// residual, as it does in `invert_field`.
+///
+/// This rounds differently from `invert_field`, which matters where a tiny
+/// difference has a large effect: whether a point is still inside the grid, and
+/// whether to take another step. Returns None if one of these was a close call.
+fn invert_along_axis(
+    map: &[f64],
+    grid: &Grid,
+    (along, voxels_per_mm): (usize, f64),
+    inverse_spacing: f64,
+    iterations: i64,
+    verbose: bool,
+) -> Option<Vec<f64>> {
+    let n = grid.num_voxels();
+    let mut inverse = vec![0.0; n];
+    if n == 0 {
+        return Some(inverse);
+    }
+    let [nx, ny, nz] = grid.size.map(|s| s as usize);
+    let slab_size = nx * ny;
+    let stride = [1, nx, slab_size][along];
+    let last = grid.size[along] - 1;
+    let end = last as f64 + 0.5;
+    let center = last as f64 / 2.0;
+    let half_length = center + 0.5;
+    // position along the axis of the first voxel in row (j, k), and its change
+    // from one voxel of the row to the next
+    let row_position = |j: usize, k: usize| match along {
+        0 => (0, 1),
+        1 => (j, 0),
+        _ => (k, 0),
+    };
+
+    let mut residual = vec![0.0; n];
+    let mut slabs = vec![(0.0, 0.0); nz];
+    let close_call = AtomicBool::new(false);
+    let mut convergence = Convergence::new(iterations, verbose);
+    while convergence.begin_step() {
+        // residual(x) = w(x) + map(x + w(x)), for the current estimate w, with
+        // map taken as zero where x + w(x) leaves the grid
+        {
+            let inverse = &inverse;
+            let residual = SharedMut::new(&mut residual);
+            let slabs = SharedMut::new(&mut slabs);
+            parallel_for(nz, |begin, stop| {
+                for k in begin..stop {
+                    // SAFETY: slab k belongs to this chunk only.
+                    let residual = unsafe { residual.slice_mut(k * slab_size, slab_size) };
+                    let mut sum = 0.0;
+                    let mut max = 0.0;
+                    let mut close = false;
+                    for j in 0..ny {
+                        let (start, change) = row_position(j, k);
+                        let row = nx * (j + ny * k);
+                        let warps = &inverse[row..row + nx];
+                        let residuals = &mut residual[nx * j..nx * (j + 1)];
+                        for (i, (&warp, residual)) in warps.iter().zip(residuals).enumerate() {
+                            let position = start + change * i;
+                            let target = position as f64 + warp * voxels_per_mm;
+                            close |= ((target - center).abs() - half_length).abs() < CLOSE_CALL;
+                            let mut moved = warp;
+                            if target >= -0.5 && target < end {
+                                let base = target.floor();
+                                let distance = target - base;
+                                let base = base as isize;
+                                let line = row + i - position * stride;
+                                let lower = map[line + base.max(0) as usize * stride];
+                                let upper = map[line + (base + 1).min(last) as usize * stride];
+                                moved += (1.0 - distance) * lower + distance * upper;
+                            }
+                            let norm = (moved * inverse_spacing).abs();
+                            sum += norm;
+                            if max < norm {
+                                max = norm;
+                            }
+                            *residual = moved;
+                        }
+                    }
+                    // SAFETY: as above.
+                    unsafe { slabs.set(k, (sum, max)) };
+                    if close {
+                        close_call.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let epsilon = convergence.measured(&slabs, n);
+        if close_call.load(Ordering::Relaxed) || convergence.is_close_call() {
+            return None;
+        }
+        let largest = epsilon * convergence.max_error;
+
+        // step the estimate, which stays zero on the outer face of the grid
+        let residual = &residual;
+        let inverse = SharedMut::new(&mut inverse);
+        parallel_for(nz, |begin, stop| {
+            for k in begin.max(1)..stop.min(nz - 1) {
+                let slab = k * slab_size;
+                // SAFETY: slab k belongs to this chunk only.
+                let inverse = unsafe { inverse.slice_mut(slab, slab_size) };
+                let residual = &residual[slab..slab + slab_size];
+                for j in 1..ny - 1 {
+                    let row = nx * j + 1..(nx * (j + 1) - 1).max(nx * j + 1);
+                    for (warp, r) in inverse[row.clone()].iter_mut().zip(&residual[row]) {
+                        let mut update = -r;
+                        let norm = (update * inverse_spacing).abs();
+                        if norm > largest {
+                            update *= largest / norm;
+                        }
+                        *warp += update * epsilon;
+                    }
+                }
+            }
+        });
+    }
+    Some(inverse)
 }
 
 /// How [`resample`] interpolates the image. Displacement fields are always
@@ -577,87 +750,99 @@ fn spline_coefficients(image: &[f64], g: &Grid) -> Vec<f64> {
     coefficients
 }
 
-/// Lanczos window of radius 5 (itk::Function::LanczosWindowFunction<5>).
-#[inline]
-fn lanczos5(x: f64) -> f64 {
-    if x == 0.0 {
-        return 1.0;
-    }
-    const FACTOR: f64 = PI / 5.0;
-    let z = FACTOR * x;
-    z.sin() / z
+const LANCZOS_RADIUS: isize = 5;
+/// Voxels along each axis that a Lanczos-interpolated value depends on.
+const LANCZOS_WINDOW: usize = 2 * LANCZOS_RADIUS as usize;
+
+/// sin and cos of pi/5 * m for m in -5..=5, which [`lanczos_weights`] needs.
+type WindowAngles = [(f64, f64); 11];
+
+fn window_angles() -> WindowAngles {
+    std::array::from_fn(|i| (PI / 5.0 * (i as f64 - 5.0)).sin_cos())
 }
 
-/// Normalised sinc, sin(pi x) / (pi x).
+/// Weights sinc(x) * sinc(x / 5) of the neighbours at offsets -4..=5 from the
+/// voxel below a point, for a point `distance` (in [0, 1]) above that voxel. It is
+/// 1 for a point so close below the next voxel that the subtraction rounds up.
+///
+/// With e the distance from the nearest voxel, every x is e plus a whole number
+/// m. Then sin(pi x) is sin(pi e) up to its sign, and sin(pi x / 5) follows from
+/// the angle sum, so three sines and cosines give all ten weights. Measuring
+/// from the nearest voxel keeps sin(pi e) accurate close to either one.
 #[inline]
-fn sinc(x: f64) -> f64 {
-    let px = PI * x;
-    if x == 0.0 { 1.0 } else { px.sin() / px }
+fn lanczos_weights(distance: f64, angles: &WindowAngles) -> [f64; LANCZOS_WINDOW] {
+    let mut weight = [0.0; LANCZOS_WINDOW];
+    let (e, nearest) = if distance > 0.5 {
+        (distance - 1.0, 1)
+    } else {
+        (distance, 0)
+    };
+    // on the nearest voxel, or so close that x * x below would underflow
+    if e.abs() < 1e-150 {
+        weight[(LANCZOS_RADIUS - 1 + nearest) as usize] = 1.0;
+        return weight;
+    }
+    let sin_e = (PI * e).sin();
+    let (window_sin, window_cos) = (PI / 5.0 * e).sin_cos();
+    const SCALE: f64 = 5.0 / (PI * PI);
+    for (i, w) in weight.iter_mut().enumerate() {
+        let m = LANCZOS_RADIUS - 1 - i as isize + nearest;
+        let x = e + m as f64;
+        let (sin_m, cos_m) = angles[(m + 5) as usize];
+        let sine = if m & 1 == 0 { sin_e } else { -sin_e };
+        *w = SCALE * sine * (window_sin * cos_m + window_cos * sin_m) / (x * x);
+    }
+    weight
 }
 
 /// Lanczos-windowed sinc interpolation, radius 5, of a scalar image at a
-/// continuous index (itk::WindowedSincInterpolateImageFunction with a
-/// constant zero boundary). Sums the 10 x 10 x 10 neighbourhood in ITK's
-/// order.
-fn interpolate_sinc(image: &[f64], g: &Grid, cindex: &Vec3) -> f64 {
-    const RADIUS: isize = 5;
-    const WINDOW: usize = 2 * RADIUS as usize;
-
-    let mut base: Index3 = [0; 3];
-    let mut distance = [0.0; 3];
+/// continuous index. Voxels outside the image count as 0.
+///
+/// The weights are products of one weight per axis, so the 10 x 10 x 10
+/// neighbourhood is summed over z and y first, for all ten x at once, and over
+/// x last.
+fn interpolate_lanczos(image: &[f64], g: &Grid, cindex: &Vec3, angles: &WindowAngles) -> f64 {
+    let mut first: Index3 = [0; 3];
+    let mut weight = [[0.0; LANCZOS_WINDOW]; 3];
     for dim in 0..3 {
-        base[dim] = floor_index(cindex[dim]);
-        distance[dim] = cindex[dim] - base[dim] as f64;
+        let base = floor_index(cindex[dim]);
+        first[dim] = base - (LANCZOS_RADIUS - 1);
+        weight[dim] = lanczos_weights(cindex[dim] - base as f64, angles);
     }
+    // the part of the window along x that lies in the image
+    let x_begin = (-first[0]).max(0) as usize;
+    let x_end = (g.size[0] - first[0]).min(LANCZOS_WINDOW as isize) as usize;
 
-    // weight[dim][i] is for the neighbour at offset i - (RADIUS - 1)
-    let mut weight = [[0.0; WINDOW]; 3];
-    for dim in 0..3 {
-        let mut x = distance[dim] + RADIUS as f64;
-        if distance[dim] == 0.0 {
-            for (i, w) in weight[dim].iter_mut().enumerate() {
-                *w = if i as isize == RADIUS - 1 { 1.0 } else { 0.0 };
+    let mut columns = [0.0; LANCZOS_WINDOW];
+    for (k, weight_z) in (first[2]..).zip(weight[2]) {
+        if k < 0 || k >= g.size[2] {
+            continue;
+        }
+        let mut plane = [0.0; LANCZOS_WINDOW];
+        for (j, weight_y) in (first[1]..).zip(weight[1]) {
+            if j < 0 || j >= g.size[1] {
+                continue;
             }
-        } else {
-            for w in &mut weight[dim] {
-                x -= 1.0;
-                *w = lanczos5(x) * sinc(x);
+            let start = g.offset(first[0] + x_begin as isize, j, k);
+            let row = &image[start..start + (x_end - x_begin)];
+            // a row of known length is summed with vector instructions
+            if let Ok(row) = <&[f64; LANCZOS_WINDOW]>::try_from(row) {
+                for (sum, value) in plane.iter_mut().zip(row) {
+                    *sum += weight_y * value;
+                }
+            } else {
+                for (sum, value) in plane[x_begin..x_end].iter_mut().zip(row) {
+                    *sum += weight_y * value;
+                }
             }
         }
+        for (sum, value) in columns.iter_mut().zip(&plane) {
+            *sum += weight_z * value;
+        }
     }
-
-    let interior = base[0] - (RADIUS - 1) >= 0
-        && base[0] + RADIUS < g.size[0]
-        && base[1] - (RADIUS - 1) >= 0
-        && base[1] + RADIUS < g.size[1]
-        && base[2] - (RADIUS - 1) >= 0
-        && base[2] + RADIUS < g.size[2];
-
     let mut value = 0.0;
-    for i2 in 0..WINDOW {
-        let k = base[2] + i2 as isize - (RADIUS - 1);
-        for i1 in 0..WINDOW {
-            let j = base[1] + i1 as isize - (RADIUS - 1);
-            for i0 in 0..WINDOW {
-                let i = base[0] + i0 as isize - (RADIUS - 1);
-                let mut sample = if interior
-                    || (i >= 0
-                        && i < g.size[0]
-                        && j >= 0
-                        && j < g.size[1]
-                        && k >= 0
-                        && k < g.size[2])
-                {
-                    image[g.offset(i, j, k)]
-                } else {
-                    0.0
-                };
-                sample *= weight[0][i0];
-                sample *= weight[1][i1];
-                sample *= weight[2][i2];
-                value += sample;
-            }
-        }
+    for (sum, weight_x) in columns.iter().zip(&weight[0]) {
+        value += weight_x * sum;
     }
     value
 }
@@ -786,6 +971,19 @@ pub fn invert_displacement_map(
     iterations: i64,
     verbose: bool,
 ) -> Vec<f64> {
+    // How far a NaN or inf spreads depends on which neighbours rounding gives a tiny
+    // weight, so only the field inversion says.
+    let moved = voxel_axis_of(grid, axis).filter(|_| map.iter().all(|v| v.is_finite()));
+    if let Some(moved) = moved {
+        let inverse_spacing = 1.0 / grid.spacing[axis];
+        let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
+        if let Some(inverse) = inverse {
+            return inverse;
+        }
+        if verbose {
+            println!("A value is too close to a limit; starting again as a 3D field");
+        }
+    }
     let n = grid.num_voxels();
     let mut field = vec![0.0; 3 * n];
     field[axis * n..(axis + 1) * n].copy_from_slice(map);
@@ -944,7 +1142,8 @@ pub fn compose_transforms(output_grid: &Grid, transforms: &[Transform]) -> Vec<f
 ///
 /// For each output voxel at x, samples the input at x + u(x), where u is the
 /// displacement field (interpolated linearly when it is not on the output
-/// grid); points more than half a voxel off the input are 0.
+/// grid); points more than half a voxel off the input are 0. Where the input and
+/// output share a grid and u(x) is zero, the input's value is returned as it is.
 pub fn resample(
     image: &[f64],
     input_grid: &Grid,
@@ -955,27 +1154,31 @@ pub fn resample(
     // chosen here, once, so each voxel loop is compiled for its interpolator
     let g = input_grid;
     match interpolation {
-        Interpolation::Nearest => resample_with(g, output_grid, field, |cindex| {
+        Interpolation::Nearest => resample_with(image, g, output_grid, field, |cindex| {
             interpolate_nearest(image, g, cindex)
         }),
-        Interpolation::Linear => resample_with(g, output_grid, field, |cindex| {
+        Interpolation::Linear => resample_with(image, g, output_grid, field, |cindex| {
             interpolate_trilinear(image, g, cindex)
         }),
         Interpolation::Cubic => {
             let coefficients = spline_coefficients(image, g);
-            resample_with(g, output_grid, field, |cindex| {
+            resample_with(image, g, output_grid, field, |cindex| {
                 interpolate_cubic(&coefficients, g, cindex)
             })
         }
-        Interpolation::Lanczos => resample_with(g, output_grid, field, |cindex| {
-            interpolate_sinc(image, g, cindex)
-        }),
+        Interpolation::Lanczos => {
+            let angles = window_angles();
+            resample_with(image, g, output_grid, field, |cindex| {
+                interpolate_lanczos(image, g, cindex, &angles)
+            })
+        }
     }
 }
 
 /// The loop behind [`resample`]. `interpolate` gives the input's value at a
 /// continuous index, and is called only for points inside the input grid.
 fn resample_with<F>(
+    image: &[f64],
     input_grid: &Grid,
     output_grid: &Grid,
     field: &VectorField,
@@ -987,6 +1190,8 @@ where
     let field_grid = field.grid;
     // read by index instead of interpolating where possible
     let same_grid = field.covers(output_grid);
+    // an undisplaced voxel then samples exactly itself
+    let onto_itself = input_grid.is_identical(output_grid);
 
     let mut out = vec![0.0; output_grid.num_voxels()];
     {
@@ -1000,6 +1205,11 @@ where
                 } else {
                     displacement_at_point(field, &point)
                 };
+                if onto_itself && displacement == [0.0; 3] {
+                    // SAFETY: voxel v belongs to this chunk only.
+                    unsafe { out.set(v, image[v]) };
+                    continue;
+                }
                 for j in 0..3 {
                     point[j] += displacement[j];
                 }
@@ -1035,6 +1245,33 @@ pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Gr
 #[cfg(test)]
 mod tests {
     use super::fmt_g;
+
+    #[test]
+    fn lanczos_weights_follow_their_definition() {
+        use std::f64::consts::PI;
+        let sinc = |x: f64| {
+            if x == 0.0 {
+                1.0
+            } else {
+                (PI * x).sin() / (PI * x)
+            }
+        };
+        let angles = super::window_angles();
+        let below_one = 1.0 - f64::EPSILON / 2.0;
+        let mut distances: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
+        distances.extend([5e-324, 1e-200, 1e-150, 1e-14, 1.0 - 1e-14, below_one, 1.0]);
+        for distance in distances {
+            let weights = super::lanczos_weights(distance, &angles);
+            for (i, w) in weights.iter().enumerate() {
+                let x = distance + 4.0 - i as f64;
+                let expected = sinc(x) * sinc(x / 5.0);
+                assert!(
+                    (w - expected).abs() < 1e-15,
+                    "{distance} {i}: {w} {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn inverted_map_holds_one_volume() {

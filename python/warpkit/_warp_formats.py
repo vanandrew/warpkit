@@ -5,9 +5,11 @@ ITK, FSL, ANTs and AFNI conventions for fields. Each convention's axes and signs
 are described at :func:`_ras_to_format_matrix`.
 """
 
+import functools
 import itertools
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import nibabel as nib
@@ -64,6 +66,9 @@ _GRID_FRAME = "grid"
 _ornt_transform: Callable[  # pyright: ignore[reportUnknownVariableType]
     [npt.NDArray[Any], npt.NDArray[Any]], npt.NDArray[Any]
 ] = nib.orientations.ornt_transform
+_apply_orientation: Callable[  # pyright: ignore[reportUnknownVariableType]
+    [npt.NDArray[Any], npt.NDArray[Any]], npt.NDArray[Any]
+] = nib.orientations.apply_orientation
 
 
 def get_x_orient_transform(
@@ -233,6 +238,62 @@ def _split_affine(
     return affine[:3, 3], directions, np.array([size_x, size_y, size_z])
 
 
+@dataclass(frozen=True, slots=True)
+class _RasGrid:
+    """A grid with its axes reordered and flipped to RAS, as the kernels take it.
+
+    The arrays are shared between callers and cannot be written to.
+    """
+
+    to_ras: npt.NDArray[Any]
+    """Orientation transform of the stored data to RAS, for `_apply_orientation`."""
+    from_ras: npt.NDArray[Any]
+    """The transform back."""
+    shape: tuple[int, int, int]
+    origin: npt.NDArray[np.floating[Any]]
+    directions: npt.NDArray[np.floating[Any]]
+    spacing: npt.NDArray[np.floating[Any]]
+
+
+def _ras_grid(img: nib.Nifti1Image) -> _RasGrid:
+    """The grid of an image, in RAS orientation.
+
+    Only the image's shape and affine are used. The last grids are remembered:
+    working one out takes many small steps in Python, which only one thread at a
+    time can run, and the frames of a series all have the same one.
+    """
+    if img.affine is None:
+        raise ValueError("The image has no affine.")
+    nx, ny, nz = img.shape[:3]
+    affine = np.asarray(img.affine, dtype=np.float64)
+    return _cached_ras_grid(affine.tobytes(), (nx, ny, nz))
+
+
+@functools.lru_cache(maxsize=32)
+def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGrid:
+    affine = np.frombuffer(affine_bytes, dtype=np.float64).reshape(4, 4)
+    stored = nib.orientations.io_orientation(affine)
+    ras = nib.orientations.axcodes2ornt("RAS")
+    to_ras = _ornt_transform(stored, ras)
+    from_ras = _ornt_transform(ras, stored)
+    origin, directions, spacing = _split_affine(
+        affine @ nib.orientations.inv_ornt_aff(to_ras, shape)
+    )
+    ras_shape = [0, 0, 0]
+    for size, axis in zip(shape, to_ras[:, 0], strict=True):
+        ras_shape[int(axis)] = size
+    for array in (to_ras, from_ras, origin, directions, spacing):
+        array.setflags(write=False)
+    return _RasGrid(
+        to_ras,
+        from_ras,
+        (ras_shape[0], ras_shape[1], ras_shape[2]),
+        origin,
+        directions,
+        spacing,
+    )
+
+
 def _ras_to_format_matrix(
     affine: npt.NDArray[np.floating[Any]], format: str
 ) -> npt.NDArray[np.floating[Any]]:
@@ -291,6 +352,24 @@ def _ras_to_format_matrix(
     return grid_to_voxel @ ras_to_grid
 
 
+@functools.lru_cache(maxsize=32)
+def _component_matrix(
+    affine_bytes: bytes, in_frame: str, out_frame: str
+) -> npt.NDArray[np.floating[Any]]:
+    """Matrix between two component frames, on the grid of a float64 affine."""
+    affine = np.frombuffer(affine_bytes, dtype=np.float64).reshape(4, 4)
+    matrix = _ras_to_format_matrix(affine, out_frame) @ np.linalg.inv(
+        _ras_to_format_matrix(affine, in_frame)
+    )
+    # Most conversions only swap and negate components. Drop rounding noise (and
+    # the ~1e-7 a qform leaves in an axis-aligned affine) so those are exact.
+    rounded = np.round(matrix)
+    if np.abs(matrix - rounded).max() < 1e-6:
+        matrix = rounded
+    matrix.setflags(write=False)
+    return matrix
+
+
 def _convert_components(
     warp: nib.Nifti1Image, in_frame: str, out_frame: str
 ) -> nib.Nifti1Image:
@@ -308,15 +387,8 @@ def _convert_components(
     nibabel.Nifti1Image
         Field of shape ``(X, Y, Z, 3)`` on the same grid, float64 in memory.
     """
-    affine = np.asarray(warp.affine)
-    matrix = _ras_to_format_matrix(affine, out_frame) @ np.linalg.inv(
-        _ras_to_format_matrix(affine, in_frame)
-    )
-    # Most conversions only swap and negate components. Drop rounding noise (and
-    # the ~1e-7 a qform leaves in an axis-aligned affine) so those are exact.
-    rounded = np.round(matrix)
-    if np.abs(matrix - rounded).max() < 1e-6:
-        matrix = rounded
+    affine = np.asarray(warp.affine, dtype=np.float64)
+    matrix = _component_matrix(affine.tobytes(), in_frame, out_frame)
 
     data = np.asarray(warp.get_fdata(caching="unchanged"))
     # drop only the singleton frame axis of a 5D warp, so a spatial axis of
@@ -331,6 +403,48 @@ def _convert_components(
             if matrix[row, col] != 0:
                 out[..., row] += matrix[row, col] * data[..., col]
     return nib.Nifti1Image(out, warp.affine, warp.header)
+
+
+def _map_to_vectors(
+    data: npt.NDArray[Any], img: nib.Nifti1Image, axis: str, format: str
+) -> npt.NDArray[np.float64]:
+    """The displacement vectors of one frame of a displacement map.
+
+    Parameters
+    ----------
+    data : numpy.ndarray
+        The frame, shape ``(X, Y, Z)``.
+    img : nibabel.Nifti1Image
+        The displacement map, for its grid.
+    axis : str
+        Voxel axis the map is along, one of the keys of ``AXIS_MAP``.
+    format : str
+        Convention of the vectors, a key of ``WARP_ITK_FLIPS``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Vectors of shape ``(X, Y, Z, 3)`` on the grid of the map, in Fortran
+        order, as the kernels use them.
+    """
+    # The value is along the grid axis that the voxel axis is nearest to, with the
+    # sign of that axis, and negated from the map's content-shift convention to
+    # the field's sampling convention.
+    grid_axis, axis_sign = _ras_grid(img).to_ras[AXIS_MAP[axis]]
+    affine = np.asarray(img.affine, dtype=np.float64)
+    matrix = _component_matrix(affine.tobytes(), _GRID_FRAME, format)
+    direction = matrix[:, int(grid_axis)] * (axis_sign * _MAP_FIELD_SIGN)
+
+    values = data.astype(np.float32, copy=False)
+    vectors = np.zeros((*data.shape, 3), dtype=np.float64, order="F")
+    for component in range(3):
+        # skipping zeros keeps a NaN or inf out of the other components
+        if direction[component] != 0:
+            # in float64: NumPy 1 would keep the product with a scalar in float32
+            vectors[..., component] += np.multiply(
+                values, direction[component], dtype=np.float64
+            )
+    return vectors
 
 
 def displacement_map_to_field(
@@ -377,9 +491,6 @@ def displacement_map_to_field(
     displacement_field_to_map : Inverse operation.
     convert_warp : Conversion between warp conventions.
     """
-    # the (data-space) axis the scalar map is composed along
-    axis_code = AXIS_MAP[axis]
-
     # select the frame before anything else: reorienting a 4D image reads all of
     # it, which made converting a series frame by frame quadratic in its length
     if displacement_map.ndim == 4:
@@ -389,39 +500,19 @@ def displacement_map_to_field(
             displacement_map.header,
         )
 
-    # Build the field along the grid's own axes, in RAS order: the scalar goes in
-    # the channel its voxel axis maps to, negated from the map's content-shift
-    # convention to the field's sampling convention (_MAP_FIELD_SIGN).
+    if displacement_map.ndim != 3:
+        raise ValueError(
+            f"displacement map must be 3D or 4D; got shape {displacement_map.shape}"
+        )
+    if format not in WARP_ITK_FLIPS:
+        raise ValueError(f"Output type {format} not recognized")
+
+    # Reoriented to RAS and back: the voxels stay as they are, but if they are not
+    # in RAS order, nibabel now gives the affine as an aligned sform alone.
     to_canonical, from_canonical = get_ras_orient_transform(displacement_map)
-    displacement_map_ras = _reorient(displacement_map, to_canonical)
-
-    to_canonical_arr = np.asarray(to_canonical)
-    ras_axis_code = int(to_canonical_arr[axis_code, 0])
-    reorient_sign = float(to_canonical_arr[axis_code, 1])
-    map_field_sign = _MAP_FIELD_SIGN
-
-    data = np.asarray(displacement_map_ras.dataobj)
-
-    # create a new array to hold the displacement field (built in RAS)
-    new_data = np.zeros((*data.shape, 3), dtype=np.float32)
-
-    # insert the scalar into the channel for the PE axis, carrying the
-    # reorient flip and the map -> field sign
-    new_data[..., ras_axis_code] = data * (reorient_sign * map_field_sign)
-
-    # form the RAS field, then return it to the map's original orientation (a
-    # relabelling of the grid, which leaves the vector components alone)
-    warp = _reorient(
-        nib.Nifti1Image(
-            new_data, displacement_map_ras.affine, displacement_map_ras.header
-        ),
-        from_canonical,
-    )
-
-    _check_warp(warp, format, "Output")
-
-    # convert to whatever format is needed and return
-    return _finish_warp(_convert_components(warp, _GRID_FRAME, format), format)
+    grid = _reorient(_reorient(displacement_map, to_canonical), from_canonical)
+    vectors = _map_to_vectors(np.asarray(grid.dataobj), grid, axis, format)
+    return _finish_warp(nib.Nifti1Image(vectors, grid.affine, grid.header), format)
 
 
 def displacement_field_to_map(

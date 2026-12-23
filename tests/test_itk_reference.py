@@ -2,9 +2,11 @@
 (see scripts/generate-itk-reference.py).
 
 On the platform the references were recorded on (macOS arm64, Apple clang),
-axis-aligned grids reproduce ITK bit for bit. Oblique grids differ in the last
-few bits: ITK inverts the index-to-physical matrix with an SVD, warpkit uses
-the exact adjugate formula. Other platforms differ in their
+axis-aligned grids reproduce ITK bit for bit, except that Lanczos resampling and
+the inversion of displacement maps order their sums differently and so round
+differently. Oblique grids differ in the last few bits: ITK inverts the
+index-to-physical matrix with an SVD, warpkit uses the exact adjugate formula.
+Other platforms differ in their
 libm and in how the compiler fuses multiply-adds. The tolerances below allow
 for that and nothing more.
 """

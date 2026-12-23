@@ -1,18 +1,20 @@
 """Spatial and temporal filtering of field maps with truncated SVDs."""
 
 import logging
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 from scipy.ndimage import gaussian_filter
 
+from .concurrency import run_executor, thread_count
+
 logger = logging.getLogger(__name__)
 
 
-# values of a reconstruction held at a time
-_BLOCK_SIZE = 1 << 22
+# values of a reconstruction that each thread holds at a time
+_BLOCK_SIZE = 1 << 20
 
 
 def _check_filter_settings(
@@ -33,16 +35,17 @@ def _check_filter_settings(
 
 
 def _voxel_series(
-    frames: Iterable[npt.NDArray[np.floating[Any]]],
+    frame_at: Callable[[int], npt.NDArray[np.floating[Any]]],
     n_frames: int,
     voxels: npt.NDArray[np.bool_],
 ) -> npt.NDArray[np.float64]:
-    """Collect the values of some voxels over time, one frame at a time.
+    """Collect the values of some voxels over time.
 
     Parameters
     ----------
-    frames : Iterable[numpy.ndarray]
-        The frames in order, each of shape ``(x, y, z)``.
+    frame_at : Callable[[int], numpy.ndarray]
+        Returns a frame, of shape ``(x, y, z)``, given its index. Called from
+        several threads.
     n_frames : int
         Number of frames.
     voxels : numpy.ndarray of bool
@@ -55,8 +58,13 @@ def _voxel_series(
         C order.
     """
     series = np.empty((np.count_nonzero(voxels), n_frames), dtype=np.float64)
-    for t, frame in enumerate(frames):
-        series[:, t] = frame[voxels]
+
+    def collect(t: int) -> None:
+        series[:, t] = frame_at(t)[voxels]
+
+    run_executor(
+        thread_count(), collect, ((t,) for t in range(n_frames)), n_items=n_frames
+    )
     return series
 
 
@@ -127,7 +135,8 @@ def _replace_voxels(
     left, right = factors
     x, y, z = np.nonzero(voxels)
     step = max(1, _BLOCK_SIZE // right.shape[1])
-    for start in range(0, len(left), step):
+
+    def replace(start: int) -> None:
         rows = slice(start, start + step)
         block = (x[rows], y[rows], z[rows])
         mask = masks[block]
@@ -139,6 +148,9 @@ def _replace_voxels(
             where=mask == 1 if border_only else mask > 0,
         )
         field_maps[block] = values
+
+    starts = range(0, len(left), step)
+    run_executor(thread_count(), replace, ((s,) for s in starts), n_items=len(starts))
 
 
 def svd_filtering(
@@ -206,26 +218,25 @@ def svd_filtering(
     # voxels in the mask of any frame; only their time series are filtered
     voxels = new_masks.max(axis=-1) > 0
 
-    def frames() -> Iterator[npt.NDArray[np.floating[Any]]]:
-        return (field_maps[..., t] for t in range(n_frames))
+    def frame(t: int) -> npt.NDArray[np.floating[Any]]:
+        return field_maps[..., t]
 
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
         logger.debug("Filtering the border voxels")
         # smooth each frame spatially
         sigma = (border_fwhm / voxel_size) / 2.355
-        smoothed = (
-            gaussian_filter(frame, sigma=sigma).astype(np.float32, copy=False)
-            for frame in frames()
-        )
+
+        def smoothed(t: int) -> npt.NDArray[np.float32]:
+            return gaussian_filter(frame(t), sigma=sigma).astype(np.float32, copy=False)
 
         # set the border voxels to the smoothed ones, filtered in time, and
         # then filter once more
-        for source, k in ((smoothed, border_filt[0]), (frames(), border_filt[1])):
+        for source, k in ((smoothed, border_filt[0]), (frame, border_filt[1])):
             factors = _rank_k_factors(_voxel_series(source, n_frames, voxels), k)
             _replace_voxels(field_maps, voxels, factors, new_masks, border_only=True)
 
     # use svd filter to denoise the field maps
     if n_frames >= svd_filt:
         logger.debug("Denoising with %d SVD components", svd_filt)
-        factors = _rank_k_factors(_voxel_series(frames(), n_frames, voxels), svd_filt)
+        factors = _rank_k_factors(_voxel_series(frame, n_frames, voxels), svd_filt)
         _replace_voxels(field_maps, voxels, factors, new_masks, border_only=False)

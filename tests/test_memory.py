@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from warpkit import _svd_filter
+from warpkit.concurrency import cpu_limit
 from warpkit.debug import DebugOptions
 from warpkit.distortion import medic
 from warpkit.unwrap import (
@@ -111,6 +112,19 @@ def test_filtering_does_not_depend_on_the_block_size(monkeypatch):
     np.testing.assert_array_equal(results[0][masks == 0], data[masks == 0])
     for result in results[:-1]:
         np.testing.assert_allclose(result, results[-1], rtol=0, atol=1e-5)
+
+
+def test_filtering_does_not_depend_on_the_thread_count():
+    rng = np.random.default_rng(1)
+    shape = (14, 13, 12, 12)
+    data = rng.normal(0.0, 20.0, shape).astype(np.float32)
+    masks = rng.choice(np.array([0, 1, 2], dtype=np.int8), size=shape)
+    results = []
+    for n_cpus in (1, 4):
+        results.append(data.copy())
+        with cpu_limit(n_cpus):
+            _svd_filter.svd_filtering(results[-1], masks, 2.0, 12, (1, 5), 10)
+    np.testing.assert_allclose(results[1], results[0], rtol=0, atol=1e-5)
 
 
 def test_compute_field_maps_needs_4d_images():
