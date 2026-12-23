@@ -187,6 +187,10 @@ wk-apply-warp \
   --output bold_corrected.nii.gz
 ```
 
+The default interpolation is `lanczos`. `--interpolation linear` or `cubic` is
+faster and keeps less detail; use `--interpolation nearest` for label images and
+masks.
+
 Convert MEDIC's per-frame displacement maps into per-frame ANTs-format
 displacement fields:
 

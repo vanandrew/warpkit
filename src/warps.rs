@@ -368,6 +368,208 @@ pub fn invert_field(
     }
 }
 
+/// How [`resample`] interpolates the image. Displacement fields are always
+/// interpolated linearly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interpolation {
+    /// Value of the nearest voxel; for label images and masks.
+    Nearest,
+    /// Trilinear.
+    Linear,
+    /// Interpolating cubic B-spline.
+    Cubic,
+    /// Lanczos-windowed sinc, radius 5.
+    Lanczos,
+}
+
+impl Interpolation {
+    pub fn from_name(name: &str) -> Result<Interpolation> {
+        match name {
+            "nearest" => Ok(Interpolation::Nearest),
+            "linear" => Ok(Interpolation::Linear),
+            "cubic" => Ok(Interpolation::Cubic),
+            "lanczos" => Ok(Interpolation::Lanczos),
+            _ => Err(Error::Value(format!(
+                "interpolation must be one of nearest, linear, cubic, lanczos; got '{name}'"
+            ))),
+        }
+    }
+}
+
+/// Value of the voxel nearest a continuous index inside the grid. Halfway
+/// points go to the higher index.
+fn interpolate_nearest(image: &[f64], g: &Grid, cindex: &Vec3) -> f64 {
+    let mut index: Index3 = [0; 3];
+    for dim in 0..3 {
+        // the clamp only matters when adding 0.5 rounds up to the grid's end
+        index[dim] = floor_index(cindex[dim] + 0.5).clamp(0, g.size[dim] - 1);
+    }
+    image[g.offset_of(&index)]
+}
+
+/// Trilinear interpolation of a scalar image at a continuous index inside the
+/// grid. In the half voxel beyond the outermost centers, the edge value holds.
+fn interpolate_trilinear(image: &[f64], g: &Grid, cindex: &Vec3) -> f64 {
+    let mut index = [[0isize; 2]; 3];
+    let mut weight = [[0.0; 2]; 3];
+    for dim in 0..3 {
+        let base = floor_index(cindex[dim]);
+        let distance = cindex[dim] - base as f64;
+        let last = g.size[dim] - 1;
+        index[dim] = [base.clamp(0, last), (base + 1).clamp(0, last)];
+        weight[dim] = [1.0 - distance, distance];
+    }
+    let mut value = 0.0;
+    for k in 0..2 {
+        for j in 0..2 {
+            for i in 0..2 {
+                let w = weight[0][i] * weight[1][j] * weight[2][k];
+                // keeps a NaN or inf out of points it has no weight at
+                if w != 0.0 {
+                    value += w * image[g.offset(index[0][i], index[1][j], index[2][k])];
+                }
+            }
+        }
+    }
+    value
+}
+
+/// Index reflected about the centers of the outermost voxels into `[0, n)`.
+/// `i` is at most a few voxels outside.
+#[inline]
+fn mirror(i: isize, n: isize) -> isize {
+    if n == 1 {
+        return 0;
+    }
+    let period = 2 * (n - 1);
+    let i = i.rem_euclid(period);
+    if i < n { i } else { period - i }
+}
+
+/// Cubic B-spline interpolation at a continuous index, from the coefficients
+/// [`spline_coefficients`] returns, with the image mirrored at its edges.
+fn interpolate_cubic(coefficients: &[f64], g: &Grid, cindex: &Vec3) -> f64 {
+    let mut index = [[0isize; 4]; 3];
+    let mut weight = [[0.0; 4]; 3];
+    for dim in 0..3 {
+        let base = floor_index(cindex[dim]);
+        let t = cindex[dim] - base as f64;
+        let s = 1.0 - t;
+        for (i, slot) in index[dim].iter_mut().enumerate() {
+            *slot = mirror(base - 1 + i as isize, g.size[dim]);
+        }
+        weight[dim] = [
+            s * s * s / 6.0,
+            (4.0 - 3.0 * t * t * (2.0 - t)) / 6.0,
+            (4.0 - 3.0 * s * s * (2.0 - s)) / 6.0,
+            t * t * t / 6.0,
+        ];
+    }
+    let mut value = 0.0;
+    for k in 0..4 {
+        let mut plane = 0.0;
+        for j in 0..4 {
+            let mut row = 0.0;
+            for i in 0..4 {
+                row += weight[0][i] * coefficients[g.offset(index[0][i], index[1][j], index[2][k])];
+            }
+            plane += weight[1][j] * row;
+        }
+        value += weight[2][k] * plane;
+    }
+    value
+}
+
+/// Turn `n` samples per lane into cubic B-spline coefficients, in place, with
+/// mirror boundaries. Sample i of lane l is at `i * lanes + l`.
+fn spline_prefilter(data: &mut [f64], n: usize, lanes: usize) {
+    if n < 2 {
+        return;
+    }
+    let pole = f64::sqrt(3.0) - 2.0;
+    let gain = 6.0;
+    for x in data.iter_mut() {
+        *x *= gain;
+    }
+
+    // causal pass, started from the exact sum over the mirrored signal
+    let mut pole_last = 1.0; // pole^(n-1)
+    for _ in 1..n {
+        pole_last *= pole;
+    }
+    let mut first: Vec<f64> = (0..lanes)
+        .map(|l| data[l] + pole_last * data[(n - 1) * lanes + l])
+        .collect();
+    let mut power = pole;
+    for i in 1..n - 1 {
+        for (l, f) in first.iter_mut().enumerate() {
+            *f += power * (data[i * lanes + l] + pole_last * data[(n - 1 - i) * lanes + l]);
+        }
+        power *= pole;
+    }
+    for (l, f) in first.iter().enumerate() {
+        data[l] = f / (1.0 - pole_last * pole_last);
+    }
+    for i in 1..n {
+        let (done, rest) = data.split_at_mut(i * lanes);
+        let previous = &done[(i - 1) * lanes..];
+        for (x, p) in rest[..lanes].iter_mut().zip(previous) {
+            *x += pole * p;
+        }
+    }
+
+    // anticausal pass
+    for l in 0..lanes {
+        let last = data[(n - 1) * lanes + l];
+        let before = data[(n - 2) * lanes + l];
+        data[(n - 1) * lanes + l] = pole / (pole * pole - 1.0) * (pole * before + last);
+    }
+    for i in (0..n - 1).rev() {
+        let (head, next) = data.split_at_mut((i + 1) * lanes);
+        for (x, p) in head[i * lanes..].iter_mut().zip(&next[..lanes]) {
+            *x = pole * (p - *x);
+        }
+    }
+}
+
+/// Cubic B-spline coefficients of a scalar image: the spline they define goes
+/// through every voxel's value.
+fn spline_coefficients(image: &[f64], g: &Grid) -> Vec<f64> {
+    let mut coefficients = image.to_vec();
+    let [nx, ny, nz] = g.size.map(|s| s as usize);
+    // Each axis is filtered in blocks of `lanes` neighbouring lines, so the
+    // passes along y and z work on whole rows of x.
+    // (length, step along the axis, lanes per block, blocks, block spacing)
+    let passes = [
+        (nx, 1, 1, ny * nz, nx),
+        (ny, nx, nx, nz, nx * ny),
+        (nz, nx * ny, nx, ny, nx),
+    ];
+    for (n, step, lanes, blocks, spacing) in passes {
+        let shared = SharedMut::new(&mut coefficients);
+        parallel_for(blocks, |begin, end| {
+            let mut buffer = vec![0.0; n * lanes];
+            for block in begin..end {
+                let start = block * spacing;
+                for i in 0..n {
+                    for l in 0..lanes {
+                        // SAFETY: the lines of a block belong to this chunk only.
+                        buffer[i * lanes + l] = unsafe { shared.get(start + i * step + l) };
+                    }
+                }
+                spline_prefilter(&mut buffer, n, lanes);
+                for i in 0..n {
+                    for l in 0..lanes {
+                        // SAFETY: as above.
+                        unsafe { shared.set(start + i * step + l, buffer[i * lanes + l]) };
+                    }
+                }
+            }
+        });
+    }
+    coefficients
+}
+
 /// Lanczos window of radius 5 (itk::Function::LanczosWindowFunction<5>).
 #[inline]
 fn lanczos5(x: f64) -> f64 {
@@ -674,13 +876,46 @@ pub fn compute_jacobian_determinant(field: &[f64], grid: &Grid) -> Result<Vec<f6
 ///
 /// For each output voxel at x, samples the input at x + u(x), where u is the
 /// displacement field (interpolated linearly when it is not on the output
-/// grid), with Lanczos-windowed sinc interpolation; points off the input are 0.
+/// grid); points more than half a voxel off the input are 0.
 pub fn resample(
     image: &[f64],
     input_grid: &Grid,
     output_grid: &Grid,
     field: &VectorField,
+    interpolation: Interpolation,
 ) -> Vec<f64> {
+    // chosen here, once, so each voxel loop is compiled for its interpolator
+    let g = input_grid;
+    match interpolation {
+        Interpolation::Nearest => resample_with(g, output_grid, field, |cindex| {
+            interpolate_nearest(image, g, cindex)
+        }),
+        Interpolation::Linear => resample_with(g, output_grid, field, |cindex| {
+            interpolate_trilinear(image, g, cindex)
+        }),
+        Interpolation::Cubic => {
+            let coefficients = spline_coefficients(image, g);
+            resample_with(g, output_grid, field, |cindex| {
+                interpolate_cubic(&coefficients, g, cindex)
+            })
+        }
+        Interpolation::Lanczos => resample_with(g, output_grid, field, |cindex| {
+            interpolate_sinc(image, g, cindex)
+        }),
+    }
+}
+
+/// The loop behind [`resample`]. `interpolate` gives the input's value at a
+/// continuous index, and is called only for points inside the input grid.
+fn resample_with<F>(
+    input_grid: &Grid,
+    output_grid: &Grid,
+    field: &VectorField,
+    interpolate: F,
+) -> Vec<f64>
+where
+    F: Fn(&Vec3) -> f64 + Sync,
+{
     let field_grid = field.grid;
     // When the field shares the output grid (within ITK's default 1e-6
     // tolerances) and covers it, read it by index instead of interpolating.
@@ -704,7 +939,7 @@ pub fn resample(
                 }
                 let cindex = input_grid.point_to_continuous_index(&point);
                 let value = if input_grid.is_inside(&cindex) {
-                    interpolate_sinc(image, input_grid, &cindex)
+                    interpolate(&cindex)
                 } else {
                     0.0
                 };
@@ -751,6 +986,29 @@ mod tests {
             let out = super::invert_displacement_map(&map, &grid, axis, 5, false);
             assert_eq!(out.len(), map.len());
             assert_eq!(out.capacity(), map.len());
+        }
+    }
+
+    #[test]
+    fn mirror_reflects_about_edge_centers() {
+        let reflected: Vec<isize> = (-3..7).map(|i| super::mirror(i, 4)).collect();
+        assert_eq!(reflected, [3, 2, 1, 0, 1, 2, 3, 2, 1, 0]);
+        assert!((-2..3).all(|i| super::mirror(i, 1) == 0));
+    }
+
+    #[test]
+    fn spline_goes_through_the_samples() {
+        for n in 2..9usize {
+            let samples: Vec<f64> = (0..2 * n).map(|i| ((i * i * 7) % 11) as f64).collect();
+            let mut c = samples.clone();
+            super::spline_prefilter(&mut c, n, 2);
+            for i in 0..n as isize {
+                for l in 0..2 {
+                    let at = |i: isize| c[super::mirror(i, n as isize) as usize * 2 + l];
+                    let value = (at(i - 1) + 4.0 * at(i) + at(i + 1)) / 6.0;
+                    assert!((value - samples[i as usize * 2 + l]).abs() < 1e-12);
+                }
+            }
         }
     }
 

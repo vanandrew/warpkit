@@ -6,7 +6,7 @@ use pyo3::prelude::*;
 
 use super::{as_farray, data, grid_from, mat3_from, to_farray, vec3_from};
 use crate::geometry::Grid;
-use crate::warps::{self, VectorField};
+use crate::warps::{self, Interpolation, VectorField};
 
 fn require_vector_field(shape: &[usize], name: &str) -> PyResult<()> {
     if shape.len() != 4 || shape[3] != 3 {
@@ -202,9 +202,8 @@ pub fn compute_jacobian_determinant<'py>(
 /// Resample an image through a displacement field.
 ///
 /// Each output voxel at physical point ``p`` takes the value of the input image at
-/// ``p + T(p)``, where ``T`` is the displacement field, interpolated with a
-/// Lanczos windowed-sinc kernel (radius 5). Points that fall outside the input
-/// image are set to 0.
+/// ``p + T(p)``, where ``T`` is the displacement field. Points more than half a
+/// voxel outside the input image are set to 0.
 ///
 /// Parameters
 /// ----------
@@ -236,11 +235,21 @@ pub fn compute_jacobian_determinant<'py>(
 ///     Field direction cosines.
 /// transform_spacing : array_like of float64, shape (3,)
 ///     Field voxel size.
+/// interpolation : str, default "lanczos"
+///     How the image is interpolated: ``"nearest"``, ``"linear"``, ``"cubic"``
+///     (interpolating B-spline) or ``"lanczos"`` (windowed sinc, radius 5). The
+///     displacement field is always interpolated linearly.
 ///
 /// Returns
 /// -------
 /// numpy.ndarray of float64, shape `output_shape`
 ///     Resampled image on the output grid.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `interpolation` is not one of the names above, or an array has the
+///     wrong shape.
 ///
 /// See Also
 /// --------
@@ -249,7 +258,8 @@ pub fn compute_jacobian_determinant<'py>(
 #[pyo3(signature = (
     input_image, input_origin, input_direction, input_spacing,
     output_shape, output_origin, output_direction, output_spacing,
-    transform, transform_origin, transform_direction, transform_spacing
+    transform, transform_origin, transform_direction, transform_spacing,
+    interpolation="lanczos"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn resample<'py>(
@@ -266,7 +276,9 @@ pub fn resample<'py>(
     transform_origin: &Bound<'py, PyAny>,
     transform_direction: &Bound<'py, PyAny>,
     transform_spacing: &Bound<'py, PyAny>,
+    interpolation: &str,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    let interpolation = Interpolation::from_name(interpolation)?;
     let image = as_farray::<f64>(input_image)?;
     if image.ndim() != 3 {
         return Err(PyValueError::new_err("input_image must be 3D"));
@@ -303,8 +315,15 @@ pub fn resample<'py>(
         data: data(&field)?,
         grid: &field_grid,
     };
-    let resampled =
-        py.detach(|| warps::resample(image_data, &input_grid, &output_grid, &field_view));
+    let resampled = py.detach(|| {
+        warps::resample(
+            image_data,
+            &input_grid,
+            &output_grid,
+            &field_view,
+            interpolation,
+        )
+    });
     let out_shape = output_grid.size.map(|s| s as usize);
     to_farray(py, resampled, &out_shape)
 }

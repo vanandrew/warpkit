@@ -20,6 +20,7 @@ import numpy as np
 
 from warpkit.utilities import (
     AXIS_MAP,
+    INTERPOLATIONS,
     WARP_ITK_FLIPS,
     convert_warp,
     displacement_map_to_field,
@@ -181,6 +182,7 @@ def apply_warp(
     reference: PathLike[str] | str | nib.Nifti1Image | None = None,
     phase_encoding_axis: str | None = None,
     format: str = "itk",
+    interpolation: str = "lanczos",
 ) -> ApplyWarpResult:
     """Resample an image through a displacement transform and write it.
 
@@ -214,6 +216,11 @@ def apply_warp(
     format : str, default "itk"
         Convention of 3-channel displacement fields: ``"itk"``, ``"fsl"``,
         ``"ants"`` or ``"afni"``. Not used for displacement maps.
+    interpolation : str, default "lanczos"
+        How the input image is interpolated: ``"nearest"``, ``"linear"``,
+        ``"cubic"`` or ``"lanczos"``; see
+        :func:`warpkit.utilities.resample_image`. Use ``"nearest"`` for label
+        images and masks: integer labels are then saved exactly.
 
     Returns
     -------
@@ -224,8 +231,8 @@ def apply_warp(
     Raises
     ------
     ValueError
-        If ``transform_type``, ``format`` or ``phase_encoding_axis`` is not
-        an accepted value; if ``phase_encoding_axis`` is missing for a map;
+        If ``transform_type``, ``format``, ``phase_encoding_axis`` or
+        ``interpolation`` is not an accepted value; if ``phase_encoding_axis`` is missing for a map;
         if the input or a transform has an unsupported shape; or if a
         multi-frame transform is applied to a 3D input or its frame count
         differs from the input's.
@@ -242,6 +249,10 @@ def apply_warp(
         raise ValueError(
             f"phase_encoding_axis must be one of {tuple(AXIS_MAP)}; "
             f"got {phase_encoding_axis!r}"
+        )
+    if interpolation not in INTERPOLATIONS:
+        raise ValueError(
+            f"interpolation must be one of {INTERPOLATIONS}; got {interpolation!r}"
         )
 
     input_img = ensure_image(input)
@@ -289,23 +300,33 @@ def apply_warp(
 
     print(
         f"  input frames: {n_input}; transform frames: {n_transform} "
-        f"(type={post_transform_type})"
+        f"(type={post_transform_type}); interpolation: {interpolation}"
     )
 
     if n_input == 1:
-        out_img = resample_image(reference_img, input_img, get_transform(0))
+        out_img = resample_image(
+            reference_img, input_img, get_transform(0), interpolation
+        )
     else:
         out_frames = []
         for i in range(n_input):
             frame_data = np.asarray(input_img.dataobj[..., i])
             frame_img = nib.Nifti1Image(frame_data, input_img.affine, input_img.header)
             t_idx = i if n_transform > 1 else 0
-            resampled = resample_image(reference_img, frame_img, get_transform(t_idx))
-            out_frames.append(resampled.get_fdata())
+            resampled = resample_image(
+                reference_img, frame_img, get_transform(t_idx), interpolation
+            )
+            out_frames.append(np.asarray(resampled.dataobj))
             if (i + 1) % 10 == 0 or (i + 1) == n_input:
                 print(f"  resampled frame {i + 1}/{n_input}")
-        out_data = np.stack(out_frames, axis=-1).astype(np.float32)
+        out_data = np.stack(out_frames, axis=-1)
+        # integers only come from integer labels resampled with "nearest"
+        keep_integers = np.issubdtype(out_data.dtype, np.integer)
+        if not keep_integers:
+            out_data = out_data.astype(np.float32)
         out_img = nib.Nifti1Image(out_data, reference_img.affine, reference_img.header)
+        if keep_integers:
+            out_img.set_data_dtype(out_data.dtype)
 
     output_path = Path(str(output)).resolve()
     print(f"Saving resampled image to {output_path}...")
@@ -386,6 +407,16 @@ def main():
         default="itk",
         help="Format of the input transform when it is a 3-channel field (default: itk).",
     )
+    parser.add_argument(
+        "--interpolation",
+        choices=INTERPOLATIONS,
+        default="lanczos",
+        help=(
+            "Interpolation of the input image (default: lanczos). Use 'nearest' "
+            "for label images and masks. 'linear' and 'cubic' are faster than "
+            "'lanczos' and keep less detail."
+        ),
+    )
 
     args = parser.parse_args()
     setup_logging()
@@ -402,6 +433,7 @@ def main():
             reference=args.reference,
             phase_encoding_axis=args.phase_encoding_axis,
             format=args.format,
+            interpolation=args.interpolation,
         )
     except ValueError as e:
         msg = str(e)
