@@ -171,6 +171,8 @@ def get_largest_connected_component(
     values = np.asarray(mask_data).astype(np.intp)
     structure = generate_binary_structure(values.ndim, values.ndim)
     largest: npt.NDArray[np.bool_] = np.zeros(values.shape, dtype=np.bool_)
+    if values.size == 0:
+        return largest
     best = (0, 0)
     # number the values from 1, for find_objects: each is then labelled only
     # within its bounding box, not once over the whole image

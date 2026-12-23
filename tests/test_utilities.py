@@ -1092,6 +1092,13 @@ def test_morphology_handles_zero_size_axes(shape):
         np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("dtype", [bool, np.int16])
+@pytest.mark.parametrize("shape", [(0,), (0, 5), (0, 3, 4)])
+def test_get_largest_connected_component_of_an_array_without_elements(shape, dtype):
+    out = get_largest_connected_component(np.zeros(shape, dtype=dtype))
+    assert out.shape == shape and out.dtype == np.bool_
+
+
 def test_get_largest_connected_component_keeps_labels_apart():
     """In non-boolean input, touching voxels with different nonzero values are
     in separate components."""
