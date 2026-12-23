@@ -348,6 +348,37 @@ def test_map_inversion_matches_field_inversion(axis, direction, shape, kind):
             assert np.abs(inverse).max() > 1.0
 
 
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("spacing", "origin"),
+    [
+        ((1.0, 1.0, 1.0), (0.0, 0.0, 0.0)),
+        ((1.0, 0.6, 1.0), (0.0, 0.0, 0.0)),
+        ((2.8, 2.4, 1.8), (-96.17, -105.53, -98.11)),
+    ],
+)
+def test_map_inversion_matches_field_inversion_at_its_limits(axis, spacing, origin):
+    """Constant maps can put points exactly at the edge of the grid, or an error
+    exactly at a tolerance. Rounding must not send the two inversions different
+    ways there."""
+    from warpkit import invert_displacement_field, invert_displacement_map
+
+    geometry = (np.array(origin), np.eye(3), np.array(spacing))
+    shape = (9, 9, 9)
+    # in voxels: the tolerances, simple fractions, and 8/3, whose first step
+    # moves the points by exactly two
+    shifts = [0.001, 0.1, 8 / 3, *(n / d for n in range(1, 9) for d in (1, 2, 3, 4))]
+    for shift in [*shifts, *(-s for s in shifts)]:
+        dmap = np.full(shape, shift * spacing[axis])
+        field = np.zeros((*shape, 3))
+        field[..., axis] = dmap
+        inverse = invert_displacement_map(dmap, *geometry, axis=axis)
+        expected = invert_displacement_field(field, *geometry)[..., axis]
+        np.testing.assert_allclose(
+            inverse, expected, rtol=0, atol=1e-10, err_msg=f"{shift} voxels"
+        )
+
+
 @pytest.mark.parametrize("bad", [np.nan, np.inf])
 def test_map_inversion_treats_non_finite_values_as_field_inversion(bad):
     from warpkit import invert_displacement_field, invert_displacement_map

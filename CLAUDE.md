@@ -133,9 +133,11 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   one axis at a time with weights from three sines and cosines, and
   `invert_along_axis` inverts a map line by line when it moves points along one
   voxel axis, as MEDIC's always do. Any other map goes through `invert_field`,
-  and a test holds the two inversions together. A field that folds over itself
-  has no inverse: there the iteration magnifies rounding errors, so compare
-  inversions on smooth fields. `resample` returns undisplaced voxels as they
+  and tests hold the two inversions together. Where rounding could decide if a
+  point is inside the grid or if the iteration goes on (`CLOSE_CALL`),
+  `invert_along_axis` gives up and the map is inverted as a field. A field that
+  folds over itself has no inverse: there the iteration magnifies rounding
+  errors, so compare inversions on smooth fields. `resample` returns undisplaced voxels as they
   are when input and output share a grid.
   `tests/test_itk_reference.py` checks them against outputs
   recorded from the ITK build (`tests/data/itk_reference/`, made by

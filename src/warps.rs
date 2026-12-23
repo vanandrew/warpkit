@@ -19,6 +19,7 @@
 //! mm.
 
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{Error, Result};
 use crate::geometry::{Grid, Index3, Mat3, Vec3, det3_rows, floor_index, inverse, mul};
@@ -218,6 +219,10 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
+/// How near a limit, in voxels, a value may be before rounding could put it on
+/// either side. Far above the rounding errors of an inversion that converges.
+const CLOSE_CALL: f64 = 1e-9;
+
 /// When an inversion stops: after `iterations` steps, or once the largest
 /// voxel-scaled residual is <= 0.1 or the mean is <= 0.001.
 struct Convergence {
@@ -271,6 +276,13 @@ impl Convergence {
             self.iteration += 1;
         }
         continuing
+    }
+
+    /// Whether an error is so close to its tolerance that rounding decides if the
+    /// inversion goes on.
+    fn is_close_call(&self) -> bool {
+        (self.max_error - Self::MAX_ERROR_TOLERANCE).abs() < CLOSE_CALL
+            || (self.mean_error - Self::MEAN_ERROR_TOLERANCE).abs() < CLOSE_CALL
     }
 
     /// Record the residual of the current estimate, given as the sum and the
@@ -419,6 +431,10 @@ fn voxel_axis_of(grid: &Grid, axis: usize) -> Option<(usize, f64)> {
 /// The other components stay zero throughout, so each line of voxels is
 /// interpolated on its own, between two neighbours. `inverse_spacing` scales the
 /// residual, as it does in `invert_field`.
+///
+/// This rounds differently from `invert_field`, which matters where a tiny
+/// difference has a large effect: whether a point is still inside the grid, and
+/// whether to take another step. Returns None if one of these was a close call.
 fn invert_along_axis(
     map: &[f64],
     grid: &Grid,
@@ -426,17 +442,19 @@ fn invert_along_axis(
     inverse_spacing: f64,
     iterations: i64,
     verbose: bool,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let n = grid.num_voxels();
     let mut inverse = vec![0.0; n];
     if n == 0 {
-        return inverse;
+        return Some(inverse);
     }
     let [nx, ny, nz] = grid.size.map(|s| s as usize);
     let slab_size = nx * ny;
     let stride = [1, nx, slab_size][along];
     let last = grid.size[along] - 1;
     let end = last as f64 + 0.5;
+    let center = last as f64 / 2.0;
+    let half_length = center + 0.5;
     // position along the axis of the first voxel in row (j, k), and its change
     // from one voxel of the row to the next
     let row_position = |j: usize, k: usize| match along {
@@ -447,6 +465,7 @@ fn invert_along_axis(
 
     let mut residual = vec![0.0; n];
     let mut slabs = vec![(0.0, 0.0); nz];
+    let close_call = AtomicBool::new(false);
     let mut convergence = Convergence::new(iterations, verbose);
     while convergence.begin_step() {
         // residual(x) = w(x) + map(x + w(x)), for the current estimate w, with
@@ -461,6 +480,7 @@ fn invert_along_axis(
                     let residual = unsafe { residual.slice_mut(k * slab_size, slab_size) };
                     let mut sum = 0.0;
                     let mut max = 0.0;
+                    let mut close = false;
                     for j in 0..ny {
                         let (start, change) = row_position(j, k);
                         let row = nx * (j + ny * k);
@@ -469,6 +489,7 @@ fn invert_along_axis(
                         for (i, (&warp, residual)) in warps.iter().zip(residuals).enumerate() {
                             let position = start + change * i;
                             let target = position as f64 + warp * voxels_per_mm;
+                            close |= ((target - center).abs() - half_length).abs() < CLOSE_CALL;
                             let mut moved = warp;
                             if target >= -0.5 && target < end {
                                 let base = target.floor();
@@ -494,10 +515,16 @@ fn invert_along_axis(
                     }
                     // SAFETY: as above.
                     unsafe { slabs.set(k, (sum, max)) };
+                    if close {
+                        close_call.store(true, Ordering::Relaxed);
+                    }
                 }
             });
         }
         let epsilon = convergence.measured(&slabs, n);
+        if close_call.load(Ordering::Relaxed) || convergence.is_close_call() {
+            return None;
+        }
         let largest = epsilon * convergence.max_error;
 
         // step the estimate, which stays zero on the outer face of the grid
@@ -523,7 +550,7 @@ fn invert_along_axis(
             }
         });
     }
-    inverse
+    Some(inverse)
 }
 
 /// How [`resample`] interpolates the image. Displacement fields are always
@@ -950,7 +977,13 @@ pub fn invert_displacement_map(
 ) -> Vec<f64> {
     if let Some(moved) = voxel_axis_of(grid, axis) {
         let inverse_spacing = 1.0 / grid.spacing[axis];
-        return invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
+        let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
+        if let Some(inverse) = inverse {
+            return inverse;
+        }
+        if verbose {
+            println!("A value is too close to a limit; starting again as a 3D field");
+        }
     }
     let n = grid.num_voxels();
     let mut field = vec![0.0; 3 * n];
