@@ -14,11 +14,18 @@ from os import PathLike
 
 import nibabel as nib
 
+from warpkit.debug import DEBUG_STAGES, DebugOptions
 from warpkit.distortion import medic as _medic_distortion
 from warpkit.utilities import setup_logging
 
 from . import epilog
-from ._cli import add_n_cpus_arg, add_trt_pe_args, add_version_arg
+from ._cli import (
+    add_debug_args,
+    add_n_cpus_arg,
+    add_trt_pe_args,
+    add_version_arg,
+    debug_from_args,
+)
 from ._metadata import ensure_images, resolve_acquisition, trim_noise_frames
 from ._outputs import MedicResult, write_medic_outputs
 
@@ -34,7 +41,7 @@ def medic(
     metadata: Sequence[PathLike[str] | str] | None = None,
     noise_frames: int = 0,
     n_cpus: int = 4,
-    debug: bool = False,
+    debug: bool | DebugOptions = False,
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
@@ -73,10 +80,11 @@ def medic(
         with more than ``noise_frames`` frames.
     n_cpus : int, default 4
         Number of CPUs to use.
-    debug : bool, default False
-        Run in debug mode: skip the temporal-consistency pass of the phase
-        unwrapping, write intermediate files, and use 1000 SVD components for
-        the border and global field-map filters.
+    debug : bool or warpkit.api.DebugOptions, default False
+        Which intermediate images to save, where, and which stages to skip.
+        True saves all of them to the current working directory and skips both
+        the temporal-consistency pass of the phase unwrapping and the filtering
+        of the field maps.
 
     Returns
     -------
@@ -129,29 +137,15 @@ def medic(
     mag_data = trim_noise_frames(mag_data, noise_frames)
     phase_data = trim_noise_frames(phase_data, noise_frames)
 
-    if debug:
-        fmaps_native, dmaps, fmaps = _medic_distortion(
-            phase_data,
-            mag_data,
-            tes_ms,
-            trt,
-            ped,
-            n_cpus=n_cpus,
-            border_filt=(1000, 1000),
-            svd_filt=1000,
-            debug=True,
-        )
-    else:
-        fmaps_native, dmaps, fmaps = _medic_distortion(
-            phase_data,
-            mag_data,
-            tes_ms,
-            trt,
-            ped,
-            n_cpus=n_cpus,
-            svd_filt=10,
-            border_size=5,
-        )
+    fmaps_native, dmaps, fmaps = _medic_distortion(
+        phase_data,
+        mag_data,
+        tes_ms,
+        trt,
+        ped,
+        n_cpus=n_cpus,
+        debug=DebugOptions.resolve(debug, skip=DEBUG_STAGES),
+    )
 
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
 
@@ -199,7 +193,7 @@ def main():
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
     add_n_cpus_arg(parser)
-    parser.add_argument("--debug", action="store_true", help="Debug mode")
+    add_debug_args(parser, DEBUG_STAGES)
 
     args = parser.parse_args()
     setup_logging()
@@ -216,7 +210,7 @@ def main():
             metadata=args.metadata,
             noise_frames=args.noiseframes,
             n_cpus=args.n_cpus,
-            debug=args.debug,
+            debug=debug_from_args(args, DEBUG_STAGES),
         )
     except ValueError as e:
         parser.error(str(e))

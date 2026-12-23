@@ -38,6 +38,7 @@ from ._core import (
     wrap_phase,
 )
 from .concurrency import run_executor
+from .debug import DebugOptions, DebugWriter
 from .model import weighted_regression
 from .utilities import (
     _binary_dilation,
@@ -504,7 +505,7 @@ def unwrap_phase(
     automask: bool = True,
     automask_dilation: int = 3,
     idx: int | None = None,
-    debug: bool = False,
+    debug: DebugWriter | None = None,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]:
     """Unwrap the phase of a single frame of multi-echo EPI data.
 
@@ -539,11 +540,9 @@ def unwrap_phase(
         its border region. Only used when ``automask`` is True.
     idx : int or None, default None
         Frame index, used for logging and for naming debug output files.
-    debug : bool, default False
-        If True, write the phase offset and the unwrapped phase difference to
-        ``phase_offset{idx}.nii`` and ``ud{idx}.nii`` in the current working
-        directory. Requires the module-level ``affine`` and ``header`` globals
-        that :func:`unwrap_phases` sets when called with ``debug=True``.
+    debug : warpkit.debug.DebugWriter or None, default None
+        Saves this frame's phase offset and unwrapped phase difference, if
+        given.
 
     Returns
     -------
@@ -614,13 +613,9 @@ def unwrap_phase(
         # the shared base when echo 0 is the shortest echo
         voxel_mask=_finish_brain_mask(brain_mask_base, -2) if echo_idx == 0 else None,
     )
-    if debug:
-        global affine
-        global header
-        nib.Nifti1Image(phase_offset, affine, header).to_filename(
-            f"phase_offset{idx}.nii"
-        )
-        nib.Nifti1Image(unwrapped_diff, affine, header).to_filename(f"ud{idx}.nii")
+    if debug is not None:
+        debug.save("offset", phase_offset, idx)
+        debug.save("difference", unwrapped_diff, idx)
 
     # remove phase offset from data
     phase_data -= phase_offset[..., np.newaxis]
@@ -1026,7 +1021,7 @@ def unwrap_phases(
     automask_dilation: int = 3,
     frames: list[int] | None = None,
     n_cpus: int = 4,
-    debug: bool = False,
+    debug: bool | DebugOptions = False,
 ) -> tuple[list[nib.Nifti1Image], nib.Nifti1Image]:
     """Unwrap multi-echo phase frame by frame and enforce temporal consistency.
 
@@ -1070,10 +1065,10 @@ def unwrap_phases(
     n_cpus : int, default 4
         Number of threads. With 1, frames are processed in the calling
         thread.
-    debug : bool, default False
-        If True, skip the temporal consistency step and write intermediate
-        images (``phase_offset{idx}.nii``, ``ud{idx}.nii``, ``phase{echo}.nii``
-        and ``masks.nii``) to the current working directory.
+    debug : bool or warpkit.debug.DebugOptions, default False
+        Which intermediate images to save, where, and whether to skip the
+        temporal consistency step. True saves all of them to the current
+        working directory and skips that step.
 
     Returns
     -------
@@ -1154,6 +1149,9 @@ def unwrap_phases(
             "Number of echo times must equal number of mag and phase images."
         )
 
+    options = DebugOptions.resolve(debug, skip=("temporal",))
+    debug_writer = DebugWriter(options, phase[0])
+
     # Process echoes in ascending echo-time order: MCPC-3D-S, the ROMEO
     # template echo and the temporal-consistency fit all treat the first
     # echoes as the shortest. The unwrapped output is returned in the
@@ -1170,13 +1168,6 @@ def unwrap_phases(
         (*phase[0].shape[:3], len(tes), len(frames)), dtype=np.float32, order="F"
     )
     new_masks = np.zeros((*mag[0].shape[:3], len(frames)), dtype=np.int8, order="F")
-
-    # FOR DEBUGGING
-    if debug:
-        global affine
-        affine = phase[0].affine
-        global header
-        header = phase[0].header
 
     # allocate mask if needed
     if not mask:
@@ -1231,7 +1222,7 @@ def unwrap_phases(
                 automask,
                 automask_dilation,
                 idx,
-                debug,
+                debug_writer,
             )
 
     def save_unwrapped_and_mask(idx, result):
@@ -1270,7 +1261,7 @@ def unwrap_phases(
     def post_temporal_consistency_check(idx, result):
         logging.info(f"Temporal consistency check for frame {idx} complete.")
 
-    if not debug:
+    if "temporal" not in options.skip:
         # Make a copy of the first echo data, as frames are corrected in place
         # while others still read it. Fortran order keeps each frame
         # contiguous and is what the compiled check reads without a copy.
@@ -1299,20 +1290,9 @@ def unwrap_phases(
     phase = [phase[i] for i in sorted_slot]
     mag = [mag[i] for i in sorted_slot]
 
-    # Save out unwrapped phase for debugging
-    if debug:
-        logging.info("Saving unwrapped phase images...")
-        for i_vol, slot in enumerate(sorted_slot):
-            nib.Nifti1Image(
-                unwrapped[:, :, :, slot, :],
-                phase[0].affine,
-                phase[0].header,
-            ).to_filename(f"phase{i_vol}.nii")
-
-        logging.info("Saving masks..")
-        nib.Nifti1Image(new_masks, phase[0].affine, phase[0].header).to_filename(
-            "masks.nii"
-        )
+    for i_echo, slot in enumerate(sorted_slot):
+        debug_writer.save("unwrapped", unwrapped[:, :, :, slot, :], i_echo)
+    debug_writer.save("masks", new_masks)
 
     # split the (x, y, z, echo, frame) array into a list of 4D Niftis (one per echo)
     unwrapped_imgs = [
@@ -1331,6 +1311,7 @@ def compute_field_maps(
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
     n_cpus: int = 4,
+    filtering: bool = True,
 ) -> nib.Nifti1Image:
     """Compute native-space B0 field maps from unwrapped phase.
 
@@ -1364,6 +1345,9 @@ def compute_field_maps(
     n_cpus : int, default 4
         Number of threads. With 1, frames are processed in the calling
         thread.
+    filtering : bool, default True
+        Whether to denoise the field maps. If False, ``border_filt`` and
+        ``svd_filt`` are not used.
 
     Returns
     -------
@@ -1432,14 +1416,15 @@ def compute_field_maps(
     )
 
     # border-aware + global SVD filtering of the field maps
-    svd_filtering(
-        field_maps,
-        new_masks,
-        unwrapped[0].header.get_zooms()[0],  # type: ignore
-        n_frames,
-        border_filt,
-        svd_filt,
-    )
+    if filtering:
+        svd_filtering(
+            field_maps,
+            new_masks,
+            unwrapped[0].header.get_zooms()[0],  # type: ignore
+            n_frames,
+            border_filt,
+            svd_filt,
+        )
 
     return nib.Nifti1Image(field_maps, unwrapped[0].affine, unwrapped[0].header)
 
@@ -1571,7 +1556,7 @@ def unwrap_and_compute_field_maps(
     svd_filt: int = 10,
     frames: list[int] | None = None,
     n_cpus: int = 4,
-    debug: bool = False,
+    debug: bool | DebugOptions = False,
 ) -> nib.Nifti1Image:
     """Unwrap multi-echo phase and compute native-space field maps.
 
@@ -1609,9 +1594,10 @@ def unwrap_and_compute_field_maps(
         Indices of the frames to process. If None, all frames are processed.
     n_cpus : int, default 4
         Number of threads used by both stages.
-    debug : bool, default False
-        If True, skip the temporal consistency step and write intermediate
-        images to the current working directory.
+    debug : bool or warpkit.debug.DebugOptions, default False
+        Which intermediate images to save, where, and which stages to skip.
+        True saves all of them to the current working directory and skips the
+        temporal consistency step.
 
     Returns
     -------
@@ -1625,6 +1611,7 @@ def unwrap_and_compute_field_maps(
     compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
+    debug = DebugOptions.resolve(debug, skip=("temporal",))
     n_phase = len(phase)
     with _decompressed_inputs([*phase, *mag], n_cpus) as imgs:
         phase, mag = imgs[:n_phase], imgs[n_phase:]
@@ -1650,4 +1637,5 @@ def unwrap_and_compute_field_maps(
             border_filt=border_filt,
             svd_filt=svd_filt,
             n_cpus=n_cpus,
+            filtering="filtering" not in debug.skip,
         )

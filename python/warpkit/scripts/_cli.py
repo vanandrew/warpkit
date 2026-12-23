@@ -1,18 +1,21 @@
 """Shared argparse argument builders for the warpkit CLI scripts.
 
 Provides builders for options that are defined identically in several
-``wk-*`` scripts: ``--version``, ``-n/--n-cpus``, and the EPI
-``--total-readout-time`` / ``--phase-encoding-direction`` pair.
+``wk-*`` scripts: ``--version``, ``-n/--n-cpus``, the EPI
+``--total-readout-time`` / ``--phase-encoding-direction`` pair, and the
+``--debug`` family.
 """
 
 # Args whose help text is worded per script (``--magnitude``, ``--metadata``,
-# ``--debug``, ...) stay inline in each script so their wording can diverge.
+# ...) stay inline in each script so their wording can diverge.
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 
 from warpkit import __version__
+from warpkit.debug import DEBUG_IMAGES, DebugOptions
 from warpkit.utilities import PE_DIRECTIONS
 
 
@@ -75,3 +78,78 @@ def add_trt_pe_args(parser: argparse.ArgumentParser) -> None:
             "Required unless --metadata is given."
         ),
     )
+
+
+def add_debug_args(parser: argparse.ArgumentParser, stages: Sequence[str]) -> None:
+    """Add the ``--debug`` options to an argument parser.
+
+    Read them back with :func:`debug_from_args`.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the options to; modified in place.
+    stages : sequence of str
+        Processing stages of this script that can be skipped.
+    """
+    group = parser.add_argument_group("debugging")
+    group.add_argument(
+        "--debug",
+        action="store_true",
+        help=(
+            "Save all intermediate images to the working directory and skip these "
+            f"stages: {', '.join(stages)}. The options below control each part; "
+            "without --debug they save images but skip nothing unless told to."
+        ),
+    )
+    group.add_argument(
+        "--debug-dir",
+        metavar="DIR",
+        help="Save intermediate images to this folder, created if needed.",
+    )
+    group.add_argument(
+        "--debug-save",
+        nargs="*",
+        choices=DEBUG_IMAGES,
+        metavar="IMAGE",
+        help=(
+            f"Intermediate images to save, from: {', '.join(DEBUG_IMAGES)} "
+            "(default: all). Give no name to save none."
+        ),
+    )
+    group.add_argument(
+        "--debug-skip",
+        nargs="*",
+        choices=stages,
+        metavar="STAGE",
+        help=(
+            f"Stages to skip, from: {', '.join(stages)} (default: all with "
+            "--debug, none otherwise). Skipping changes the results."
+        ),
+    )
+
+
+def debug_from_args(args: argparse.Namespace, stages: Sequence[str]) -> DebugOptions:
+    """Collect the options of :func:`add_debug_args`.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed arguments.
+    stages : sequence of str
+        The stages given to :func:`add_debug_args`.
+
+    Returns
+    -------
+    DebugOptions
+        What to save and skip; nothing if none of the options was given.
+    """
+    if args.debug_save is not None:
+        save = args.debug_save
+    else:
+        save = DEBUG_IMAGES if args.debug or args.debug_dir is not None else ()
+    if args.debug_skip is not None:
+        skip = args.debug_skip
+    else:
+        skip = stages if args.debug else ()
+    return DebugOptions(directory=args.debug_dir or ".", save=save, skip=skip)

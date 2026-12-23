@@ -9,6 +9,7 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
+from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
 from warpkit.utilities import (
     _validate_acquisition,
@@ -27,7 +28,7 @@ def medic(
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
     n_cpus: int = 4,
-    debug: bool = False,
+    debug: bool | DebugOptions = False,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
     """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
@@ -77,10 +78,10 @@ def medic(
     n_cpus : int, default 4
         Number of threads used for phase unwrapping, field-map fitting and
         displacement-map inversion.
-    debug : bool, default False
-        If True, skip the temporal phase-consistency correction across frames
-        and write intermediate NIfTI files (unwrapped phase per echo, masks,
-        per-frame phase offsets) to the current working directory.
+    debug : bool or warpkit.debug.DebugOptions, default False
+        Which intermediate images to save, where, and which stages to skip.
+        True saves all of them to the current working directory and skips the
+        temporal phase-consistency correction across frames.
 
     Returns
     -------
