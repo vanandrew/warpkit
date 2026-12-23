@@ -27,3 +27,5 @@ A couple of small behavior choices worth knowing:
   (triplet collapses to `0.5` rather than propagating NaN).
 - The bucket priority queue matches Julia's LIFO-within-bin dequeue order so
   tie-breaking across voxels is deterministic.
+- `correct_global` always shifts by whole turns. ROMEO.jl shifts by half a turn
+  when the median number of turns falls between two integers.

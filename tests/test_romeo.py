@@ -147,6 +147,25 @@ def test_unwrap3d_property(phase4d, mag4d):
     np.testing.assert_allclose(residual, 0.0, atol=1e-5)
 
 
+def test_correct_global_removes_whole_turns():
+    """With an even number of voxels, the median number of turns can fall
+    between two integers. The shift must still be a whole number of turns."""
+    from warpkit._core import romeo_unwrap3d
+
+    halfway = 0
+    for n in range(2, 40):
+        true_phase = 0.9 * np.arange(n, dtype=np.float32).reshape(-1, 1, 1)
+        wrapped = _rem2pi_nearest(true_phase).astype(np.float32)
+        turns = np.round(true_phase / (2 * np.pi))
+        halfway += np.median(turns) % 1 != 0
+
+        for sign in (1, -1):
+            unwrapped = romeo_unwrap3d(sign * wrapped, "romeo", None, None)
+            residual = _rem2pi_nearest(unwrapped - sign * wrapped)
+            np.testing.assert_allclose(residual, 0.0, atol=1e-5, err_msg=f"{n} voxels")
+    assert halfway > 0, "no case has its median between two integers"
+
+
 def test_unwrap4d_property(phase4d, mag4d):
     """Same 2π-modulo invariant across every echo of the 4D multi-echo unwrap."""
     from warpkit._core import romeo_unwrap4d

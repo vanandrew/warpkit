@@ -7,8 +7,8 @@ use super::utility::unwrap_voxel;
 use super::weights::{WeightInputs, calculate_weights_romeo};
 use crate::error::{Error, Result};
 
-/// Julia Statistics.median: for an even count, the mean of the two middle
-/// values. Selection rather than a full sort.
+/// The median; for an even count, the mean of the two middle values.
+/// Selection rather than a full sort.
 fn median_in_place(xs: &mut [f32]) -> f32 {
     let len = xs.len();
     let mid = len / 2;
@@ -24,6 +24,9 @@ fn median_in_place(xs: &mut [f32]) -> f32 {
 /// Subtract 2π * median(round(wrapped[mask & finite] / 2π)) from every
 /// voxel: the `correctglobal` branch of `unwrap!` in ROMEO.jl
 /// src/unwrapping.jl.
+///
+/// A median halfway between two integers is truncated, which ROMEO.jl does
+/// not do: half a turn would shift the volume by π.
 fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     let mut rounded: Vec<f32> = wrapped
         .iter()
@@ -34,7 +37,7 @@ fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     if rounded.is_empty() {
         return;
     }
-    let shift = TAU * median_in_place(&mut rounded);
+    let shift = TAU * median_in_place(&mut rounded).trunc();
     for w in wrapped.iter_mut() {
         *w -= shift;
     }
