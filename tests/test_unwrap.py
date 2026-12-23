@@ -177,7 +177,7 @@ def test_unwrap_and_compute_field_maps_accepts_3d(test_data):
 
 
 # ---------------------------------------------------------------------------
-# Global 2*pi branch selection (replaces the field-magnitude heuristic cascade)
+# Global 2*pi branch selection
 # ---------------------------------------------------------------------------
 
 
@@ -561,7 +561,7 @@ def test_unwrap_phases_echo_order_does_not_change_results(test_data):
 
 
 def _temporal_reference(unwrapped_data, unwrapped_echo_1, tes, mag, t, masks, thr):
-    """The numpy implementation check_temporal_consistency_corr replaced."""
+    """The temporal consistency check written with numpy."""
     from warpkit.model import weighted_regression
     from warpkit.utilities import create_brain_mask
 
@@ -616,8 +616,8 @@ def _temporal_data(n_echoes, mag_dtype, seed=0):
 def test_temporal_consistency_matches_numpy_reference(
     n_echoes, mag_dtype, threshold, with_sum
 ):
-    """The compiled check makes the same corrections as the numpy code it
-    replaced, bit for bit, for integer and float magnitudes, whether frames
+    """The compiled check makes the same corrections as numpy
+    code, bit for bit, for integer and float magnitudes, whether frames
     are grouped partly (0.98) or all together (-1, where a precomputed sum
     over every frame stands in for the group sum)."""
     from warpkit._core import sum_frames

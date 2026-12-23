@@ -109,9 +109,10 @@ def test_saved_images_are_the_intermediate_results(series, tmp_path):
 
 
 def test_true_saves_all_here_and_skips_the_temporal_stage(series, in_empty_folder):
-    legacy = _medic(series, debug=True)
+    shorthand = _medic(series, debug=True)
     assert _names(in_empty_folder) == _file_names(DEBUG_IMAGES)
-    assert _same(legacy, _medic(series, debug=DebugOptions(save=(), skip=["temporal"])))
+    skipped = _medic(series, debug=DebugOptions(save=(), skip=["temporal"]))
+    assert _same(shorthand, skipped)
 
 
 def test_skipping_nothing_or_saving_nothing_writes_nothing(series, in_empty_folder):
@@ -123,7 +124,7 @@ def test_filtering_can_be_skipped(series):
     raw = _medic(series, debug=DebugOptions(save=(), skip=["filtering"]))[0]
     filtered = _medic(series)[0]
     assert not np.array_equal(raw, filtered)
-    # more components than frames is how the filters used to be turned off
+    # more components than frames turn the filters off too
     wide = _medic(series, border_filt=(1000, 1000), svd_filt=1000)[0]
     np.testing.assert_array_equal(raw, wide)
 

@@ -291,11 +291,7 @@ def main() -> None:
     parser.add_argument(
         "--flip-sign",
         action="store_true",
-        help=(
-            "Flip the sign of the resulting fieldmap (only used when "
-            "--to=fieldmap). Mirrors the flip-sign branch in "
-            "warpkit.distortion.medic."
-        ),
+        help=("Flip the sign of the output field map. Used only when --to=fieldmap."),
     )
     parser.add_argument(
         "--frame",

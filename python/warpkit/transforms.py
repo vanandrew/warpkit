@@ -1,16 +1,15 @@
-"""Affine transform files written by AFNI, FSL and ANTs/ITK.
+"""Affine transform files of AFNI, FSL and ANTs/ITK, and fields between two grids.
 
-:func:`read_affines` turns any of them into one internal form: 4x4 matrices that
+:func:`read_affines` turns any affine into one internal form: 4x4 matrices that
 take a point of the output (reference) image to the matching point of the input
 (moving) image, both in LPS scanner millimetres. That is the direction resampling
 needs, and transforms in this form chain by matrix multiplication whichever tool
-they came from.
+they came from. :func:`write_affines` does the opposite.
 
 What each tool writes:
 
-* **AFNI**: base to source, in DICOM (LPS) millimetres but *ignoring obliquity*.
-  The coordinates are those of a grid straightened onto the nearest scanner axes,
-  so on an oblique grid they are not scanner coordinates.
+* **AFNI**: base to source, in DICOM (LPS) millimetres of a grid straightened onto
+  the nearest scanner axes.
 * **FSL**: input to reference, in millimetres along each image's own voxel axes,
   with x flipped for images whose affine has a positive determinant.
 * **ANTs/ITK**: fixed to moving, in LPS scanner millimetres, about a centre stored
@@ -21,11 +20,12 @@ import re
 from collections.abc import Callable, Sequence
 from os import PathLike
 from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from scipy.io import loadmat, whosmat
+from scipy.io import loadmat, savemat, whosmat
 
 from ._warp_formats import _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
@@ -82,8 +82,7 @@ def read_affines(
 
     Notes
     -----
-    A text file with several ITK transforms is read as one per frame, which is how
-    fMRI pipelines store motion. ``antsApplyTransforms`` chains them instead.
+    A text file with several ITK transforms is read as one per frame.
     """
     if format not in AFFINE_FORMATS:
         raise ValueError(
@@ -125,6 +124,121 @@ def read_affines(
     return matrices
 
 
+def write_affines(
+    path: str | PathLike[str] | Sequence[str | PathLike[str]],
+    matrices: npt.NDArray[np.floating[Any]],
+    format: str,
+    moving: nib.Nifti1Image | None = None,
+    reference: nib.Nifti1Image | None = None,
+) -> list[Path]:
+    """Save affine transforms the way AFNI, FSL or ANTs/ITK would.
+
+    Parameters
+    ----------
+    path : path-like or sequence of path-like
+        Where to save. With as many paths as there are transforms, each gets a file
+        of its own. With one path for several transforms, that is an AFNI file with
+        one row for each, a folder of ``MAT_0000``, ``MAT_0001``, ... for FSL (as
+        ``mcflirt -mats`` makes), or an ITK text file holding all of them.
+    matrices : numpy.ndarray, shape (N, 4, 4)
+        Matrices as :func:`read_affines` returns them: from a point in
+        ``reference`` to the matching point in ``moving``, in LPS scanner
+        millimetres.
+    format : str
+        ``"afni"`` (names must end in ``.1D``), ``"fsl"`` or, equivalently,
+        ``"ants"`` / ``"itk"`` (``.txt`` or ``.tfm`` for text, ``.mat`` for ITK's
+        binary format, which holds one transform).
+    moving, reference : nibabel.Nifti1Image, optional
+        The images the transform goes between, as for :func:`read_affines`.
+        Required for ``"afni"`` and ``"fsl"``.
+
+    Returns
+    -------
+    list of pathlib.Path
+        ``path``, as a list.
+
+    Raises
+    ------
+    ValueError
+        If the format is unknown, an image it needs is missing or has a
+        contradictory header, a matrix is not an affine that can be inverted, the
+        number of paths is wrong, a path is given twice, a name does not suit the
+        format, or a folder has matrices of a longer series in it. Nothing is written then.
+
+    Notes
+    -----
+    :func:`read_affines` takes a text file with several ITK transforms as one per
+    frame.
+    """
+    if format not in AFFINE_FORMATS:
+        raise ValueError(
+            f"affine format {format!r} not recognized; use one of "
+            f"{', '.join(AFFINE_FORMATS)}"
+        )
+    single = isinstance(path, str | PathLike)
+    paths = [Path(path)] if single else [Path(p) for p in path]
+    matrices = np.asarray(matrices, dtype=np.float64)
+    if matrices.ndim != 3 or matrices.shape[1:] != (4, 4) or not len(matrices):
+        raise ValueError(f"matrices must have shape (N, 4, 4); got {matrices.shape}")
+    if not np.array_equal(matrices[:, 3], np.tile([0, 0, 0, 1], (len(matrices), 1))):
+        raise ValueError("the last row of an affine must be 0 0 0 1")
+    for index, matrix in enumerate(matrices):
+        _check_matrix(matrix, f"transform {index}:")
+    if len(paths) not in (1, len(matrices)):
+        raise ValueError(
+            f"got {len(paths)} output path(s) for {len(matrices)} transform(s); give "
+            "one for all of them, or one for each"
+        )
+    check_distinct_paths(paths)
+
+    if format in ("afni", "fsl"):
+        if moving is None or reference is None:
+            raise ValueError(
+                f"{format} affines depend on the image grids: both the moving and "
+                "the reference image are needed"
+            )
+        to_lps = _afni_to_lps if format == "afni" else _fsl_to_lps
+        matrices = np.linalg.inv(to_lps(moving)) @ matrices @ to_lps(reference)
+        if format == "fsl":
+            # the file maps moving to reference
+            matrices = np.linalg.inv(matrices)
+        matrices[:, 3] = [0, 0, 0, 1]
+
+    suffixes = {"afni": (".1D",), "fsl": ()}.get(format, (".txt", ".tfm", ".mat"))
+    for p in paths:
+        # the tools go by the name
+        if suffixes and p.suffix not in suffixes:
+            raise ValueError(
+                f"{p}: the name of an {format} affine must end in "
+                f"{' or '.join(suffixes)}"
+            )
+    groups = np.split(matrices, len(paths))
+    if format == "fsl" and len(groups[0]) > 1:
+        _write_mcflirt_folder(paths[0], matrices)
+        return paths
+    if any(p.is_dir() for p in paths):
+        raise ValueError(f"{next(p for p in paths if p.is_dir())} is a folder")
+    write = {"afni": _write_afni, "fsl": _write_fsl}.get(format, _write_itk)
+    if write is _write_itk and paths[0].suffix == ".mat" and len(groups[0]) > 1:
+        raise ValueError(
+            f"{paths[0]}: an ITK .mat file holds one transform; save "
+            f"{len(matrices)} as .txt, or give a path for each"
+        )
+    for p, group in zip(paths, groups, strict=True):
+        write(p, group)
+    return paths
+
+
+def check_distinct_paths(paths: Sequence[PathLike[str] | str]) -> None:
+    """Raise ValueError if two output paths are the same file."""
+    seen: set[Path] = set()
+    for path in paths:
+        resolved = Path(path).resolve()
+        if resolved in seen:
+            raise ValueError(f"output path {path} is given more than once")
+        seen.add(resolved)
+
+
 def field_to_itk(
     warp: nib.Nifti1Image, format: str, moving: nib.Nifti1Image
 ) -> nib.Nifti1Image:
@@ -141,8 +255,7 @@ def field_to_itk(
     ----------
     warp : nibabel.Nifti1Image
         Displacement field in mm, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
-        FSL fields must hold relative displacements, not absolute ones or FNIRT
-        coefficients.
+        FSL fields must hold relative displacements.
     format : str
         Convention of ``warp``: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
     moving : nibabel.Nifti1Image
@@ -183,6 +296,59 @@ def field_to_itk(
     return _finish_warp(nib.Nifti1Image(displacement, warp.affine, warp.header), "itk")
 
 
+def field_from_itk(
+    warp: nib.Nifti1Image, format: str, moving: nib.Nifti1Image
+) -> nib.Nifti1Image:
+    """Convert a displacement field for the image it will be applied to.
+
+    The opposite of :func:`field_to_itk`, which explains why ``moving`` matters.
+
+    Parameters
+    ----------
+    warp : nibabel.Nifti1Image
+        Displacement field in mm in warpkit's ``"itk"`` convention, shape
+        ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+    format : str
+        Convention to convert to: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
+    moving : nibabel.Nifti1Image
+        Image the field is applied to. Only its grid is used.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        The field in the convention ``format``, on the grid of ``warp``.
+
+    Raises
+    ------
+    ValueError
+        If the shape or the format is not supported, or an image has a
+        contradictory header.
+    """
+    if format == "fsl":
+        for img in (warp, moving):
+            _check_fsl_handedness(img)
+    to_lps = {"afni": _afni_to_lps, "fsl": _fsl_to_lps}.get(format)
+    if to_lps is None or same_grid(warp, moving):
+        return convert_warp(warp, in_type="itk", out_type=format)
+    from_moving, from_field = to_lps(moving), to_lps(warp)
+    if np.allclose(from_moving, from_field, rtol=0, atol=1e-9):
+        return convert_warp(warp, in_type="itk", out_type=format)
+
+    _check_warp(warp, "itk", "Input")
+    displacement = np.asarray(warp.dataobj, dtype=np.float64)
+    if displacement.ndim == 5:
+        displacement = displacement[..., 0, :]
+    # with x and y in RAS mm: vector = from_moving^-1 y - from_field^-1 x
+    from_ras = np.linalg.inv(from_moving) @ _RAS_TO_LPS
+    voxel_to_ras = np.asarray(warp.affine, dtype=np.float64)
+    change = (from_ras - np.linalg.inv(from_field) @ _RAS_TO_LPS) @ voxel_to_ras
+    index = np.moveaxis(np.indices(warp.shape[:3], dtype=np.float64), 0, -1)
+    vectors = (
+        displacement @ from_ras[:3, :3].T + index @ change[:3, :3].T + change[:3, 3]
+    )
+    return _finish_warp(nib.Nifti1Image(vectors, warp.affine, warp.header), format)
+
+
 def same_grid(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
     """Whether two images have the same voxels, to a thousandth of a voxel."""
     if a.shape[:3] != b.shape[:3]:
@@ -220,15 +386,25 @@ def _read_each(
         matrices = read(file)
         for index, matrix in enumerate(matrices):
             where = f"{file}: transform {index}" if len(matrices) > 1 else f"{file}:"
-            if not np.isfinite(matrix).all():
-                raise ValueError(f"{where} has values that are not finite")
-            # relative to the size of the columns, so scaling does not matter
-            linear: npt.NDArray[np.float64] = matrix[:3, :3]
-            scale = np.prod(np.linalg.norm(linear, axis=0))
-            if abs(np.linalg.det(linear)) <= 1e-9 * scale:
-                raise ValueError(f"{where} matrix is singular")
+            _check_matrix(matrix, where)
         stacks.append(matrices)
     return np.concatenate(stacks)
+
+
+def _check_matrix(matrix: npt.NDArray[np.float64], where: str) -> None:
+    """Raise ValueError unless an affine is finite and can be inverted."""
+    if not np.isfinite(matrix).all():
+        raise ValueError(f"{where} has values that are not finite")
+    # relative to the size of the columns, so scaling does not matter
+    linear: npt.NDArray[np.float64] = matrix[:3, :3]
+    scale = np.prod(np.linalg.norm(linear, axis=0))
+    if abs(np.linalg.det(linear)) <= 1e-9 * scale:
+        raise ValueError(f"{where} matrix is singular")
+
+
+def _numbers(values: npt.NDArray[np.float64]) -> str:
+    # adding 0 turns -0 into 0
+    return " ".join(f"{value + 0.0:.15g}" for value in values.ravel())
 
 
 def _homogeneous(top: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -279,11 +455,18 @@ def _read_afni(path: Path) -> npt.NDArray[np.float64]:
     )
 
 
+def _write_afni(path: Path, matrices: npt.NDArray[np.float64]) -> None:
+    """The opposite of :func:`_read_afni`."""
+    rows = ["# 3dAllineate matrices (DICOM-to-DICOM, row-by-row):"]
+    rows += [_numbers(matrix[:3]) for matrix in matrices]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
 def _afni_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     """Matrix from AFNI's coordinates for a grid to LPS scanner millimetres.
 
-    AFNI lays the grid along the scanner axes nearest its own, keeping the first
-    voxel where it is. This is the identity unless the grid is oblique.
+    AFNI's coordinates are those of the grid turned onto the scanner axes nearest
+    its own, with the first voxel kept in place.
     """
     affine = np.asarray(img.affine, dtype=np.float64)
     spacing = np.linalg.norm(affine[:3, :3], axis=0)
@@ -310,11 +493,33 @@ def _read_fsl(path: Path) -> npt.NDArray[np.float64]:
     return table[None]
 
 
+def _write_fsl(path: Path, matrices: npt.NDArray[np.float64]) -> None:
+    """The opposite of :func:`_read_fsl`."""
+    (matrix,) = matrices
+    rows = [_numbers(row) for row in matrix]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
+def _write_mcflirt_folder(path: Path, matrices: npt.NDArray[np.float64]) -> None:
+    """Save one file per frame, in a folder that :func:`_expand_folder` reads."""
+    names = [f"MAT_{index:04d}" for index in range(len(matrices))]
+    if path.exists() and not path.is_dir():
+        raise ValueError(
+            f"{path} is a file; {len(matrices)} FSL matrices are saved in a folder"
+        )
+    # they would be taken for more frames of this series
+    left = sorted({entry.name for entry in path.glob("MAT_*")} - set(names))
+    if left:
+        raise ValueError(f"{path} already has other matrices in it, such as {left[0]}")
+    path.mkdir(exist_ok=True)
+    for name, matrix in zip(names, matrices, strict=True):
+        _write_fsl(path / name, matrix[None])
+
+
 def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
-    """Raise ValueError if FSL may read an image's x axis the other way round."""
+    """Raise ValueError if an image's header is contradictory about left and right."""
     header = img.header
-    # FLIRT flips x only if every stored orientation is right-handed. If the two
-    # differ, one of them has left and right swapped, and tools choose differently.
+    # FSL's x axis depends on the handedness, so the two orientations must agree
     right_handed = {
         bool(np.linalg.det(np.asarray(form)[:3, :3]) > 0)
         for form in (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
@@ -423,6 +628,26 @@ def _parse_itk_matlab(
     return names[0], parameters, fixed
 
 
+def _write_itk(path: Path, matrices: npt.NDArray[np.float64]) -> None:
+    """The opposite of :func:`_read_itk`: affines about a centre of 0."""
+    name = "AffineTransform_double_3_3"
+    parameters = [np.concatenate([m[:3, :3].ravel(), m[:3, 3]]) for m in matrices]
+    if path.suffix == ".mat":
+        # version 4 and this order are what ITK reads
+        variables = {name: parameters[0][:, None], "fixed": np.zeros((3, 1))}
+        savemat(str(path), variables, format="4")
+        return
+    lines = ["#Insight Transform File V1.0"]
+    for index, values in enumerate(parameters):
+        lines += [
+            f"#Transform {index}",
+            f"Transform: {name}",
+            f"Parameters: {_numbers(values)}",
+            "FixedParameters: 0 0 0",
+        ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def _itk_matrix(
     path: Path,
     name: str,
@@ -438,8 +663,8 @@ def _itk_matrix(
             f"{', '.join(k.removesuffix('Transform') for k in _ITK_LINEAR)}"
         )
     n_parameters, linear = _ITK_LINEAR[kind]
-    # A centre has three values. Euler transforms add a flag for the rotation order,
-    # which older files leave out; translations have no centre.
+    # A centre has three values. Euler transforms can add a flag for the rotation
+    # order; translations have no centre.
     n_fixed = {"Euler3DTransform": (3, 4), "TranslationTransform": (0,)}
     if len(parameters) != n_parameters or len(fixed) not in n_fixed.get(kind, (3,)):
         raise ValueError(

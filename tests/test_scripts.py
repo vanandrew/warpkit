@@ -649,7 +649,7 @@ def test_unwrap_phase_metadata_accepts_echotime_only(argv, capsys, tmp_path):
     """``wk-unwrap-phase`` only needs EchoTime; sidecars without
     TotalReadoutTime / PhaseEncodingDirection must work. A mismatched phase
     count forces a clean parser.error *after* the metadata loader resolves —
-    if the loader still required TRT/PED we'd see a KeyError instead."""
+    if the loader required TRT/PED we'd see a KeyError instead."""
     sidecar = tmp_path / "m1.json"
     sidecar.write_text(json.dumps({"EchoTime": 0.014}))
     argv(
@@ -699,7 +699,7 @@ def test_unwrap_phase_metadata_missing_echotime(argv, capsys, tmp_path):
 
 
 def test_medic_noiseframes_consumes_all_frames(argv, capsys, tmp_path):
-    """``-f`` >= n_frames now raises a clean parser error in medic too: the
+    """``-f`` >= n_frames raises a clean parser error in medic too: the
     check is in ``frames_without_noise`` so every caller is protected from
     silently producing an empty 4D series."""
     mag = _write_nifti(tmp_path / "m.nii", (4, 4, 4, 5))

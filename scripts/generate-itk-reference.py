@@ -1,15 +1,12 @@
-"""Record the ITK-backed warp kernels' outputs as regression references.
+"""Record the outputs of ITK filters as references for the warp kernels.
 
-warpkit's warp kernels (displacement inversion, resampling, Jacobian
-determinant, Hausdorff distance) used to be thin wrappers around ITK 5.4.5.
-They are now implemented in Rust under ``src/``. This script was run
-against the last ITK-based build (``main`` at 25673ba) to freeze that
-implementation's outputs in ``tests/data/itk_reference/reference.npz``; the
-tests in ``tests/test_itk_reference.py`` check the replacements against them.
+``tests/test_itk_reference.py`` compares the kernels (displacement inversion,
+resampling, Jacobian determinant, Hausdorff distance) with the outputs of the
+ITK 5.4.5 filters in ``tests/data/itk_reference/reference.npz``.
 
-It cannot be rerun on the current code (which no longer has ITK); it is kept
-to document how the references were made. To regenerate, check out 25673ba,
-build it, and run (that build named the extension ``warpkit_cpp``)::
+This script makes that file. It needs an extension that wraps the filters,
+``warpkit.warpkit_cpp``, which commit 25673ba builds. Check that commit out,
+build it, and run::
 
     uv run python scripts/generate-itk-reference.py
 """
@@ -22,7 +19,7 @@ import numpy as np
 import numpy.typing as npt
 
 euler2mat = import_module("transforms3d.euler").euler2mat
-# The ITK build's extension; it does not exist in the current package.
+# the extension that wraps the ITK filters (see above)
 wk = import_module("warpkit.warpkit_cpp")
 
 OUT = (

@@ -1,8 +1,7 @@
 //! Binary morphology on 3D masks: erosion, dilation, hole filling and the
 //! largest connected component.
 //!
-//! These replace the scipy.ndimage / scikit-image calls MEDIC makes for every
-//! frame's brain mask. Each result is a set of voxels defined by the
+//! MEDIC uses these for every frame's brain mask. Each result is a set of voxels defined by the
 //! operation, so it is identical to scipy's and scikit-image's whatever order
 //! the voxels are visited in; the one choice left, which of several equally
 //! large components is "largest", follows scikit-image's labelling (the

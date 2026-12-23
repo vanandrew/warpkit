@@ -237,9 +237,7 @@ def invert_displacement_field(
         rotations = np.eye(3)
 
     # Pad spatial dims only — leaving the 3-channel axis at size 3 — so we
-    # can avoid edge effects of the inverse without inflating the channel
-    # count. (Earlier versions padded all 4 axes which produced a 5-channel
-    # output.)
+    # can avoid edge effects of the inverse without adding channels.
     mod_data = np.pad(data, ((1, 1), (1, 1), (1, 1), (0, 0)))
 
     # invert displacement field

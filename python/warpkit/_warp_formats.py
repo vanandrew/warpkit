@@ -40,9 +40,7 @@ PE_DIRECTIONS = tuple(AXIS_MAP)
 # phase-encoding axis (a positive value moves it toward the +axis end). ITK
 # displacement fields give, for each output voxel, the offset to sample the
 # input at, which is the opposite direction. Converting between the two
-# negates the value, on every axis. (Until 1.6.1 this sign was applied only
-# when the PE axis lay along world x or y, which reversed the correction for
-# PE along S/I.)
+# negates the value, on every axis.
 _MAP_FIELD_SIGN = -1.0
 
 # Signs that take a displacement vector from warpkit's "itk" convention (world
@@ -141,9 +139,9 @@ def _reorient(img: nib.Nifti1Image, transform: npt.NDArray[Any]) -> nib.Nifti1Im
 def afni_orientation(affine: npt.NDArray[np.floating[Any]]) -> npt.NDArray[np.float64]:
     """Scanner axes AFNI takes the voxel axes of a grid to run along.
 
-    AFNI ignores obliquity by straightening a grid onto these axes. They follow
-    ``nifti_mat44_to_orientation`` of the NIfTI library: of the 24 signed
-    permutations with the grid's handedness, the one closest to its directions.
+    They follow ``nifti_mat44_to_orientation`` of the NIfTI library: of the 24
+    signed permutations with the grid's handedness, the one closest to its
+    directions.
     ``nibabel.orientations.io_orientation`` assigns the axes one at a time, which
     can give another answer on a grid tilted by nearly 45 degrees.
 
@@ -244,11 +242,9 @@ def _ras_to_format_matrix(
     follow the voxel grid instead, so on an oblique grid they differ from the
     world components by a rotation, not only by signs:
 
-    * ``"afni"``: AFNI ignores obliquity. Its x, y and z are the grid axes
-      closest to L, P and S.
+    * ``"afni"``: x, y and z are the grid axes closest to L, P and S.
     * ``"fsl"``: components are along the voxel axes in storage order, with the
-      first negated when the affine has a positive determinant (FSL's
-      "neurological" storage).
+      first negated when the affine has a positive determinant.
 
     Parameters
     ----------
@@ -533,10 +529,9 @@ def _store_as_float(img: nib.Nifti1Image) -> None:
     """Make an image save as floating point, in place.
 
     Results take their header from another image, often with an integer data
-    type. nibabel would then save them as scaled integers. That loses precision
-    (an 8-bit header leaves 256 levels), and ITK does not apply the scaling to
-    vector images, so ANTs would read a displacement field's raw integers as mm.
-    A float64 header would double the size of float32 results for nothing.
+    type. nibabel would then save them as scaled integers, which loses precision
+    and is not supported for displacement fields by every reader. A float64 header
+    would double the size of float32 results.
 
     Parameters
     ----------
@@ -570,7 +565,7 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     if format in ("afni", "ants"):
         data = data[..., np.newaxis, :]
     out = nib.Nifti1Image(data, warp.affine, warp.header)
-    # ANTs needs the vector intent; it has no effect on FSL/AFNI
+    # part of the ANTs convention, and harmless in the others
     out.header.set_intent("vector", (), "")
     _store_as_float(out)
     return out
@@ -584,13 +579,14 @@ def convert_warp(
     The conventions differ in the axes the vector components are along, and in
     shape: ``"ants"`` and ``"afni"`` fields are 5D with a singleton fourth axis.
     ``"itk"`` and ``"ants"`` components are along the world axes, ``"afni"``
-    components along the grid axes nearest to them (AFNI ignores obliquity), and
+    components along the grid axes nearest to them, and
     ``"fsl"`` components along the voxel axes in storage order. Converting
     between the two groups on an oblique grid therefore rotates the vectors.
 
     The field is taken to lead to an image on its own grid. For FSL and AFNI fields
     between two grids, such as a T1w-to-template warp, use
-    :func:`warpkit.transforms.field_to_itk`.
+    :func:`warpkit.transforms.field_to_itk` and
+    :func:`warpkit.transforms.field_from_itk`.
 
     Parameters
     ----------

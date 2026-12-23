@@ -1,6 +1,6 @@
 # warpkit @VERSION@ — standalone binaries (@TARGET@)
 
-This bundle contains the seven `wk-*` CLIs as standalone binaries. No Python
+This bundle contains the eight `wk-*` CLIs as standalone binaries. No Python
 install required — everything is in `_internal/`.
 
 ## Install
@@ -43,6 +43,7 @@ xattr -r -d com.apple.quarantine /opt/warpkit-@VERSION@
 - `wk-compute-fieldmap` — compute B0 field map from unwrapped phase
 - `wk-apply-warp` — apply a displacement field to an image
 - `wk-convert-warp` — convert between warp field conventions
+- `wk-convert-affine` — convert affines between AFNI, FSL and ANTs files
 - `wk-convert-fieldmap` — convert between field-map representations
 - `wk-compute-jacobian` — compute the Jacobian determinant of a warp
 

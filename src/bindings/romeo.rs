@@ -1,7 +1,7 @@
 //! Bindings for ROMEO phase unwrapping.
 //!
-//! The function names keep the `romeo_` prefix from the original Julia-backed
-//! API so call sites in warpkit/unwrap.py read naturally.
+//! The function names have a `romeo_` prefix so call sites in
+//! warpkit/unwrap.py read naturally.
 
 use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;

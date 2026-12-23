@@ -33,11 +33,7 @@ def _repeated(images, repeats):
 
 
 def test_medic_holds_little_more_than_the_unwrapped_phase(test_data):
-    """Each frame adds one float32 volume per echo and its mask to the peak.
-
-    It used to add 12: float64 field maps and their cached copies, and two
-    more copies of the unwrapped phase.
-    """
+    """Each frame adds one float32 volume per echo and its mask to the peak."""
     peaks, sizes = [], []
     for repeats in (1, 3):
         phase = _repeated(test_data["phase"], repeats)

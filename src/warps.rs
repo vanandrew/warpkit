@@ -1,7 +1,7 @@
 //! Warp kernels: displacement-field inversion, resampling through a
 //! displacement field, Jacobian determinant and Hausdorff distance.
 //!
-//! These replace the ITK 5.4 filters warpkit used to wrap
+//! These implement the algorithms of the ITK 5.4 filters
 //! (ModifiedInvertDisplacementFieldImageFilter / ComposeDisplacementFieldsImageFilter,
 //! WarpImageFilter with a Lanczos WindowedSincInterpolateImageFunction,
 //! DisplacementFieldJacobianDeterminantFilter, HausdorffDistanceImageFilter).
@@ -181,8 +181,7 @@ fn compose_fields(displacement: &VectorField, warping: &VectorField, out: &mut [
     });
 }
 
-/// Format a double as C++ iostreams do by default (`%g`, 6 significant
-/// digits), so verbose output reads as it did from the C++ build.
+/// Format a double like C's `%g`, with 6 significant digits.
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();

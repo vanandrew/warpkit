@@ -53,15 +53,14 @@ class TransformStep:
     format : str or None, optional
         Convention of a field (``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``) or of
         an affine file (``"afni"``, ``"fsl"`` or ``"ants"``). Required for both.
-        An FSL field must hold relative displacements: absolute warps and FNIRT
-        coefficients are not detected. Convert them with ``convertwarp --abs
-        --relout`` or ``fnirtfileutils --withaff``.
+        An FSL field must hold relative displacements in mm, not absolute ones or
+        FNIRT coefficients; this is not checked.
     axis : str or None, optional
         Axis a displacement map is along, as ``phase_encoding_axis`` of
         ``apply_warp``. Required for a map.
     ref : PathLike[str] or str or nib.Nifti1Image or None, optional
-        For an affine, the image whose space it leads to: AFNI's base or FLIRT's
-        ``-ref``. Only its grid is used. Affines given one per frame (motion
+        For an affine, the image whose space it leads to: the one that was
+        registered to. Only its grid is used. Affines given one per frame (motion
         correction) default to the grid they start from. A single AFNI or FSL
         affine needs it.
     invert : bool, default False
@@ -419,7 +418,7 @@ def build_transform_getter(
                 "Pass a single 4D map series or use transform_type='field'."
             )
         for t in transforms:
-            # (X,Y,Z,1,3) is how ANTs and AFNI store a single field
+            # (X,Y,Z,1,3) is a single field in the ANTs and AFNI conventions
             if t.shape[3:] not in ((3,), (1, 3)):
                 raise ValueError(
                     "when transform is a series, each file must be a 4D "

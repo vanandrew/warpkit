@@ -104,6 +104,16 @@ def test_frames_can_be_written_over_each_others_inputs(tmp_path, command):
         np.testing.assert_array_equal(_read(path), _read(other))
 
 
+@pytest.mark.parametrize("command", [to_hz, jacobian, to_ants, invert, unchanged])
+def test_the_same_output_twice_is_refused(tmp_path, command):
+    """The first frame would be lost."""
+    path = _save(_maps(2, (8, 7, 6)), tmp_path / "maps.nii")
+    output = tmp_path / "out.nii"
+    with pytest.raises(ValueError, match="given more than once"):
+        command(input=[path], output=[output, f"{tmp_path}/./out.nii"])
+    assert not output.exists()
+
+
 def test_saved_frames_do_not_depend_on_the_file_they_replace(tmp_path, monkeypatch):
     """Data mapped from a file is lost, or a crash, when the file is truncated."""
     path = _save(_maps(1, (8, 7, 6))[..., 0], tmp_path / "map.nii")

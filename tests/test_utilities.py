@@ -124,7 +124,7 @@ def test_get_ras_orient_transform_identity_on_ras_image():
     img = _ras_image()
     to_canonical, from_canonical = get_ras_orient_transform(img)
     # nibabel's ornt_transform returns ndarray at runtime even though our
-    # signature now claims Sequence[Sequence[int]].
+    # signature says Sequence[Sequence[int]].
     to_arr = np.asarray(to_canonical)
     from_arr = np.asarray(from_canonical)
     expected = np.array([[0, 1], [1, 1], [2, 1]])
@@ -587,7 +587,7 @@ def test_reconstruct_displacement_and_field_maps_validates_acquisition(ped, trt,
 @pytest.mark.parametrize("first_frame", ["constant", "zeros", "nan"])
 def test_reconstruct_field_maps_sign_without_frame0_correlation(first_frame):
     """When frame 0's correlation is undefined, the sign still follows the
-    native field maps (it used to stay inverted because NaN < 0 is False)."""
+    native field maps (NaN < 0 is False)."""
     rng = np.random.default_rng(0)
     g = np.indices((12, 12, 12)).astype(np.float32)
     smooth = 10.0 * np.exp(-(((g - 6) / 4) ** 2).sum(axis=0))

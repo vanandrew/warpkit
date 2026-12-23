@@ -53,7 +53,7 @@ def acquisition(test_data) -> dict[str, Any]:
 
 
 def test_medic_saves_what_it_computed(test_data, acquisition, tmp_path):
-    """The outputs used to be saved in the phase images' uint16, with a scale factor."""
+    """The files hold the results exactly, not in the phase images' uint16."""
     assert test_data["phase"][0].get_data_dtype() == np.uint16
     images = medic(test_data["phase"], test_data["mag"], frames=[0, 1], **acquisition)
     for img in images:
@@ -101,7 +101,7 @@ def test_conversions_of_integer_images_are_saved_as_float(tmp_path):
 
 @pytest.mark.parametrize("stored", [np.int16, np.float32, np.float64])
 def test_output_types_do_not_depend_on_the_input_type(test_data, acquisition, stored):
-    """float32 results used to take 8 bytes per voxel after float64 input."""
+    """Results are saved as float32 after float64 input too."""
 
     def store(images):
         out = _first_frames(images, 2)
@@ -174,7 +174,7 @@ def test_noise_frames_are_never_read(test_data_paths, acquisition, tmp_path):
 def test_noise_frames_do_not_load_the_series(
     test_data_paths, acquisition, tmp_path, monkeypatch, command
 ):
-    """The frames kept used to be copied into memory first, as float64."""
+    """The frames are read one at a time, not copied into memory first."""
     inputs: dict[str, Any] = {"phase": [], "magnitude": []}
     for key, paths in (
         ("phase", test_data_paths["phase"]),
@@ -394,7 +394,7 @@ def test_medic_command_passes_on_the_svd_settings(
 def test_invalid_svd_settings_are_errors(
     monkeypatch, capsys, test_data_paths, tmp_path, options, message
 ):
-    """Keeping no components used to give field maps of 0."""
+    """Keeping no components, for example, would give field maps of 0."""
     command = _medic_command(test_data_paths, tmp_path / "out", *options)
     monkeypatch.setattr("sys.argv", command)
     with pytest.raises(SystemExit):
@@ -421,7 +421,7 @@ def test_skipped_svd_filters_are_logged(caplog):
 
 
 def test_border_fwhm_sets_the_smoothing():
-    """In mm, 4 by default as before it could be set, and none for 0."""
+    """In mm, 4 by default, and none for 0."""
     rng = np.random.default_rng(0)
     data = rng.normal(0.0, 20.0, (8, 8, 8, 6)).astype(np.float32)
     masks = np.full(data.shape, 2, dtype=np.int8)

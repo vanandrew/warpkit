@@ -2,7 +2,7 @@
 //! index <-> physical-point mapping of a voxel grid.
 //!
 //! The arithmetic deliberately follows the expression structure of the ITK 5.4
-//! code these kernels replaced (itk::ImageBase, itk::Matrix, vnl_det),
+//! code for the same operations (itk::ImageBase, itk::Matrix, vnl_det),
 //! statement by statement and in the same evaluation order, so results stay
 //! comparable to the ITK reference outputs. Rust never fuses a multiply and
 //! an add on its own, so every platform rounds the same way.

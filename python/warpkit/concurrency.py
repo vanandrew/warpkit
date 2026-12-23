@@ -151,7 +151,7 @@ def cpu_limit(n_cpus: int | None = None, default: int | None = None) -> Generato
     limit = thread_count(default) if n_cpus is None else _within_limit(n_cpus)
     if "WARPKIT_NUM_THREADS" in os.environ:
         logger.warning(
-            "WARPKIT_NUM_THREADS is no longer used; set n_cpus (--n-cpus) instead"
+            "WARPKIT_NUM_THREADS has no effect; set n_cpus (--n-cpus) instead"
         )
     with _kernel_limit(limit), _blas_limit(limit):
         yield limit

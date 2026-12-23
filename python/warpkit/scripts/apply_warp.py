@@ -113,9 +113,8 @@ def apply_warp(
     format : str, default "itk"
         Convention of 3-channel displacement fields: ``"itk"``, ``"fsl"``,
         ``"ants"`` or ``"afni"``. Not used for displacement maps. FSL and AFNI
-        fields are taken to lead to the grid of ``input``, as in those tools. FSL
-        fields must hold relative displacements, not absolute ones or FNIRT
-        coefficients.
+        fields are taken to lead to the grid of ``input``. FSL fields must hold
+        relative displacements in mm, not absolute ones or FNIRT coefficients.
     interpolation : str, default "lanczos"
         How the input image is interpolated: ``"nearest"``, ``"linear"``,
         ``"cubic"`` or ``"lanczos"``; see
@@ -123,8 +122,7 @@ def apply_warp(
         images and masks: integer labels are then saved exactly.
     steps : Sequence[TransformStep] or None, optional
         Transforms in processing order, from ``input`` to the output: the first
-        is the first one the data went through. AFNI (``-nwarp``) and ANTs
-        (``-t``) list transforms the other way round. A MEDIC map belongs before
+        is the first one the data went through. A MEDIC map belongs before
         motion correction if it was computed from uncorrected data.
     n_cpus : int or None, optional
         Most CPUs to use, for everything (default: all available).
@@ -345,8 +343,8 @@ def main() -> None:
         default="itk",
         help=(
             "Format of the input transform when it is a 3-channel field (default: "
-            "itk). FSL fields must hold relative displacements, not absolute ones "
-            "or FNIRT coefficients."
+            "itk). FSL fields must hold relative displacements in mm, not absolute "
+            "ones or FNIRT coefficients."
         ),
     )
     parser.add_argument(
@@ -356,11 +354,10 @@ def main() -> None:
         metavar=("KIND", "FILE|NAME=VALUE"),
         help=(
             "One transform of a chain; repeat it for each, in processing order "
-            "from input to output (AFNI -nwarp and ANTs -t list them the other "
-            "way round). 'map FILE axis=AXIS' is a displacement map; 'field FILE "
-            "format=itk|fsl|ants|afni' a displacement field (from FSL, relative "
-            "displacements: convert absolute warps with convertwarp --abs --relout "
-            "and FNIRT coefficients with fnirtfileutils --withaff); 'affine FILE "
+            "from input to output. 'map FILE axis=AXIS' is a displacement map; "
+            "'field FILE format=itk|fsl|ants|afni' a displacement field (from FSL, "
+            "relative displacements in mm, not absolute ones or FNIRT "
+            "coefficients); 'affine FILE "
             "format=afni|fsl|ants [ref=IMAGE] [invert=true]' an AFNI .aff12.1D, a "
             "FLIRT .mat or mcflirt folder, or an ANTs .mat/.txt. Each has one "
             "transform or one per input frame. ref= is the image an affine leads "
@@ -386,8 +383,7 @@ def main() -> None:
     args = parser.parse_args()
     start_logging(args)
 
-    # Map ValueError messages onto the dash-form CLI flags so existing
-    # parser.error-style error text continues to make sense to CLI users.
+    # Report a ValueError as a usage error, naming the command-line options.
     try:
         steps = args.step and [TransformStep.parse(words) for words in args.step]
         apply_warp(
