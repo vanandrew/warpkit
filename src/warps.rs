@@ -497,13 +497,8 @@ fn invert_along_axis(
                                 let base = base as isize;
                                 let line = row + i - position * stride;
                                 let lower = map[line + base.max(0) as usize * stride];
-                                // keeps a NaN out of points it has no weight at
-                                moved += if distance == 0.0 {
-                                    lower
-                                } else {
-                                    let upper = map[line + (base + 1).min(last) as usize * stride];
-                                    (1.0 - distance) * lower + distance * upper
-                                };
+                                let upper = map[line + (base + 1).min(last) as usize * stride];
+                                moved += (1.0 - distance) * lower + distance * upper;
                             }
                             let norm = (moved * inverse_spacing).abs();
                             sum += norm;
@@ -1030,7 +1025,10 @@ pub fn invert_displacement_map(
     iterations: i64,
     verbose: bool,
 ) -> Vec<f64> {
-    if let Some(moved) = voxel_axis_of(grid, axis) {
+    // How far a NaN or inf spreads depends on which neighbours rounding gives a tiny
+    // weight, so only the field inversion says.
+    let moved = voxel_axis_of(grid, axis).filter(|_| map.iter().all(|v| v.is_finite()));
+    if let Some(moved) = moved {
         let inverse_spacing = 1.0 / grid.spacing[axis];
         let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
         if let Some(inverse) = inverse {
