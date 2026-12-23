@@ -1377,7 +1377,23 @@ def resample_image(
 
     # get data
     ref_shape = reference_image_ras.shape
-    input_data = input_image_ras.get_fdata()
+    # Nearest only repeats input values, so integers stay integers
+    in_dtype = np.asarray(input_image.dataobj[:1, :1, :1]).dtype
+    keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
+    labels = None
+    if keep_integers:
+        input_data = np.asarray(input_image_ras.dataobj)
+        # The kernel works in float64, which holds every integer only up to 2^53.
+        # Beyond that, resample positions in a table of the values instead. Entry 0
+        # is the 0 that points outside the image get.
+        if input_data.size and (
+            int(input_data.max()) > 2**53 or int(input_data.min()) < -(2**53)
+        ):
+            values, positions = np.unique(input_data, return_inverse=True)
+            labels = np.concatenate([np.zeros(1, values.dtype), values])
+            input_data = positions.reshape(input_data.shape) + 1
+    else:
+        input_data = input_image_ras.get_fdata()
     transform_data = transform_ras.get_fdata()
 
     # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
@@ -1416,15 +1432,14 @@ def resample_image(
         resampled_data, reference_image_ras.affine, reference_image_ras.header
     ).as_reoriented(ref_from_canonical)
 
-    # Nearest only repeats input values, so integers stay integers. The header
-    # comes from the reference: its data type may not hold them, and saving
-    # floats to an integer type would rescale them.
-    in_dtype = np.asarray(input_image.dataobj[:1, :1, :1]).dtype
-    if interpolation == "nearest" and np.issubdtype(in_dtype, np.integer):
+    # The header comes from the reference: its data type may not hold integer
+    # labels, and saving floats to an integer type would rescale them.
+    if keep_integers:
+        out = np.asarray(resampled_image.dataobj)
+        if labels is not None:
+            out = labels[out.astype(np.intp)]
         resampled_image = nib.Nifti1Image(
-            np.asarray(resampled_image.dataobj).astype(in_dtype),
-            resampled_image.affine,
-            resampled_image.header,
+            out.astype(in_dtype), resampled_image.affine, resampled_image.header
         )
         resampled_image.set_data_dtype(in_dtype)
 

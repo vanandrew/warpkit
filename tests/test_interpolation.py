@@ -225,6 +225,31 @@ def test_nearest_saves_labels_exactly(
     assert_array_equal(values[:, -1], 0)
 
 
+@pytest.mark.parametrize("dtype", [np.int64, np.uint64])
+def test_nearest_keeps_integers_too_large_for_float64(dtype, tmp_path):
+    """Between 2**53 and 2**64, float64 cannot hold every integer."""
+    affine = np.diag([-2.0, 2.0, 2.0, 1.0])
+    top = np.iinfo(dtype).max
+    labels = np.array([0, 7, 2**53 + 1, 2**53 + 3, top - 1, top], dtype=dtype)
+    if dtype is np.int64:
+        labels = np.concatenate([labels, -labels])
+    data = np.random.default_rng(0).choice(labels, SHAPE)
+    nib.Nifti1Image(data, affine, dtype=dtype).to_filename(tmp_path / "labels.nii")
+    field = np.zeros((*SHAPE, 3), np.float32)
+    field[..., 1] = 2.0  # one voxel along y
+    result = apply_warp(
+        input=tmp_path / "labels.nii",
+        transform=[nib.Nifti1Image(field, affine)],
+        output=tmp_path / "out.nii",
+        transform_type="field",
+        interpolation="nearest",
+    )
+    out = np.asanyarray(_load(result.output).dataobj)
+    assert out.dtype == dtype
+    assert_array_equal(out[:, :-1], data[:, 1:])
+    assert_array_equal(out[:, -1], 0)
+
+
 def test_nearest_keeps_scaled_integers_as_real_values(tmp_path):
     """Integers with a scale factor are measurements, not labels."""
     affine = np.eye(4)
