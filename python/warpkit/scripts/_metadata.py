@@ -9,7 +9,8 @@ Provides helpers to:
 * resolve those acquisition parameters from either sidecars or direct
   arguments (the "``--metadata`` or direct arguments, not both" rule shared
   by ``wk-medic``, ``wk-unwrap-phase`` and ``wk-compute-fieldmap``),
-* drop trailing noise frames from 4D images.
+* drop trailing noise frames from 4D images,
+* log what is about to be processed.
 
 Validation errors are raised as :class:`ValueError`.
 """
@@ -20,14 +21,19 @@ Validation errors are raised as :class:`ValueError`.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from os import PathLike
 from typing import Any
 
 import nibabel as nib
 
+from warpkit import __version__
 from warpkit._dataobj import _read_slice
 from warpkit._fieldmaps import _validate_acquisition
+from warpkit._progress import count_of
+
+logger = logging.getLogger(__name__)
 
 
 def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
@@ -68,6 +74,27 @@ def ensure_images(
         :func:`ensure_image`).
     """
     return [ensure_image(x) for x in xs]
+
+
+def log_inputs(echoes: Sequence[nib.Nifti1Image], n_cpus: int) -> None:
+    """Log the warpkit version and the size of the input.
+
+    Parameters
+    ----------
+    echoes : Sequence[nibabel.Nifti1Image]
+        One 3D or 4D image per echo.
+    n_cpus : int
+        Number of CPUs that will be used.
+    """
+    n_frames = echoes[0].shape[3] if echoes and echoes[0].ndim > 3 else 1
+    logger.info(
+        "warpkit %s | %d %s, %s, %s",
+        __version__,
+        len(echoes),
+        "echo" if len(echoes) == 1 else "echoes",
+        count_of(n_frames, "frames"),
+        count_of(n_cpus, "CPUs"),
+    )
 
 
 def load_acquisition_from_metadata(

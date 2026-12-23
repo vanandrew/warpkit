@@ -9,6 +9,7 @@ Python entry point; :func:`main` is the command-line interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -16,13 +17,23 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit._progress import count_of
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_phases
-from warpkit.utilities import setup_logging
 
 from . import epilog
-from ._cli import add_debug_args, add_n_cpus_arg, add_version_arg, debug_from_args
-from ._metadata import ensure_images, resolve_acquisition, trim_noise_frames
+from ._cli import (
+    add_debug_args,
+    add_n_cpus_arg,
+    add_phase_in_radians_arg,
+    add_verbose_arg,
+    add_version_arg,
+    debug_from_args,
+    start_logging,
+)
+from ._metadata import ensure_images, log_inputs, resolve_acquisition, trim_noise_frames
+
+logger = logging.getLogger(__name__)
 
 # the stages of warpkit.debug.DEBUG_STAGES that are part of phase unwrapping
 _STAGES = ("temporal",)
@@ -63,6 +74,7 @@ def unwrap_phase(
     noise_frames: int = 0,
     n_cpus: int = 4,
     debug: bool | DebugOptions = False,
+    phase_in_radians: bool = False,
 ) -> UnwrapPhaseResult:
     """Unwrap multi-echo phase with ROMEO and write the results.
 
@@ -97,6 +109,9 @@ def unwrap_phase(
         Which intermediate images to save, where, and whether to skip the
         temporal-consistency pass. True saves all of them to the current
         working directory and skips that pass.
+    phase_in_radians : bool, default False
+        Whether the phase is in radians already. It is then used as it is;
+        otherwise it is rescaled to ``[-pi, pi]``.
 
     Returns
     -------
@@ -111,8 +126,9 @@ def unwrap_phase(
     ValueError
         If the numbers of phase images, magnitude images, sidecars or echo
         times differ; if both or neither of ``metadata`` and ``tes`` are
-        given; if a sidecar lacks ``EchoTime``; or if ``noise_frames`` is
-        negative or incompatible with the image shapes.
+        given; if a sidecar lacks ``EchoTime``; if ``noise_frames`` is
+        negative or incompatible with the image shapes; or if
+        ``phase_in_radians`` is True but the phase spans more than 2*pi.
 
     See Also
     --------
@@ -143,9 +159,12 @@ def unwrap_phase(
     phase_data = ensure_images(phase)
 
     if noise_frames > 0:
-        print(f"Removing {noise_frames} noise frames from the end of each file...")
+        logger.info(
+            "Leaving out the last %s of each file", count_of(noise_frames, "frames")
+        )
     mag_data = trim_noise_frames(mag_data, noise_frames)
     phase_data = trim_noise_frames(phase_data, noise_frames)
+    log_inputs(phase_data, n_cpus)
 
     unwrapped_imgs, masks_img = unwrap_phases(
         phase_data,
@@ -153,18 +172,19 @@ def unwrap_phase(
         list(tes_ms),
         n_cpus=n_cpus,
         debug=debug,
+        phase_in_radians=phase_in_radians,
     )
 
     out_prefix_str = str(out_prefix)
-    print("Saving unwrapped phase images and masks to file...")
     unwrapped_paths: list[Path] = []
     for i_echo, img in enumerate(unwrapped_imgs, start=1):
         out_path = Path(f"{out_prefix_str}_unwrapped_echo-{i_echo:02d}.nii").resolve()
         img.to_filename(str(out_path))
+        logger.info("Saved %s", out_path)
         unwrapped_paths.append(out_path)
     masks_path = Path(f"{out_prefix_str}_masks.nii").resolve()
     masks_img.to_filename(str(masks_path))
-    print("Done.")
+    logger.info("Saved %s", masks_path)
     return UnwrapPhaseResult(unwrapped=unwrapped_paths, masks=masks_path)
 
 
@@ -214,11 +234,12 @@ def main() -> None:
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
     add_n_cpus_arg(parser)
+    add_phase_in_radians_arg(parser)
+    add_verbose_arg(parser)
     add_debug_args(parser, _STAGES)
 
     args = parser.parse_args()
-    setup_logging()
-    print(f"wk-unwrap-phase: {args}")
+    start_logging(args)
 
     try:
         unwrap_phase(
@@ -230,6 +251,7 @@ def main() -> None:
             noise_frames=args.noiseframes,
             n_cpus=args.n_cpus,
             debug=debug_from_args(args, _STAGES),
+            phase_in_radians=args.phase_in_radians,
         )
     except ValueError as e:
-        parser.error(str(e))
+        parser.error(str(e).replace("phase_in_radians", "--phase-in-radians"))

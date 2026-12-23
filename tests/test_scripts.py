@@ -3002,3 +3002,42 @@ def test_ensure_image_gives_nifti1_for_every_format(tmp_path, name, image_class)
     np.testing.assert_array_equal(img.get_fdata(), data)
     assert img.affine is not None
     np.testing.assert_allclose(img.affine, affine, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# --phase-in-radians and --verbose
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["wk-medic", "wk-unwrap-phase"])
+def test_phase_in_radians_refuses_the_scanner_units_of_the_test_data(
+    argv, capsys, tmp_path, test_data_paths, command
+):
+    main = {"wk-medic": medic_main, "wk-unwrap-phase": unwrap_phase_main}[command]
+    paths = test_data_paths
+    args = [command, "--phase", *paths["phase"], "--magnitude", *paths["mag"]]
+    args += ["--metadata", *paths["metadata"], "--out-prefix", str(tmp_path / "out")]
+    argv([*args, "--phase-in-radians"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "leave out --phase-in-radians" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_verbose_prints_a_message_for_each_frame(
+    argv, capsys, tmp_path, clean_logging, verbose
+):
+    with clean_logging():
+        paths = [tmp_path / name for name in ("in.nii", "map.nii", "out.nii")]
+        _write_nifti(paths[0], (4, 4, 4, 3))
+        _write_nifti(paths[1], (4, 4, 4, 3))
+        args = ["wk-apply-warp", "--input", str(paths[0]), "--transform", str(paths[1])]
+        args += ["--transform-type", "map", "--phase-encoding-axis", "j"]
+        argv([*args, "--output", str(paths[2]), *(["--verbose"] if verbose else [])])
+        apply_warp_main()
+        out = capsys.readouterr().out
+        assert "Resampling: 3 frames in" in out
+        assert f"Saved {paths[2].resolve()}" in out
+        assert ("Resampling: 2/3 frames" in out) == verbose
+        assert ("arguments: " in out) == verbose

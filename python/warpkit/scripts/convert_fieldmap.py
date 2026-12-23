@@ -9,6 +9,7 @@ the command-line interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit._progress import count_of
 from warpkit.utilities import (
     PE_DIRECTIONS,
     WARP_ITK_FLIPS,
@@ -23,12 +25,18 @@ from warpkit.utilities import (
     displacement_map_to_field,
     displacement_maps_to_field_maps,
     field_maps_to_displacement_maps,
-    setup_logging,
 )
 
 from . import epilog
-from ._cli import add_version_arg, name_frame_flag
+from ._cli import (
+    add_verbose_arg,
+    add_version_arg,
+    name_frame_flag,
+    start_logging,
+)
 from ._warp_io import check_choice, read_input_frames, select_frame, write_output
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,8 +165,8 @@ def convert_fieldmap(
     from_io = "map" if from_type == "fieldmap" else from_type
     frames = select_frame(read_input_frames(list(input), from_io), frame)
 
-    print(
-        f"wk-convert-fieldmap: {len(frames)} frame(s); "
+    logger.info(
+        f"{count_of(len(frames), 'frames')}: "
         f"{from_type} -> {to_type} "
         f"(trt={total_readout_time}s, pe={phase_encoding_direction})"
     )
@@ -201,7 +209,8 @@ def convert_fieldmap(
     out_writer_type = "field" if to_type == "field" else "map"
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
     write_output(converted, [str(p) for p in out_paths_resolved], out_writer_type)
-    print("Done.")
+    for path in out_paths_resolved:
+        logger.info("Saved %s", path)
     return ConvertFieldmapResult(output=out_paths_resolved)
 
 
@@ -299,9 +308,10 @@ def main() -> None:
         type=int,
         help="Optional: convert a single 0-indexed frame from the input.",
     )
+    add_verbose_arg(parser)
 
     args = parser.parse_args()
-    setup_logging()
+    start_logging(args)
 
     if args.total_readout_time is None or not args.phase_encoding_direction:
         parser.error(

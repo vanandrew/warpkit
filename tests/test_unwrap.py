@@ -16,6 +16,7 @@ from warpkit.unwrap import (
     unwrap_and_compute_field_maps,
     unwrap_phases,
 )
+from warpkit.utilities import rescale_phase
 
 # ---------------------------------------------------------------------------
 # compute_offset: regression-based 2π offset estimation
@@ -892,3 +893,88 @@ def test_decompressed_inputs_passes_through_plain_inputs():
     imgs = [nib.Nifti1Image(np.zeros((2, 2, 2), np.float32), np.eye(4))]
     with _decompressed_inputs(imgs, 1) as out:
         assert out[0] is imgs[0]
+
+
+# ---------------------------------------------------------------------------
+# phase_in_radians
+# ---------------------------------------------------------------------------
+
+
+def _frames_given_to_romeo(monkeypatch, phase, **kwargs) -> np.ndarray:
+    """Run unwrap_phases on 2 echoes; return the phase of its first frame."""
+    given = []
+
+    def record(phase_data, *args, **kwargs):
+        given.append(phase_data.copy())
+        return phase_data, np.ones(phase_data.shape[:3], dtype=np.int8)
+
+    monkeypatch.setattr("warpkit.unwrap.unwrap_phase", record)
+    mag = [nib.Nifti1Image(np.ones(p.shape, np.float32), p.affine) for p in phase]
+    unwrap_phases(phase, mag, [10.0, 20.0], n_cpus=1, **kwargs)
+    return given[0]
+
+
+def _radians(low: float, high: float) -> list[nib.Nifti1Image]:
+    values = np.linspace(low, high, 64, dtype=np.float32).reshape(4, 4, 4, 1)
+    return [nib.Nifti1Image(values, np.eye(4)) for _ in range(2)]
+
+
+@pytest.mark.parametrize(("low", "high"), [(-3.0, 3.0), (-np.pi, np.pi), (0, 6.28)])
+def test_phase_in_radians_is_used_as_it_is(monkeypatch, low, high):
+    phase = _radians(low, high)
+    given = _frames_given_to_romeo(monkeypatch, phase, phase_in_radians=True)
+    assert given.dtype == np.float32
+    for echo in range(2):
+        np.testing.assert_array_equal(
+            given[..., echo], np.asarray(phase[echo].dataobj)[..., 0]
+        )
+
+
+def test_phase_is_rescaled_by_default(monkeypatch, caplog):
+    given = _frames_given_to_romeo(monkeypatch, _radians(-3.0, 3.0))
+    assert_allclose([given.min(), given.max()], [-np.pi, np.pi], rtol=1e-6)
+    # it looks like radians, so the option is pointed out
+    assert "--phase-in-radians" in caplog.text
+
+
+def test_no_hint_for_scanner_units(monkeypatch, caplog):
+    _frames_given_to_romeo(monkeypatch, _radians(-4096, 4095))
+    assert not caplog.records
+
+
+def test_phase_in_radians_refuses_scanner_units(monkeypatch):
+    with pytest.raises(ValueError, match=r"from -4096 to 4095.*phase_in_radians"):
+        _frames_given_to_romeo(
+            monkeypatch, _radians(-4096, 4095), phase_in_radians=True
+        )
+
+
+def test_field_maps_do_not_depend_on_the_phase_units(test_data):
+    """The same data in scanner units and in radians gives the same field maps."""
+    low, high = -4096, 4094
+    scanner = [
+        nib.Nifti1Image(np.asarray(p.dataobj)[..., :2].astype(np.int16), p.affine)
+        for p in test_data["phase"]
+    ]
+    # frame 0 sets the range, so give it the whole one
+    for img in scanner:
+        data = np.asarray(img.dataobj)
+        data[0, 0, 0, 0], data[0, 0, 1, 0] = low, high
+    radians = [
+        nib.Nifti1Image(
+            rescale_phase(np.asarray(p.dataobj), min=low, max=high).astype(np.float32),
+            p.affine,
+        )
+        for p in scanner
+    ]
+    mag = [
+        nib.Nifti1Image(np.asarray(m.dataobj)[..., :2], m.affine, m.header)
+        for m in test_data["mag"]
+    ]
+    expected = unwrap_and_compute_field_maps(scanner, mag, test_data["tes"])
+    result = unwrap_and_compute_field_maps(
+        radians, mag, test_data["tes"], phase_in_radians=True
+    )
+    np.testing.assert_array_equal(
+        np.asarray(result.dataobj), np.asarray(expected.dataobj)
+    )

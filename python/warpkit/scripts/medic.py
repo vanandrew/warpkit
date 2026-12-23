@@ -9,25 +9,31 @@ point; :func:`main` is the command-line interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from os import PathLike
 
 import nibabel as nib
 
+from warpkit._progress import count_of
 from warpkit.debug import DEBUG_STAGES, DebugOptions
 from warpkit.distortion import medic as _medic_distortion
-from warpkit.utilities import setup_logging
 
 from . import epilog
 from ._cli import (
     add_debug_args,
     add_n_cpus_arg,
+    add_phase_in_radians_arg,
     add_trt_pe_args,
+    add_verbose_arg,
     add_version_arg,
     debug_from_args,
+    start_logging,
 )
-from ._metadata import ensure_images, resolve_acquisition, trim_noise_frames
+from ._metadata import ensure_images, log_inputs, resolve_acquisition, trim_noise_frames
 from ._outputs import MedicResult, write_medic_outputs
+
+logger = logging.getLogger(__name__)
 
 
 def medic(
@@ -42,6 +48,7 @@ def medic(
     noise_frames: int = 0,
     n_cpus: int = 4,
     debug: bool | DebugOptions = False,
+    phase_in_radians: bool = False,
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
@@ -85,6 +92,9 @@ def medic(
         True saves all of them to the current working directory and skips both
         the temporal-consistency pass of the phase unwrapping and the filtering
         of the field maps.
+    phase_in_radians : bool, default False
+        Whether the phase is in radians already. It is then used as it is;
+        otherwise it is rescaled to ``[-pi, pi]``.
 
     Returns
     -------
@@ -100,8 +110,9 @@ def medic(
         If the numbers of phase images, magnitude images and echo times
         differ; if ``metadata`` is combined with any of ``tes``,
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
-        source is complete; if a sidecar lacks a required key; or if
-        ``noise_frames`` is negative or incompatible with the image shapes.
+        source is complete; if a sidecar lacks a required key; if
+        ``noise_frames`` is negative or incompatible with the image shapes; or
+        if ``phase_in_radians`` is True but the phase spans more than 2*pi.
 
     See Also
     --------
@@ -133,9 +144,12 @@ def medic(
     phase_data = ensure_images(phase)
 
     if noise_frames > 0:
-        print(f"Removing {noise_frames} noise frames from the end of each file...")
+        logger.info(
+            "Leaving out the last %s of each file", count_of(noise_frames, "frames")
+        )
     mag_data = trim_noise_frames(mag_data, noise_frames)
     phase_data = trim_noise_frames(phase_data, noise_frames)
+    log_inputs(phase_data, n_cpus)
 
     fmaps_native, dmaps, fmaps = _medic_distortion(
         phase_data,
@@ -145,6 +159,7 @@ def medic(
         ped,
         n_cpus=n_cpus,
         debug=DebugOptions.resolve(debug, skip=DEBUG_STAGES),
+        phase_in_radians=phase_in_radians,
     )
 
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
@@ -193,11 +208,12 @@ def main() -> None:
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
     add_n_cpus_arg(parser)
+    add_phase_in_radians_arg(parser)
+    add_verbose_arg(parser)
     add_debug_args(parser, DEBUG_STAGES)
 
     args = parser.parse_args()
-    setup_logging()
-    print(f"medic: {args}")
+    start_logging(args)
 
     try:
         medic(
@@ -211,6 +227,7 @@ def main() -> None:
             noise_frames=args.noiseframes,
             n_cpus=args.n_cpus,
             debug=debug_from_args(args, DEBUG_STAGES),
+            phase_in_radians=args.phase_in_radians,
         )
     except ValueError as e:
-        parser.error(str(e))
+        parser.error(str(e).replace("phase_in_radians", "--phase-in-radians"))

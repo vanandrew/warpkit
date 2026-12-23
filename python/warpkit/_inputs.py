@@ -17,6 +17,9 @@ import numpy.typing as npt
 from nibabel.arrayproxy import ArrayProxy
 
 from ._dataobj import _read_slice
+from ._progress import Stage
+
+logger = logging.getLogger(__name__)
 
 
 class _FileData(Protocol):
@@ -144,7 +147,7 @@ def _decompressed_inputs(
         free = shutil.disk_usage(tmp).free
         # leave room for whatever else wants the temporary directory
         if needed > free // 2:
-            logging.info(
+            logger.info(
                 "Not decompressing inputs: %d bytes needed, %d free in %s",
                 needed,
                 free,
@@ -163,7 +166,11 @@ def _decompressed_inputs(
             return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)
 
         out = list(imgs)
-        with ThreadPoolExecutor(max(1, min(n_cpus, len(gzipped)))) as pool:
+        with (
+            Stage("Decompressing inputs", len(gzipped), "files") as stage,
+            ThreadPoolExecutor(max(1, min(n_cpus, len(gzipped)))) as pool,
+        ):
             for i, img in zip(gzipped, pool.map(decompress, gzipped), strict=True):
                 out[i] = img
+                stage.step()
         yield out

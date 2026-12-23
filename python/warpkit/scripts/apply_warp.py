@@ -9,6 +9,7 @@ interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -18,21 +19,23 @@ import nibabel as nib
 import numpy as np
 
 from warpkit._dataobj import _read_slice
+from warpkit._progress import Stage
 from warpkit.transforms import same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     INTERPOLATIONS,
     WARP_ITK_FLIPS,
     resample_image,
-    setup_logging,
 )
 
 from . import epilog
-from ._cli import add_version_arg
+from ._cli import add_verbose_arg, add_version_arg, start_logging
 from ._frame_writer import FrameWriter
 from ._metadata import ensure_image
 from ._transform_chain import TransformChain, TransformStep, build_transform_getter
 from ._warp_io import check_choice
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +192,7 @@ def apply_warp(
 
     if chain is not None:
         n_transform, kind = chain.n_frames, "steps"
-        print(f"  steps, from input to output:\n{chain.describe()}")
+        logger.info("Steps, from input to output:\n%s", chain.describe())
         get_transform = chain.displacements(reference_img)
     else:
         # checked at the top
@@ -213,8 +216,8 @@ def apply_warp(
             "they must match (or pass a single-frame transform to broadcast)."
         )
 
-    print(
-        f"  input frames: {n_input}; transform frames: {n_transform} "
+    logger.info(
+        f"Input frames: {n_input}; transform frames: {n_transform} "
         f"(type={kind}); interpolation: {interpolation}"
     )
 
@@ -241,8 +244,7 @@ def apply_warp(
         in_dtype if keep_integers else np.float32,
         zoom_t=zoom_t,
     )
-    print(f"Saving resampled image to {writer.path}...")
-    with writer:
+    with writer, Stage("Resampling", n_input) as stage:
         for i in range(n_input):
             data = (
                 _read_slice(input_img.dataobj, (..., i))
@@ -259,9 +261,8 @@ def apply_warp(
                 interpolation,
             )
             writer.write(np.asarray(resampled.dataobj))
-            if (i + 1) % 10 == 0 or (i + 1) == n_input:
-                print(f"  resampled frame {i + 1}/{n_input}")
-    print("Done.")
+            stage.step()
+    logger.info("Saved %s", writer.path)
     return ApplyWarpResult(output=writer.path)
 
 
@@ -366,10 +367,10 @@ def main() -> None:
             "'lanczos' and keep less detail."
         ),
     )
+    add_verbose_arg(parser)
 
     args = parser.parse_args()
-    setup_logging()
-    print(f"wk-apply-warp: {args}")
+    start_logging(args)
 
     # Map ValueError messages onto the dash-form CLI flags so existing
     # parser.error-style error text continues to make sense to CLI users.

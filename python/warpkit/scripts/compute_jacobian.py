@@ -8,6 +8,7 @@ entry point; :func:`main` is the command-line interface.
 from __future__ import annotations
 
 import argparse
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -15,15 +16,20 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit._progress import Stage, count_of
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
     compute_jacobian_determinant,
-    setup_logging,
 )
 
 from . import epilog
-from ._cli import add_version_arg, name_frame_flag
+from ._cli import (
+    add_verbose_arg,
+    add_version_arg,
+    name_frame_flag,
+    start_logging,
+)
 from ._warp_io import (
     check_choice,
     frame_to_itk_field,
@@ -31,6 +37,8 @@ from ._warp_io import (
     select_frame,
     write_output,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,19 +124,21 @@ def compute_jacobian(
         raise ValueError("--axis is required when the input is a displacement map.")
 
     in_fmt_label = from_format if from_type == "field" else "n/a"
-    print(
-        f"wk-compute-jacobian: {len(frames)} frame(s); {from_type}({in_fmt_label}) "
-        "-> jacobian"
+    logger.info(
+        f"{count_of(len(frames), 'frames')}: {from_type}({in_fmt_label}) -> jacobian"
     )
 
     jacobians: list[nib.Nifti1Image] = []
-    for img in frames:
-        field_itk = frame_to_itk_field(img, from_type, from_format, axis)
-        jacobians.append(compute_jacobian_determinant(field_itk))
+    with Stage("Computing Jacobians", len(frames)) as stage:
+        for img in frames:
+            field_itk = frame_to_itk_field(img, from_type, from_format, axis)
+            jacobians.append(compute_jacobian_determinant(field_itk))
+            stage.step()
 
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
     write_output(jacobians, [str(p) for p in out_paths_resolved], "map")
-    print("Done.")
+    for path in out_paths_resolved:
+        logger.info("Saved %s", path)
     return ComputeJacobianResult(output=out_paths_resolved)
 
 
@@ -196,9 +206,10 @@ def main() -> None:
         type=int,
         help="Optional: compute the Jacobian of a single 0-indexed frame from the input.",
     )
+    add_verbose_arg(parser)
 
     args = parser.parse_args()
-    setup_logging()
+    start_logging(args)
 
     try:
         compute_jacobian(

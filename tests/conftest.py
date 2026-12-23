@@ -1,4 +1,6 @@
+import logging
 import shutil
+from contextlib import contextmanager
 from json import load
 from pathlib import Path
 
@@ -83,3 +85,27 @@ def needs():
             skip(f"{', '.join(missing)} not installed")
 
     return check
+
+
+@fixture
+def clean_logging():
+    """Return a context manager that hides pytest's log handlers and undoes setup.
+
+    pytest adds its handlers after the fixtures ran, so a test enters it itself.
+    """
+
+    @contextmanager
+    def clean():
+        root, warpkit = logging.getLogger(), logging.getLogger("warpkit")
+        saved = root.handlers, root.level, warpkit.level
+        root.handlers = []
+        try:
+            yield
+        finally:
+            for handler in root.handlers:
+                handler.close()
+            root.handlers = saved[0]
+            root.setLevel(saved[1])
+            warpkit.setLevel(saved[2])
+
+    return clean

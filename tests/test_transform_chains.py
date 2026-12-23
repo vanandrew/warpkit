@@ -728,7 +728,7 @@ def test_compose_refuses_a_projective_matrix():
 # ---------------------------------------------------------------------------
 
 
-def test_command_line_is_the_python_call(tmp_path, monkeypatch, capsys):
+def test_command_line_is_the_python_call(tmp_path, monkeypatch, caplog):
     _write_inputs("afni", tmp_path)
     np.savetxt(
         tmp_path / "motion.aff12.1D",
@@ -770,8 +770,9 @@ def test_command_line_is_the_python_call(tmp_path, monkeypatch, capsys):
             "format=afni",
         ],
     )
-    main()
-    printed = capsys.readouterr().out
+    with caplog.at_level("INFO", logger="warpkit"):
+        main()
+    printed = caplog.text
     order = ["maps.nii (axis j)", "motion.aff12.1D (afni, grid unchanged), one per"]
     order += ["coreg.aff12.1D (afni, to t1w.nii), same", "t1w_to_template.nii (afni)"]
     chain = printed[printed.index("from input to output") :]
