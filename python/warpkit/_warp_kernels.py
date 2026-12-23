@@ -5,7 +5,7 @@ Each function reorients its images to RAS, hands them to a compiled kernel of
 """
 
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 import nibabel as nib
@@ -76,10 +76,26 @@ def invert_displacement_maps(
     ValueError
         If ``displacement_maps`` is not 4D.
     """
-    if displacement_maps.ndim != 4:
+    return _invert_maps(displacement_maps, axis, verbose, ignore_rotation)
+
+
+def _invert_maps(
+    maps: nib.Nifti1Image,
+    axis: str,
+    verbose: bool,
+    ignore_rotation: bool,
+    to_mm: Callable[[npt.NDArray[Any]], npt.NDArray[Any]] = lambda frame: frame,
+) -> nib.Nifti1Image:
+    """Invert maps that ``to_mm`` turns into displacement maps, frame by frame.
+
+    ``to_mm`` gets one frame of ``maps`` at a time, so that converting a series
+    takes no second copy of it. The rest is described at
+    :func:`invert_displacement_maps`.
+    """
+    if maps.ndim != 4:
         raise ValueError(
             "displacement_maps must be 4D (X, Y, Z, frames); got shape "
-            f"{tuple(displacement_maps.shape)}. Add a trailing frame axis of "
+            f"{tuple(maps.shape)}. Add a trailing frame axis of "
             "length 1 to invert a single 3D map."
         )
     # get the axis (in the native data grid) this displacement map is along
@@ -87,10 +103,10 @@ def invert_displacement_maps(
 
     # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
-    to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
+    to_canonical, from_canonical = get_ras_orient_transform(maps)
 
     # get to RAS orientation
-    displacement_maps_ras = _reorient(displacement_maps, to_canonical)
+    maps_ras = _reorient(maps, to_canonical)
 
     # as_reoriented moves the grid to RAS but carries neither the PE axis index
     # nor the sign of the (scalar, data-space) displacement values with it.
@@ -110,10 +126,10 @@ def invert_displacement_maps(
     sign = reorient_sign * map_field_sign
 
     # get data
-    data = displacement_maps_ras.dataobj
+    data = maps_ras.dataobj
 
     # split affine into components
-    translations, rotations, zooms = _split_affine(displacement_maps_ras.affine)
+    translations, rotations, zooms = _split_affine(maps_ras.affine)
 
     # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame the map is composed along, not the physical orientation
@@ -121,13 +137,13 @@ def invert_displacement_maps(
         rotations = np.eye(3)
 
     # invert maps
-    new_data = np.zeros(data.shape, dtype=np.float32)
+    new_data = np.zeros(data.shape, dtype=np.float32, order="F")
 
     def frames() -> Iterator[tuple[npt.NDArray[Any]]]:
         for i_vol in range(data.shape[-1]):
             # convert the values to the sampling-offset, +RAS-axis convention
             # the inverter expects, and pad to avoid edge effects of the inverse
-            yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
+            yield (np.pad(to_mm(_read_slice(data, (..., i_vol))) * sign, pad_width=1),)
 
     def invert_frame(mod_data: npt.NDArray[Any]) -> npt.NDArray[np.float64]:
         # the Rust inverter releases the GIL, so frames run in parallel threads
@@ -162,9 +178,7 @@ def invert_displacement_maps(
 
     # make new image in original orientation
     inv_displacement_maps = _reorient(
-        nib.Nifti1Image(
-            new_data, displacement_maps_ras.affine, displacement_maps_ras.header
-        ),
+        nib.Nifti1Image(new_data, maps_ras.affine, maps_ras.header),
         from_canonical,
     )
 

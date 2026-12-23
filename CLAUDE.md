@@ -55,6 +55,13 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   Its parts are `_phase_offset.py` (MCPC-3D-S and branch selection),
   `_svd_filter.py` and `_inputs.py` (affine checks, frame selection,
   decompression). Frames run on threads (`concurrency.run_executor`).
+  Memory: a run of 10,000 frames must fit, so MEDIC may hold about one float32
+  series per echo and no more. `_correct_and_fit` therefore corrects and fits
+  a frame in one go and puts its field map where its last echo was; the SVD
+  filter collects only voxels in the masks; Hz and mm are converted a frame
+  at a time (`_fieldmaps.py`). No `get_fdata()` on a series there: it caches
+  a float64 copy. Freed arrays count too: macOS keeps them with the process.
+  `tests/test_memory.py` measures the peak per frame.
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving

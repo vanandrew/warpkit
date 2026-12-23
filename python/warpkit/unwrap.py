@@ -12,7 +12,8 @@ the handling of input files (``_inputs``) are in private modules.
 """
 
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -242,16 +243,16 @@ def _regression_precision(
 
 
 def check_temporal_consistency_corr(
-    unwrapped_data: npt.NDArray[np.floating[Any]],
-    unwrapped_echo_1: npt.NDArray[np.floating[Any]],
+    frame: npt.NDArray[np.float32],
+    unwrapped_echo_1: npt.NDArray[np.float32],
     tes: Sequence[float] | npt.NDArray[np.floating[Any]],
     mag: list[nib.Nifti1Image],
     t: int,
     frame_idx: int,
-    masks: npt.NDArray[Any],
+    mask: npt.NDArray[Any],
     threshold: float = 0.98,
     echo_1_sum: npt.NDArray[np.floating[Any]] | None = None,
-) -> None:
+) -> npt.NDArray[np.float32]:
     """Make one frame's unwrapping solution temporally consistent.
 
     The first echo of frame ``t`` is compared, by spatial correlation over a
@@ -266,28 +267,27 @@ def check_temporal_consistency_corr(
 
     Parameters
     ----------
-    unwrapped_data : numpy.ndarray
-        Unwrapped phase in radians, shape ``(x, y, z, echo, frame)``.
-        Frame ``t`` is corrected in place.
+    frame : numpy.ndarray
+        Unwrapped phase of frame ``t`` in radians, shape ``(x, y, z, echo)``.
+        Not modified.
     unwrapped_echo_1 : numpy.ndarray
-        Unwrapped first-echo phase in radians for all frames, shape
-        ``(x, y, z, frame)``. Used as the reference for the correlation and
-        the voxelwise average; not modified. Pass it Fortran-ordered (as
-        :func:`numpy.asfortranarray` makes it) when calling this for many
-        frames: any other layout is copied on every call.
+        Unwrapped first-echo phase in radians for all frames, before any
+        correction, shape ``(x, y, z, frame)``. Used as the reference for the
+        correlation and the voxelwise average; not modified. Pass it
+        Fortran-ordered (as :func:`numpy.asfortranarray` makes it) when
+        calling this for many frames: any other layout is copied on every call.
     tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one 4D image per echo, in the same order as
         ``tes``.
     t : int
-        Index of the frame to correct along the frame axis of
-        ``unwrapped_data``, ``unwrapped_echo_1`` and ``masks``.
+        Index of the frame along the frame axis of ``unwrapped_echo_1``.
     frame_idx : int
         Index of the same frame along the frame axis of the ``mag`` images.
-    masks : numpy.ndarray
-        Per-frame masks, shape ``(x, y, z, frame)``. Voxels with a value
-        greater than 0 in frame ``t`` are corrected.
+    mask : numpy.ndarray
+        Mask of the frame, shape ``(x, y, z)``. Voxels with a value greater
+        than 0 are corrected.
     threshold : float, default 0.98
         Minimum correlation with frame ``t`` for a frame to contribute to the
         voxelwise average.
@@ -297,6 +297,11 @@ def check_temporal_consistency_corr(
         average is taken from it instead of adding up every frame again,
         with the same result. Compute it once when calling this for many
         frames.
+
+    Returns
+    -------
+    numpy.ndarray
+        The corrected frame, shape ``(x, y, z, echo)``.
     """
     logger.debug("Checking the temporal consistency of frame %d", t)
 
@@ -308,13 +313,12 @@ def check_temporal_consistency_corr(
     # weights for the regression through the earlier echoes
     weights = np.stack([_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1)
     tes = np.asarray(tes)
-    frame = unwrapped_data[..., t]
-    unwrapped_data[..., t] = temporal_consistency(
+    return temporal_consistency(
         frame,
         unwrapped_echo_1,
         t,
         brain_mask,
-        masks[..., t] > 0,
+        mask > 0,
         weights,
         tes,
         threshold=threshold,
@@ -459,6 +463,219 @@ def _phase_range(
     return low, high
 
 
+@dataclass(slots=True)
+class _UnwrappedPhase:
+    """Unwrapped phase of every frame, before the temporal-consistency check.
+
+    Parameters
+    ----------
+    echoes : list[numpy.ndarray]
+        Phase in radians of each echo, in ascending echo-time order, float32,
+        shape ``(x, y, z, frame)``. Fortran order keeps each frame contiguous.
+    masks : numpy.ndarray
+        Masks of every frame, int8, shape ``(x, y, z, frame)``.
+    mag : list[nibabel.Nifti1Image]
+        4D magnitude images, in the order of ``echoes``.
+    tes : numpy.ndarray
+        Echo times in milliseconds, in the order of ``echoes``.
+    given_order : list[int]
+        Position in ``echoes`` of each echo as the caller ordered them.
+    frames : list[int]
+        Index in ``mag`` of each unwrapped frame.
+    grid : nibabel.Nifti1Image
+        The caller's first phase image, for its affine and header.
+    """
+
+    echoes: list[npt.NDArray[np.float32]]
+    masks: npt.NDArray[np.int8]
+    mag: list[nib.Nifti1Image]
+    tes: npt.NDArray[np.floating[Any]]
+    given_order: list[int]
+    frames: list[int]
+    grid: nib.Nifti1Image
+
+    def frame(self, t: int) -> npt.NDArray[np.float32]:
+        """Return a copy of frame ``t``, shape ``(x, y, z, echo)``."""
+        return np.stack([echo[..., t] for echo in self.echoes], axis=-1)
+
+
+def _unwrap_frames(
+    phase: list[nib.Nifti1Image],
+    mag: list[nib.Nifti1Image],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+    mask: nib.Nifti1Image | SimpleNamespace | None,
+    automask: bool,
+    automask_dilation: int,
+    frames: list[int] | None,
+    options: DebugOptions,
+    phase_in_radians: bool,
+) -> _UnwrappedPhase:
+    """Check the inputs and unwrap each frame on its own.
+
+    The first part of :func:`unwrap_phases`, which describes the parameters and
+    the errors raised. Saves the masks if ``options`` asks for them.
+    """
+    # check tes if < 0.1, tell user they probably need to convert to ms
+    if np.min(tes) < 0.1:
+        logger.warning(
+            "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
+        )
+
+    # convert tes to np array
+    tes = np.array(tes)
+
+    # make sure affines/shapes are all correct
+    _require_affines((*phase, *mag))
+    for p1, m1 in zip(phase, mag, strict=True):
+        for p2, m2 in zip(phase, mag, strict=True):
+            if not (
+                _same_affine(p1, p2)
+                and np.allclose(p1.shape, p2.shape, rtol=1e-3, atol=1e-3)
+                and _same_affine(m1, m2)
+                and np.allclose(m1.shape, m2.shape, rtol=1e-3, atol=1e-3)
+                and _same_affine(p1, m1)
+                and np.allclose(p1.shape, m1.shape, rtol=1e-3, atol=1e-3)
+                and _same_affine(p2, m2)
+                and np.allclose(p2.shape, m2.shape, rtol=1e-3, atol=1e-3)
+            ):
+                raise ValueError("Affines/Shapes of images do not all match.")
+
+    # check if data is 4D or 3D
+    if len(phase[0].shape) == 3:
+        # convert data to 4D
+        phase = [
+            nib.Nifti1Image(p.get_fdata()[..., np.newaxis], p.affine, p.header)
+            for p in phase
+        ]
+        mag = [
+            nib.Nifti1Image(m.get_fdata()[..., np.newaxis], m.affine, m.header)
+            for m in mag
+        ]
+        if frames is None:
+            frames = [0]
+    elif len(phase[0].shape) == 4:
+        # if frames is None, set it to all frames
+        if frames is None:
+            frames = list(range(phase[0].shape[-1]))
+    else:
+        raise ValueError("Data must be 3D or 4D.")
+
+    # check echo times = number of mag and phase images
+    if len(tes) != len(phase) or len(tes) != len(mag):
+        raise ValueError(
+            "Number of echo times must equal number of mag and phase images."
+        )
+
+    debug_writer = DebugWriter(options, phase[0])
+
+    # Process echoes in ascending echo-time order: MCPC-3D-S, the ROMEO
+    # template echo and the temporal-consistency fit all treat the first
+    # echoes as the shortest. The unwrapped output is returned in the
+    # caller's echo order.
+    grid = phase[0]
+    echo_order = np.argsort(tes, kind="stable")
+    tes = tes[echo_order]
+    phase = [phase[i] for i in echo_order]
+    mag = [mag[i] for i in echo_order]
+
+    phase_range = _phase_range(phase, frames[0], phase_in_radians)
+
+    # allocate space for unwrapped phases and per-frame masks
+    # Fortran order keeps each frame contiguous: frames are written and read one
+    # at a time, and the outputs are NIfTI volumes. Each echo has an array of
+    # its own, so that it can be freed or reused on its own.
+    shape = (*grid.shape[:3], len(frames))
+    echoes = [np.zeros(shape, dtype=np.float32, order="F") for _ in tes]
+    new_masks = np.zeros(shape, dtype=np.int8, order="F")
+
+    # allocate mask if needed
+    if not mask:
+        mask = SimpleNamespace()
+        if (
+            automask
+        ):  # if we are automasking use a fake array that plays nice with the logic
+            mask.dataobj = np.ones((1, 1, 1, phase[0].shape[-1]))
+        else:
+            mask.dataobj = np.ones(phase[0].shape)
+
+    # write a function to iterate over each frame for phase unwrapping
+    def phase_iterator(
+        phase: list[nib.Nifti1Image],
+        mag: list[nib.Nifti1Image],
+        tes: npt.NDArray[np.float32],
+        mask: nib.Nifti1Image | SimpleNamespace,
+        frames: list[int],
+        automask: bool,
+        automask_dilation: int,
+    ) -> Iterator[
+        tuple[
+            npt.NDArray[np.float32],
+            npt.NDArray[np.float32],
+            npt.NDArray[np.float32],
+            npt.NDArray[np.bool_],
+            bool,
+            int,
+            int,
+            DebugWriter,
+        ]
+    ]:
+        # note that I separate out idx and frame_idx for the case when the user wants to process a subset of
+        # non-contiguous frames
+        # this will always reindex the frames to be contiguous however
+        # e.g. if the user passes in frames [3, 5, 13] it will be reindexed to [0, 1, 2]
+
+        for idx, frame_idx in enumerate(frames):
+            # get the phase and magnitude data from each echo
+            raw_phase = np.stack(
+                [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
+            )
+            if phase_range is not None:
+                raw_phase = rescale_phase(
+                    raw_phase, min=phase_range[0], max=phase_range[1]
+                )
+            phase_data: npt.NDArray[np.float32] = raw_phase.astype(np.float32)
+            mag_data: npt.NDArray[np.float32] = np.stack(
+                [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
+            ).astype(np.float32)
+            mask_data = _read_slice(mask.dataobj, (..., frame_idx)).astype(bool)
+            yield (
+                phase_data,
+                mag_data,
+                tes.astype(np.float32),
+                mask_data,
+                automask,
+                automask_dilation,
+                idx,
+                debug_writer,
+            )
+
+    def save_unwrapped_and_mask(
+        idx: int, result: tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]
+    ) -> None:
+        unwrapped, new_masks[..., idx] = result
+        for i, echo in enumerate(echoes):
+            echo[..., idx] = unwrapped[..., i]
+        stage.step()
+
+    # unwrap the phase of each frame. romeo_unwrap* releases the GIL around the
+    # Rust kernel, so threads parallelize it as well as processes while avoiding
+    # per-frame array pickling and per-worker memory copies.
+    with Stage("Unwrapping phase", len(frames)) as stage:
+        run_executor(
+            ncpus=thread_count(),
+            fn=unwrap_phase,
+            iterator=phase_iterator(
+                phase, mag, tes, mask, frames, automask, automask_dilation
+            ),
+            post_fn=save_unwrapped_and_mask,
+        )
+
+    debug_writer.save("masks", new_masks)
+    return _UnwrappedPhase(
+        echoes, new_masks, mag, tes, np.argsort(echo_order).tolist(), frames, grid
+    )
+
+
 @limits_cpus(default=4)
 def unwrap_phases(
     phase: list[nib.Nifti1Image],
@@ -542,210 +759,61 @@ def unwrap_phases(
         phase or magnitude images, or if ``phase_in_radians`` is True but the
         phase spans more than 2*pi.
     """
-    # check tes if < 0.1, tell user they probably need to convert to ms
-    if np.min(tes) < 0.1:
-        logger.warning(
-            "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
-        )
-
-    # convert tes to np array
-    tes = np.array(tes)
-
-    # make sure affines/shapes are all correct
-    _require_affines((*phase, *mag))
-    for p1, m1 in zip(phase, mag, strict=True):
-        for p2, m2 in zip(phase, mag, strict=True):
-            if not (
-                _same_affine(p1, p2)
-                and np.allclose(p1.shape, p2.shape, rtol=1e-3, atol=1e-3)
-                and _same_affine(m1, m2)
-                and np.allclose(m1.shape, m2.shape, rtol=1e-3, atol=1e-3)
-                and _same_affine(p1, m1)
-                and np.allclose(p1.shape, m1.shape, rtol=1e-3, atol=1e-3)
-                and _same_affine(p2, m2)
-                and np.allclose(p2.shape, m2.shape, rtol=1e-3, atol=1e-3)
-            ):
-                raise ValueError("Affines/Shapes of images do not all match.")
-
-    # check if data is 4D or 3D
-    if len(phase[0].shape) == 3:
-        # convert data to 4D
-        phase = [
-            nib.Nifti1Image(p.get_fdata()[..., np.newaxis], p.affine, p.header)
-            for p in phase
-        ]
-        mag = [
-            nib.Nifti1Image(m.get_fdata()[..., np.newaxis], m.affine, m.header)
-            for m in mag
-        ]
-        if frames is None:
-            frames = [0]
-    elif len(phase[0].shape) == 4:
-        # if frames is None, set it to all frames
-        if frames is None:
-            frames = list(range(phase[0].shape[-1]))
-    else:
-        raise ValueError("Data must be 3D or 4D.")
-    # frames should be a list at this point
-    frames = frames
-
-    # check echo times = number of mag and phase images
-    if len(tes) != len(phase) or len(tes) != len(mag):
-        raise ValueError(
-            "Number of echo times must equal number of mag and phase images."
-        )
-
     options = DebugOptions.resolve(debug, skip=("temporal",))
-    debug_writer = DebugWriter(options, phase[0])
-
-    # Process echoes in ascending echo-time order: MCPC-3D-S, the ROMEO
-    # template echo and the temporal-consistency fit all treat the first
-    # echoes as the shortest. The unwrapped output is returned in the
-    # caller's echo order.
-    echo_order = np.argsort(tes, kind="stable")
-    tes = tes[echo_order]
-    phase = [phase[i] for i in echo_order]
-    mag = [mag[i] for i in echo_order]
-
-    phase_range = _phase_range(phase, frames[0], phase_in_radians)
-
-    # allocate space for unwrapped phases and per-frame masks
-    # Fortran order keeps each frame (and each echo of it) contiguous: frames
-    # are written and read one at a time, and the outputs are NIfTI volumes.
-    unwrapped = np.zeros(
-        (*phase[0].shape[:3], len(tes), len(frames)), dtype=np.float32, order="F"
+    unwrapped = _unwrap_frames(
+        phase,
+        mag,
+        tes,
+        mask,
+        automask,
+        automask_dilation,
+        frames,
+        options,
+        phase_in_radians,
     )
-    new_masks = np.zeros((*mag[0].shape[:3], len(frames)), dtype=np.int8, order="F")
-
-    # allocate mask if needed
-    if not mask:
-        mask = SimpleNamespace()
-        if (
-            automask
-        ):  # if we are automasking use a fake array that plays nice with the logic
-            mask.dataobj = np.ones((1, 1, 1, phase[0].shape[-1]))
-        else:
-            mask.dataobj = np.ones(phase[0].shape)
-
-    # write a function to iterate over each frame for phase unwrapping
-    def phase_iterator(
-        phase: list[nib.Nifti1Image],
-        mag: list[nib.Nifti1Image],
-        tes: npt.NDArray[np.float32],
-        mask: nib.Nifti1Image | SimpleNamespace,
-        frames: list[int],
-        automask: bool,
-        automask_dilation: int,
-    ) -> Iterator[
-        tuple[
-            npt.NDArray[np.float32],
-            npt.NDArray[np.float32],
-            npt.NDArray[np.float32],
-            npt.NDArray[np.bool_],
-            bool,
-            int,
-            int,
-            DebugWriter,
-        ]
-    ]:
-        # note that I separate out idx and frame_idx for the case when the user wants to process a subset of
-        # non-contiguous frames
-        # this will always reindex the frames to be contiguous however
-        # e.g. if the user passes in frames [3, 5, 13] it will be reindexed to [0, 1, 2]
-
-        for idx, frame_idx in enumerate(frames):
-            # get the phase and magnitude data from each echo
-            raw_phase = np.stack(
-                [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
-            )
-            if phase_range is not None:
-                raw_phase = rescale_phase(
-                    raw_phase, min=phase_range[0], max=phase_range[1]
-                )
-            phase_data: npt.NDArray[np.float32] = raw_phase.astype(np.float32)
-            mag_data: npt.NDArray[np.float32] = np.stack(
-                [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
-            ).astype(np.float32)
-            mask_data = _read_slice(mask.dataobj, (..., frame_idx)).astype(bool)
-            yield (
-                phase_data,
-                mag_data,
-                tes.astype(np.float32),
-                mask_data,
-                automask,
-                automask_dilation,
-                idx,
-                debug_writer,
-            )
-
-    def save_unwrapped_and_mask(
-        idx: int, result: tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]
-    ) -> None:
-        # get the unwrapped image
-        # store in the captured unwrapped and new_mask_data arrays
-        unwrapped[..., idx], new_masks[..., idx] = result
-        stage.step()
-
-    # unwrap the phase of each frame. romeo_unwrap* releases the GIL around the
-    # Rust kernel, so threads parallelize it as well as processes while avoiding
-    # per-frame array pickling and per-worker memory copies.
-    with Stage("Unwrapping phase", len(frames)) as stage:
-        run_executor(
-            ncpus=thread_count(),
-            fn=unwrap_phase,
-            iterator=phase_iterator(
-                phase, mag, tes, mask, frames, automask, automask_dilation
-            ),
-            post_fn=save_unwrapped_and_mask,
-        )
 
     if "temporal" not in options.skip:
         # Make a copy of the first echo data, as frames are corrected in place
-        # while others still read it. Fortran order keeps each frame
-        # contiguous and is what the compiled check reads without a copy.
-        unwrapped_echo_1 = np.asfortranarray(unwrapped[..., 0, :])
+        # while others still read it.
+        echo_1 = unwrapped.echoes[0].copy(order="F")
         # When a frame correlates with every frame (the usual case in a
         # quiescent run), its average is this sum over all frames: add it up
         # once rather than once per frame.
-        echo_1_sum = sum_frames(unwrapped_echo_1)
+        echo_1_sum = sum_frames(echo_1)
 
         def check_frame(t: int, frame_idx: int) -> None:
-            check_temporal_consistency_corr(
-                unwrapped,
-                unwrapped_echo_1,
-                tes,
-                mag,
+            corrected = check_temporal_consistency_corr(
+                unwrapped.frame(t),
+                echo_1,
+                unwrapped.tes,
+                unwrapped.mag,
                 t,
                 frame_idx,
-                new_masks,
+                unwrapped.masks[..., t],
                 echo_1_sum=echo_1_sum,
             )
+            for i, echo in enumerate(unwrapped.echoes):
+                echo[..., t] = corrected[..., i]
 
-        with Stage("Checking consistency", len(frames)) as stage:
+        with Stage("Checking consistency", len(unwrapped.frames)) as stage:
             run_executor(
                 ncpus=thread_count(),
                 fn=check_frame,
-                iterator=enumerate(frames),
+                iterator=enumerate(unwrapped.frames),
                 post_fn=lambda _idx, _result: stage.step(),
             )
 
-    # Map each echo in the caller's order to its slot in the sorted buffer.
-    # Outputs are views into that slot (no copy of the 5D buffer), labelled
-    # with the caller's first phase/magnitude image as documented.
-    sorted_slot = np.argsort(echo_order)
-    phase = [phase[i] for i in sorted_slot]
-    mag = [mag[i] for i in sorted_slot]
-
-    for i_echo, slot in enumerate(sorted_slot):
-        debug_writer.save("unwrapped", unwrapped[:, :, :, slot, :], i_echo)
-    debug_writer.save("masks", new_masks)
-
-    # split the (x, y, z, echo, frame) array into a list of 4D Niftis (one per echo)
+    # one 4D image per echo, in the caller's order
+    grid = unwrapped.grid
+    echoes = [unwrapped.echoes[i] for i in unwrapped.given_order]
+    debug_writer = DebugWriter(options, grid)
+    for i_echo, echo in enumerate(echoes):
+        debug_writer.save("unwrapped", echo, i_echo)
     unwrapped_imgs = [
-        nib.Nifti1Image(unwrapped[:, :, :, slot, :], phase[0].affine, phase[0].header)
-        for slot in sorted_slot
+        nib.Nifti1Image(echo, grid.affine, grid.header) for echo in echoes
     ]
-    masks_img = nib.Nifti1Image(new_masks, mag[0].affine, mag[0].header)
+    mag_grid = unwrapped.mag[unwrapped.given_order[0]]
+    masks_img = nib.Nifti1Image(unwrapped.masks, mag_grid.affine, mag_grid.header)
     return unwrapped_imgs, masks_img
 
 
@@ -816,76 +884,139 @@ def compute_field_maps(
 
     tes = np.array(tes, dtype=np.float32)
 
-    # stack per-echo 4D unwrapped images into (x, y, z, n_echoes, n_frames)
-    # Fortran order keeps each frame contiguous for the per-frame fits
-    unwrapped_arr = np.empty(
-        (*unwrapped[0].shape[:3], len(unwrapped), unwrapped[0].shape[3]),
-        dtype=np.float32,
-        order="F",
-    )
-    for echo, u in enumerate(unwrapped):
-        unwrapped_arr[..., echo, :] = np.asarray(u.dataobj, dtype=np.float32)
+    # float32 data in memory is used as it is, without a copy
+    echoes = [np.asarray(u.dataobj, dtype=np.float32) for u in unwrapped]
     new_masks = np.asarray(masks.dataobj, dtype=np.int8)
-    n_frames = unwrapped_arr.shape[-1]
+    shape = echoes[0].shape
 
-    if (
-        new_masks.ndim != 4
-        or new_masks.shape[:3] != unwrapped_arr.shape[:3]
-        or new_masks.shape[-1] != n_frames
-    ):
+    if len(shape) != 4 or new_masks.shape != shape:
         raise ValueError(
             "masks must have shape (x, y, z, n_frames) matching the spatial "
             "dimensions and frame count of the unwrapped data; got masks shape "
-            f"{new_masks.shape} and expected "
-            f"({unwrapped_arr.shape[0]}, {unwrapped_arr.shape[1]}, "
-            f"{unwrapped_arr.shape[2]}, {n_frames})."
+            f"{new_masks.shape} and expected {shape}."
         )
 
-    # allocate output
-    field_maps = np.zeros((*unwrapped_arr.shape[:3], n_frames), dtype=np.float32)
+    field_maps = np.zeros(shape, dtype=np.float32, order="F")
+    tes_mat = tes[:, np.newaxis]
 
-    def field_map_iterator(
-        unwrapped_arr: npt.NDArray[np.float32],
-        mag: list[nib.Nifti1Image],
-        tes: npt.NDArray[np.float32],
-    ) -> Iterator[
-        tuple[
-            npt.NDArray[np.float32],
-            list[nib.Nifti1Image],
-            int,
-            npt.NDArray[np.float32],
-            int,
-        ]
-    ]:
-        tes_mat = tes[:, np.newaxis]
-        for frame_num in range(unwrapped_arr.shape[-1]):
-            yield (unwrapped_arr[..., frame_num], mag, tes.shape[0], tes_mat, frame_num)
+    def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
+        frame = np.stack([echo[..., t] for echo in echoes], axis=-1)
+        return compute_field_map(frame, mag, len(tes), tes_mat, t)
 
-    def post_field_map(idx: int, result: npt.NDArray[np.floating[Any]]) -> None:
-        field_maps[..., idx] = result
+    _fill_field_maps(field_maps, fit_frame)
+    # read from a file, they are not needed again: make room for the filters
+    echoes.clear()
+
+    return _finish_field_maps(
+        field_maps, new_masks, unwrapped[0], border_filt, svd_filt, filtering
+    )
+
+
+def _fill_field_maps(
+    field_maps: npt.NDArray[np.float32],
+    fit_frame: Callable[[int], npt.NDArray[np.floating[Any]]],
+) -> None:
+    """Fit the field map of every frame, in parallel.
+
+    Parameters
+    ----------
+    field_maps : numpy.ndarray
+        Where to put the field maps, shape ``(x, y, z, frame)``. Frame ``t`` is
+        written after ``fit_frame(t)`` has returned.
+    fit_frame : Callable
+        Returns the field map of a frame, given its position in ``field_maps``.
+    """
+
+    def store(t: int, field_map: npt.NDArray[np.floating[Any]]) -> None:
+        field_maps[..., t] = field_map
         stage.step()
 
+    n_frames = field_maps.shape[-1]
     with Stage("Computing field maps", n_frames) as stage:
         run_executor(
             ncpus=thread_count(),
-            fn=compute_field_map,
-            iterator=field_map_iterator(unwrapped_arr, mag, tes),
-            post_fn=post_field_map,
+            fn=fit_frame,
+            iterator=((t,) for t in range(n_frames)),
+            post_fn=store,
         )
 
+
+def _finish_field_maps(
+    field_maps: npt.NDArray[np.float32],
+    masks: npt.NDArray[np.int8],
+    grid: nib.Nifti1Image,
+    border_filt: tuple[int, int],
+    svd_filt: int,
+    filtering: bool,
+) -> nib.Nifti1Image:
+    """Filter field maps in place, if asked to, and make an image of them.
+
+    ``grid`` is the image whose affine and header the result gets; the other
+    parameters are those of :func:`compute_field_maps`.
+    """
     # border-aware + global SVD filtering of the field maps
     if filtering:
         with Stage("Filtering field maps"):
             svd_filtering(
                 field_maps,
-                new_masks,
-                unwrapped[0].header.get_zooms()[0],
-                n_frames,
+                masks,
+                grid.header.get_zooms()[0],
+                field_maps.shape[-1],
                 border_filt,
                 svd_filt,
             )
+    return nib.Nifti1Image(field_maps, grid.affine, grid.header)
 
-    return nib.Nifti1Image(field_maps, unwrapped[0].affine, unwrapped[0].header)
+
+def _correct_and_fit(
+    unwrapped: _UnwrappedPhase, temporal: bool
+) -> npt.NDArray[np.float32]:
+    """Compute field maps straight from unwrapped phase, reusing its memory.
+
+    Gives what the temporal-consistency check of :func:`unwrap_phases` followed
+    by the fit of :func:`compute_field_maps` gives, but keeps no corrected
+    phase. All a frame needs of the other frames is their first echo as it was
+    unwrapped, so that one is left alone, and the field map of each frame
+    replaces its last echo.
+
+    Parameters
+    ----------
+    unwrapped : _UnwrappedPhase
+        Unwrapped phase of at least two echoes. Its echoes are taken out: only
+        the returned array is left of them.
+    temporal : bool
+        Whether to run the temporal-consistency check.
+
+    Returns
+    -------
+    numpy.ndarray
+        Unfiltered field maps in Hz, float32, shape ``(x, y, z, frame)``.
+    """
+    echo_1, field_maps = unwrapped.echoes[0], unwrapped.echoes[-1]
+    echo_1_sum = sum_frames(echo_1) if temporal else None
+    # fit the echoes in the caller's order, which the last bits depend on
+    order = unwrapped.given_order
+    mag = [unwrapped.mag[i] for i in order]
+    tes_mat = unwrapped.tes[order].astype(np.float32)[:, np.newaxis]
+
+    def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
+        frame, frame_idx = unwrapped.frame(t), unwrapped.frames[t]
+        if temporal:
+            frame = check_temporal_consistency_corr(
+                frame,
+                echo_1,
+                unwrapped.tes,
+                unwrapped.mag,
+                t,
+                frame_idx,
+                unwrapped.masks[..., t],
+                echo_1_sum=echo_1_sum,
+            )
+        return compute_field_map(frame[..., order], mag, len(order), tes_mat, frame_idx)
+
+    _fill_field_maps(field_maps, fit_frame)
+    unwrapped.echoes.clear()
+    return field_maps
 
 
 @limits_cpus(default=4)
@@ -906,8 +1037,11 @@ def unwrap_and_compute_field_maps(
 ) -> nib.Nifti1Image:
     """Unwrap multi-echo phase and compute native-space field maps.
 
-    Runs :func:`unwrap_phases` and passes its outputs to
-    :func:`compute_field_maps`.
+    Gives the same result as passing the outputs of :func:`unwrap_phases` to
+    :func:`compute_field_maps`, with less memory: apart from the inputs, at its
+    peak it holds one float32 series per echo and the masks. Saving the
+    ``"unwrapped"`` images of ``debug`` takes about as much as the two
+    functions.
 
     Parameters
     ----------
@@ -964,6 +1098,28 @@ def unwrap_and_compute_field_maps(
     n_phase = len(phase)
     with _decompressed_inputs([*phase, *mag], thread_count()) as imgs:
         phase, mag = imgs[:n_phase], imgs[n_phase:]
+        if "unwrapped" not in debug.save:
+            unwrapped = _unwrap_frames(
+                phase,
+                mag,
+                tes,
+                mask,
+                automask,
+                automask_dilation,
+                frames,
+                debug,
+                phase_in_radians,
+            )
+            return _finish_field_maps(
+                _correct_and_fit(unwrapped, "temporal" not in debug.skip),
+                unwrapped.masks,
+                unwrapped.grid,
+                border_filt,
+                svd_filt,
+                "filtering" not in debug.skip,
+            )
+
+        # the corrected phase is to be saved, so all of it has to be kept
         unwrapped_imgs, masks_img = unwrap_phases(
             phase,
             mag,

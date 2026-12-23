@@ -630,14 +630,14 @@ def test_temporal_consistency_matches_numpy_reference(
     echo_1_sum = sum_frames(echo_1_f) if with_sum else None
     for t in range(unwrapped.shape[-1]):
         _temporal_reference(expected, echo_1, tes, mag, t, masks, threshold)
-        check_temporal_consistency_corr(
-            unwrapped,
+        unwrapped[..., t] = check_temporal_consistency_corr(
+            unwrapped[..., t],
             echo_1_f,
             tes,
             mag,
             t,
             t,
-            masks,
+            masks[..., t],
             threshold=threshold,
             echo_1_sum=echo_1_sum,
         )
@@ -768,7 +768,7 @@ def test_temporal_consistency_rejects_bad_arguments():
 
 
 def test_rank_k_reconstruction_matches_svd():
-    from warpkit._svd_filter import _rank_k_reconstruction
+    from warpkit._svd_filter import _rank_k_factors
 
     rng = np.random.default_rng(5)
     x = rng.normal(0.0, 1.0, (500, 3)) @ rng.normal(0.0, 1.0, (3, 20))
@@ -776,7 +776,8 @@ def test_rank_k_reconstruction_matches_svd():
     u, s, vt = np.linalg.svd(x, full_matrices=False)
     for k in (1, 3, 20):
         expected = (u[:, :k] * s[:k]) @ vt[:k]
-        assert_allclose(_rank_k_reconstruction(x, k), expected, atol=1e-9)
+        left, right = _rank_k_factors(x, k)
+        assert_allclose(left @ right, expected, atol=1e-9)
 
 
 def _svd_filtering_reference(field_maps, new_masks, voxel_size, n_frames, bf, sf):

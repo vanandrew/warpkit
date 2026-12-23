@@ -134,12 +134,17 @@ def test_the_temporal_stage_runs_unless_skipped(series, monkeypatch):
     monkeypatch.setattr(
         unwrap,
         "check_temporal_consistency_corr",
-        lambda *args, **kwargs: frames.append(args[4]),
+        lambda *args, **kwargs: (frames.append(args[4]), args[0])[1],
     )
     unwrap.unwrap_phases(phase, mag, TES, debug=DebugOptions(save=("masks",)))
     assert sorted(frames) == list(range(N_FRAMES))
     frames.clear()
     unwrap.unwrap_phases(phase, mag, TES, debug=DebugOptions(skip=("temporal",)))
+    assert not frames
+    _medic(series)
+    assert sorted(frames) == list(range(N_FRAMES))
+    frames.clear()
+    _medic(series, debug=DebugOptions(save=(), skip=["temporal"]))
     assert not frames
 
 
