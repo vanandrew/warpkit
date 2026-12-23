@@ -184,7 +184,10 @@ jobs:
     # waiting for `changes`.
     name: macOS wheels and PyInstaller bundle
     if: github.event.action != 'closed'
-    runs-on: macos-latest
+    # While the repository variable MACOS_RUNNER is set, this job goes to the
+    # self-hosted runner with that label; without it, to GitHub's. Pull requests
+    # from forks always use GitHub's.
+    runs-on: ${{ !github.event.pull_request.head.repo.fork && vars.MACOS_RUNNER || 'macos-latest' }}
     env:
       # the same versions as in wheels-build
       PYTHON_VERSIONS: >-
