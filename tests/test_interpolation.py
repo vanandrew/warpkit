@@ -108,7 +108,9 @@ def test_identity_and_whole_voxel_shift_return_the_input(mode):
 
 
 @pytest.mark.parametrize(
-    "offset", [1e-300, 1e-160, 1e-100, 1e-14, 1e-6, 0.5, 1 - 1e-6, 1 - 1e-14]
+    "offset",
+    # -1e-17 is so close to voxel 0 that its distance from voxel -1 rounds to 1
+    [-1e-17, -1e-300, 1e-300, 1e-160, 1e-100, 1e-14, 1e-6, 0.5, 1 - 1e-6, 1 - 1e-14],
 )
 def test_lanczos_next_to_a_voxel(offset):
     """Points at, or a rounding error away from, a voxel's centre."""

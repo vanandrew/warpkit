@@ -767,7 +767,8 @@ fn window_angles() -> WindowAngles {
 }
 
 /// Weights sinc(x) * sinc(x / 5) of the neighbours at offsets -4..=5 from the
-/// voxel below a point, for a point `distance` (in [0, 1)) above that voxel.
+/// voxel below a point, for a point `distance` (in [0, 1]) above that voxel. It is
+/// 1 for a point so close below the next voxel that the subtraction rounds up.
 ///
 /// With e the distance from the nearest voxel, every x is e plus a whole number
 /// m. Then sin(pi x) is sin(pi e) up to its sign, and sin(pi x / 5) follows from
@@ -776,16 +777,16 @@ fn window_angles() -> WindowAngles {
 #[inline]
 fn lanczos_weights(distance: f64, angles: &WindowAngles) -> [f64; LANCZOS_WINDOW] {
     let mut weight = [0.0; LANCZOS_WINDOW];
-    // on the voxel, or so close that x * x below would underflow
-    if distance < 1e-150 {
-        weight[LANCZOS_RADIUS as usize - 1] = 1.0;
-        return weight;
-    }
     let (e, nearest) = if distance > 0.5 {
         (distance - 1.0, 1)
     } else {
         (distance, 0)
     };
+    // on the nearest voxel, or so close that x * x below would underflow
+    if e.abs() < 1e-150 {
+        weight[(LANCZOS_RADIUS - 1 + nearest) as usize] = 1.0;
+        return weight;
+    }
     let sin_e = (PI * e).sin();
     let (window_sin, window_cos) = (PI / 5.0 * e).sin_cos();
     const SCALE: f64 = 5.0 / (PI * PI);
@@ -1260,7 +1261,7 @@ mod tests {
         let angles = super::window_angles();
         let below_one = 1.0 - f64::EPSILON / 2.0;
         let mut distances: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
-        distances.extend([5e-324, 1e-200, 1e-150, 1e-14, 1.0 - 1e-14, below_one]);
+        distances.extend([5e-324, 1e-200, 1e-150, 1e-14, 1.0 - 1e-14, below_one, 1.0]);
         for distance in distances {
             let weights = super::lanczos_weights(distance, &angles);
             for (i, w) in weights.iter().enumerate() {
