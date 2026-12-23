@@ -119,6 +119,50 @@ def test_weight_calc_literals(phase, expected):
     )
 
 
+def _edges_inside(mask):
+    """Edges with both voxels in the volume and in the mask, (3, nx, ny, nz)."""
+    inside = np.zeros((3, *mask.shape), dtype=bool)
+    inside[0, :-1] = mask[:-1] & mask[1:]
+    inside[1, :, :-1] = mask[:, :-1] & mask[:, 1:]
+    inside[2, :, :, :-1] = mask[:, :, :-1] & mask[:, :, 1:]
+    return inside
+
+
+@pytest.mark.parametrize("with_mag", [False, True])
+def test_weights_are_zero_on_edges_that_leave_the_mask(with_mag):
+    """An edge needs both its voxels in the mask, whichever side it leaves on;
+    the other edges do not depend on the mask."""
+    from warpkit._core import calculate_weights
+
+    rng = np.random.default_rng(0)
+    phase = rng.uniform(-1, 1, (7, 6, 5)).astype(np.float32)
+    mag = rng.uniform(1, 2, phase.shape).astype(np.float32) if with_mag else None
+    mask = rng.random(phase.shape) < 0.7
+
+    masked = calculate_weights(phase, mag, mask=mask)
+    unmasked = calculate_weights(phase, mag)
+
+    np.testing.assert_array_equal(
+        masked, np.where(_edges_inside(mask), unmasked, 0).astype(np.uint8)
+    )
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_weights_do_not_reach_across_the_volume(axis):
+    """The first and last edges along an axis have no voxel beyond one of their
+    ends. Their weights depend on their own two voxels only."""
+    from warpkit._core import calculate_weights
+
+    rng = np.random.default_rng(1)
+    phase = rng.uniform(-3, 3, (6, 6, 6)).astype(np.float32)
+    weights = np.moveaxis(calculate_weights(phase)[axis], axis, 0)
+    along = np.moveaxis(phase, axis, 0)
+    for first, edge in ((0, 0), (4, 4)):
+        pair = np.moveaxis(along[first : first + 2], 0, axis)
+        alone = np.moveaxis(calculate_weights(pair)[axis], axis, 0)
+        np.testing.assert_array_equal(weights[edge], alone[0])
+
+
 # ---------------------------------------------------------------------------
 # Property tests on the 4D Phase.nii / Mag.nii fixtures — ported from mri.jl
 # ---------------------------------------------------------------------------
@@ -145,6 +189,69 @@ def test_unwrap3d_property(phase4d, mag4d):
     assert np.isfinite(unwrapped).all(), "unwrap produced non-finite values"
     residual = _rem2pi_nearest(unwrapped - wrapped)
     np.testing.assert_allclose(residual, 0.0, atol=1e-5)
+
+
+def test_correct_global_removes_whole_turns():
+    """With an even number of voxels, the median number of turns can fall
+    between two integers. The shift must still be a whole number of turns."""
+    from warpkit._core import romeo_unwrap3d
+
+    halfway = 0
+    for n in range(2, 40):
+        true_phase = 0.9 * np.arange(n, dtype=np.float32).reshape(-1, 1, 1)
+        wrapped = _rem2pi_nearest(true_phase).astype(np.float32)
+        turns = np.round(true_phase / (2 * np.pi))
+        halfway += np.median(turns) % 1 != 0
+
+        for sign in (1, -1):
+            unwrapped = romeo_unwrap3d(sign * wrapped, "romeo", None, None)
+            residual = _rem2pi_nearest(unwrapped - sign * wrapped)
+            np.testing.assert_allclose(residual, 0.0, atol=1e-5, err_msg=f"{n} voxels")
+    assert halfway > 0, "no case has its median between two integers"
+
+
+@pytest.mark.parametrize("phases", [[-3.5, -2.9], [2.9, 3.5], [-9.7, -9.0, 0.0, 3.5]])
+def test_correct_global_ignores_whole_turns_in_its_input(phases):
+    """Phases a whole number of turns apart give the same result, also where the
+    median number of turns falls between two integers, on either side of zero."""
+    from warpkit._core import romeo_correct_global
+
+    phase = np.array(phases, dtype=np.float32).reshape(-1, 1, 1)
+    assert np.median(np.round(phase / (2 * np.pi))) % 1 == 0.5
+    expected = romeo_correct_global(phase)
+    residual = _rem2pi_nearest(expected - phase)
+    np.testing.assert_allclose(residual, 0.0, atol=1e-5)
+    for turns in range(-3, 4):
+        shifted = romeo_correct_global(phase + np.float32(2 * np.pi * turns))
+        np.testing.assert_allclose(shifted, expected, atol=1e-5, err_msg=f"{turns}")
+
+
+def test_correct_global_is_the_last_step_of_unwrap3d(phase4d, mag4d):
+    from warpkit._core import romeo_correct_global, romeo_unwrap3d
+
+    phase, mag = phase4d[..., 2], mag4d[..., 2]
+    mask = mag > np.median(mag)
+    expected = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=True)
+    grown = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=False)
+    assert np.array_equal(romeo_correct_global(grown, mask), expected)
+    # whole turns added beforehand do not matter
+    shifted = romeo_correct_global(grown + np.float32(6 * np.pi), mask)
+    np.testing.assert_allclose(shifted, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("phase_shape", "mask_shape", "message"),
+    [
+        ((4, 4), None, "phase must be 3D"),
+        ((4, 4, 4), (4, 4, 3), "mask shape mismatch"),
+    ],
+)
+def test_correct_global_rejects_bad_arguments(phase_shape, mask_shape, message):
+    from warpkit._core import romeo_correct_global
+
+    mask = None if mask_shape is None else np.ones(mask_shape, dtype=bool)
+    with pytest.raises(ValueError, match=message):
+        romeo_correct_global(np.zeros(phase_shape, dtype=np.float32), mask)
 
 
 def test_unwrap4d_property(phase4d, mag4d):

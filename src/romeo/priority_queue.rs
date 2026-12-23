@@ -1,3 +1,5 @@
+use crate::error::{Error, Result};
+
 /// Bucket priority queue: a port of ROMEO.jl src/priorityqueue.jl.
 ///
 /// Weights are integers in [1, nbins]. `enqueue` is O(1); `dequeue` is
@@ -6,11 +8,24 @@
 /// order, and so the result, identical to ROMEO.jl's when edges share a
 /// weight.
 ///
+/// Items are `u32` indices, which keeps the bins half as large as `usize` ones
+/// would; [`check_item_count`] says whether a volume's indices fit.
+///
 /// Bins are 1-indexed (slot 0 is unused) to mirror Julia's `content[weight]`.
 pub struct BucketQueue {
     nbins: usize,
     min: usize,
-    content: Vec<Vec<usize>>,
+    content: Vec<Vec<u32>>,
+}
+
+/// An error if indices up to `count` do not fit a [`BucketQueue`] item.
+pub fn check_item_count(count: usize) -> Result<()> {
+    match u32::try_from(count) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::Value(
+            "the volume has too many voxels to unwrap".into(),
+        )),
+    }
 }
 
 impl BucketQueue {
@@ -31,7 +46,7 @@ impl BucketQueue {
         self.min
     }
 
-    pub fn enqueue(&mut self, item: usize, weight: usize) {
+    pub fn enqueue(&mut self, item: u32, weight: usize) {
         self.content[weight].push(item);
         if weight < self.min {
             self.min = weight;
@@ -43,7 +58,7 @@ impl BucketQueue {
     /// moves when `cond` holds. For callers whose condition is
     /// unpredictable (region growing's neighbour checks).
     #[inline]
-    pub fn enqueue_if(&mut self, cond: bool, item: usize, weight: usize) {
+    pub fn enqueue_if(&mut self, cond: bool, item: u32, weight: usize) {
         let bin = &mut self.content[weight];
         bin.reserve(1);
         let len = bin.len();
@@ -59,7 +74,7 @@ impl BucketQueue {
     }
 
     /// Panics if the queue is empty.
-    pub fn dequeue(&mut self) -> usize {
+    pub fn dequeue(&mut self) -> u32 {
         let item = self.content[self.min]
             .pop()
             .expect("dequeue from an empty BucketQueue");
@@ -99,5 +114,11 @@ mod tests {
         q.enqueue_if(false, 7, 2);
         assert!(q.is_empty());
         assert_eq!(q.min_bin(), 5);
+    }
+
+    #[test]
+    fn item_counts_past_u32_are_an_error() {
+        assert!(check_item_count(u32::MAX as usize).is_ok());
+        assert!(check_item_count(u32::MAX as usize + 1).is_err());
     }
 }

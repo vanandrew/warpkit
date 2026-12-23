@@ -19,7 +19,6 @@ pub struct GrowRegion<'a> {
     pub weights: &'a [u8],
     /// 0 = unvisited, otherwise the 1-based index of the seed that reached it.
     pub visited: &'a mut [u8],
-    pub wrap_addition: f32,
     /// Second echo and the echo times (of `wrapped`, then `phase2`). When set,
     /// seeds are corrected with the multi-echo rule, otherwise with rem2pi.
     pub phase2: Option<(&'a [f32], f32, f32)>,
@@ -37,29 +36,6 @@ impl GrowRegion<'_> {
         } else {
             (neighbor, vox)
         }
-    }
-
-    /// `unwrapedge!`: unwrap `new` against `old`. If the voxel on the far
-    /// side of `old` is visited, the old-to-far phase step, clipped to
-    /// ±wrap_addition, biases the prediction.
-    ///
-    /// Branch-free, like `enqueue_edges`: whether the far voxel is visited is
-    /// close to random. A missing far voxel reads `old` instead and its step
-    /// is discarded.
-    #[inline]
-    fn unwrap_edge(&mut self, old: usize, new: usize) {
-        let far = (2 * old).wrapping_sub(new);
-        let in_range = far < self.wrapped.len();
-        let far = if in_range { far } else { old };
-        let use_far = in_range & (self.visited[far] != 0);
-        let v = self.wrapped[old] - self.wrapped[far];
-        let wa = self.wrap_addition;
-        // Two selects rather than an if/else-if chain (same values, NaN kept
-        // and zeros' signs included); the sign of v is close to random too.
-        let low = if v < -wa { -wa } else { v };
-        let clipped = if v > wa { wa } else { low };
-        let d = if use_far { clipped } else { 0.0 };
-        self.wrapped[new] = unwrap_voxel(self.wrapped[new], self.wrapped[old] + d);
     }
 
     /// Enqueue the edges from `vox` to its unvisited neighbours that are in
@@ -82,87 +58,106 @@ impl GrowRegion<'_> {
             let e = edge_index(prev, dim);
             let w = self.weights[e];
             let cond = has_prev & (self.visited[prev] == 0) & (w > 0);
-            pqueue.enqueue_if(cond, e, usize::from(w));
+            pqueue.enqueue_if(cond, e as u32, usize::from(w));
 
             let has_next = vox + step < n;
             let next = if has_next { vox + step } else { vox };
             let e = edge_index(vox, dim);
             let w = self.weights[e];
             let cond = has_next & (self.visited[next] == 0) & (w > 0);
-            pqueue.enqueue_if(cond, e, usize::from(w));
+            pqueue.enqueue_if(cond, e as u32, usize::from(w));
         }
     }
 
-    /// Grow the unwrapped region from up to `maxseeds` seeds (capped at 255).
-    pub fn run(&mut self, maxseeds: i64) {
-        let maxseeds = maxseeds.min(255);
-        let n = self.wrapped.len();
+    /// A seed candidate's rank: the sum of its three outgoing edge weights, an
+    /// invalid (0) edge counting as 255. Lower is better.
+    #[inline]
+    fn seed_rank(&self, vox: usize) -> usize {
+        (0..3)
+            .map(|d| match self.weights[edge_index(vox, d)] {
+                0 => 255,
+                w => usize::from(w),
+            })
+            .sum()
+    }
 
-        // Seeds are voxels keyed by the sum of their three outgoing edge
-        // weights, an invalid (0) edge counting as 255.
-        let mut seed_queue = BucketQueue::new(3 * NBINS);
-        for i in 0..n {
-            let s: usize = (0..3)
-                .map(|d| match self.weights[edge_index(i, d)] {
-                    0 => 255,
-                    w => usize::from(w),
-                })
-                .sum();
-            seed_queue.enqueue(i, s);
+    /// The first seed: the last of the voxels with the best rank, as it would
+    /// leave [`Self::seed_queue`] first.
+    fn best_seed(&self) -> Option<usize> {
+        // `rev` because `min_by_key` returns the first of equal elements
+        (0..self.visited.len())
+            .rev()
+            .min_by_key(|&vox| self.seed_rank(vox))
+    }
+
+    /// Every voxel as a seed candidate, best first.
+    fn seed_queue(&self) -> BucketQueue {
+        let mut queue = BucketQueue::new(3 * NBINS);
+        for vox in 0..self.visited.len() {
+            queue.enqueue(vox as u32, self.seed_rank(vox));
         }
+        queue
+    }
 
+    /// Start a region at `seed`: correct its phase, mark it visited as region
+    /// `number` and enqueue its edges. Returns the queue bin past which growth
+    /// is poor enough to start another region.
+    fn add_seed(&mut self, seed: usize, number: u8, pqueue: &mut BucketQueue) -> usize {
+        self.enqueue_edges(seed, pqueue);
+        match self.phase2 {
+            Some((phase2, te1, te2)) => {
+                seed_correction_multiecho(self.wrapped, seed, phase2, te1, te2)
+            }
+            None => seed_correction_single(self.wrapped, seed),
+        }
+        self.visited[seed] = number;
+
+        // Julia: NBINS - div(NBINS - sum(seed_weights) / 3, 2), with the
+        // raw weights (no 0 -> 255), a Float64 mean, and div truncating.
+        let seed_sum: u32 = (0..3)
+            .map(|d| u32::from(self.weights[edge_index(seed, d)]))
+            .sum();
+        let avg = f64::from(seed_sum) / 3.0;
+        let thresh = NBINS as f64 - ((NBINS as f64 - avg) / 2.0).trunc();
+        thresh as usize
+    }
+
+    /// Grow the unwrapped region from up to `maxseeds` seeds (at least one,
+    /// capped at 255). The volume must have passed
+    /// [`check_item_count`](super::priority_queue::check_item_count) for its
+    /// three edges per voxel.
+    pub fn run(&mut self, maxseeds: i64) {
+        let Some(seed) = self.best_seed() else {
+            return;
+        };
         let mut pqueue = BucketQueue::new(NBINS);
-        let mut num_seeds: i64 = 0;
-
-        // `findseed!` and the seed bookkeeping; returns the new-seed threshold.
-        let mut add_seed =
-            |this: &mut Self, pqueue: &mut BucketQueue, num_seeds: &mut i64| -> usize {
-                let mut seed = None;
-                while !seed_queue.is_empty() {
-                    let cand = seed_queue.dequeue();
-                    if this.visited[cand] == 0 {
-                        seed = Some(cand);
-                        break;
-                    }
-                }
-                let Some(seed) = seed else {
-                    return 255; // Julia's sentinel: no seeds left
-                };
-
-                this.enqueue_edges(seed, pqueue);
-
-                match this.phase2 {
-                    Some((phase2, te1, te2)) => {
-                        seed_correction_multiecho(this.wrapped, seed, phase2, te1, te2)
-                    }
-                    None => seed_correction_single(this.wrapped, seed),
-                }
-
-                *num_seeds += 1;
-                this.visited[seed] = *num_seeds as u8;
-
-                // Julia: NBINS - div(NBINS - sum(seed_weights) / 3, 2), with the
-                // raw weights (no 0 -> 255), a Float64 mean, and div truncating.
-                let seed_sum: u32 = (0..3)
-                    .map(|d| u32::from(this.weights[edge_index(seed, d)]))
-                    .sum();
-                let avg = f64::from(seed_sum) / 3.0;
-                let thresh = NBINS as f64 - ((NBINS as f64 - avg) / 2.0).trunc();
-                thresh as usize
-            };
-
-        let mut new_seed_thresh = add_seed(self, &mut pqueue, &mut num_seeds);
+        let mut num_seeds = 1u8;
+        let mut new_seed_thresh = self.add_seed(seed, num_seeds, &mut pqueue);
+        // only filled if a second seed is needed
+        let mut candidates: Option<BucketQueue> = None;
 
         while !pqueue.is_empty() {
-            if num_seeds < maxseeds && pqueue.min_bin() > new_seed_thresh {
-                new_seed_thresh = add_seed(self, &mut pqueue, &mut num_seeds);
+            if i64::from(num_seeds) < maxseeds.min(255) && pqueue.min_bin() > new_seed_thresh {
+                let candidates = candidates.get_or_insert_with(|| self.seed_queue());
+                let mut next = None;
+                while next.is_none() && !candidates.is_empty() {
+                    let vox = candidates.dequeue() as usize;
+                    next = (self.visited[vox] == 0).then_some(vox);
+                }
+                new_seed_thresh = match next {
+                    Some(seed) => {
+                        num_seeds += 1;
+                        self.add_seed(seed, num_seeds, &mut pqueue)
+                    }
+                    None => 255, // Julia's sentinel: no seeds left
+                };
             }
-            let edge = pqueue.dequeue();
+            let edge = pqueue.dequeue() as usize;
             let (old, new) = self.voxels_from_edge(edge);
             if self.visited[new] != 0 {
                 continue;
             }
-            self.unwrap_edge(old, new);
+            self.wrapped[new] = unwrap_voxel(self.wrapped[new], self.wrapped[old]);
             self.visited[new] = self.visited[old];
             self.enqueue_edges(new, &mut pqueue);
         }

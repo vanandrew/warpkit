@@ -18,9 +18,11 @@ imaging/linear-algebra crate for them. The Rust crate's only dependencies are
 The ROMEO and warp modules are step-for-step ports of the earlier C++
 implementation (`include/` before the Rust switch). Built without FMA contraction
 (`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
-outputs for every kernel and for MEDIC end to end. Rust never fuses
-multiply-adds by itself, so keep arithmetic in the order it is written: do not
-reach for `mul_add` or reassociate sums in the kernels.
+outputs for the warp kernels. ROMEO differs from it, and from ROMEO.jl, only in
+the ways `src/romeo/README.md` lists; add to that list if you change its
+results. Rust never fuses multiply-adds by itself, so keep arithmetic in the
+order it is written: do not reach for `mul_add` or reassociate sums in the
+kernels.
 
 Paper (Imaging Neuroscience): <https://doi.org/10.1162/IMAG.a.1262>.
 
@@ -163,10 +165,12 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   calls (`sin`, `exp`, `atan2`, ...) out of it and out of the Python
   around it.
 - `src/romeo/` — the ROMEO port (`LICENSE` and `README.md` there carry the
-  upstream attribution). The weight loop is the hot path of voxel quality;
-  its helpers (`gamma_fold`, `max0`) are written so they compile to selects
-  rather than branches, because real phase data makes those branches
-  mispredict. Keep them branch-free.
+  upstream attribution). The weight loop is the hot path of voxel quality.
+  It scores a row of edges at a time, one term after the other, so that the
+  compiler can vectorize it; its helpers (`gamma_fold`, `max0`) compile to
+  selects rather than branches, because real phase data makes those branches
+  mispredict. Keep them branch-free. `gamma_fold` undoes one wrap only: give
+  ROMEO phases in [-pi, pi] (`wrap_phase`).
 - `build_backend/maturin_git_version.py` — the PEP 517 build backend
   (`build-backend = "maturin_git_version"`, `backend-path = ["build_backend"]`).
   It wraps maturin and gives the package a git-derived version in the same
@@ -303,6 +307,9 @@ requests, main and releases alike: the wheels, their tests and the PyInstaller
 bundle. GitHub is short of macOS runners and drops jobs that wait too long, so
 do not split it or make it wait for other jobs. Its Python versions must match
 the `wheels-build` matrix.
+While the repository variable `MACOS_RUNNER` is set, that job runs on the
+self-hosted runner with that label instead, for releases too but not for pull
+requests from forks. If it stays queued, start the runner or delete the variable.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 cibuildwheel installs Rust with rustup in each manylinux container
 (`before-all`); macOS runners already have it. Free-threaded support is

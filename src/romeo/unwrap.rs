@@ -2,12 +2,13 @@ use std::f32::consts::TAU;
 
 use super::Dims;
 use super::algorithm::GrowRegion;
+use super::priority_queue::check_item_count;
 use super::utility::unwrap_voxel;
 use super::weights::{WeightInputs, calculate_weights_romeo};
 use crate::error::{Error, Result};
 
-/// Julia Statistics.median: for an even count, the mean of the two middle
-/// values. Selection rather than a full sort.
+/// The median; for an even count, the mean of the two middle values.
+/// Selection rather than a full sort.
 fn median_in_place(xs: &mut [f32]) -> f32 {
     let len = xs.len();
     let mid = len / 2;
@@ -23,7 +24,11 @@ fn median_in_place(xs: &mut [f32]) -> f32 {
 /// Subtract 2π * median(round(wrapped[mask & finite] / 2π)) from every
 /// voxel: the `correctglobal` branch of `unwrap!` in ROMEO.jl
 /// src/unwrapping.jl.
-fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
+///
+/// A median halfway between two integers is rounded down, which ROMEO.jl does
+/// not do: half a turn would shift the volume by π. Always rounding the same way,
+/// not towards zero, gives volumes that are whole turns apart the same result.
+pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     let mut rounded: Vec<f32> = wrapped
         .iter()
         .enumerate()
@@ -33,7 +38,7 @@ fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     if rounded.is_empty() {
         return;
     }
-    let shift = TAU * median_in_place(&mut rounded);
+    let shift = TAU * median_in_place(&mut rounded).floor();
     for w in wrapped.iter_mut() {
         *w -= shift;
     }
@@ -47,7 +52,6 @@ pub struct Unwrap3dOptions<'a> {
     /// Apply the global 2π shift after growing.
     pub correct_global: bool,
     pub maxseeds: i64,
-    pub wrap_addition: f32,
     /// Second echo and the echo times (of the volume, then `phase2`). Feeds
     /// the phase-gradient-coherence weight and the multi-echo seed
     /// correction; only the 4D path sets it.
@@ -58,6 +62,7 @@ pub struct Unwrap3dOptions<'a> {
 /// `unwrap!(::AbstractArray{T,3}; ...)` in ROMEO.jl src/unwrapping.jl with
 /// the `:romeo` weights.
 pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Result<()> {
+    check_item_count(3 * dims.len())?;
     let inputs = WeightInputs {
         mag: opts.mag,
         phase2: opts.phase2.map(|(p2, te1, te2)| (p2, [te1, te2])),
@@ -78,13 +83,12 @@ pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Resu
         strides: [1, dims.nx, dims.nx * dims.ny],
         weights: &weights,
         visited: &mut visited,
-        wrap_addition: opts.wrap_addition,
         phase2: opts.phase2,
     }
     .run(opts.maxseeds);
 
     if opts.correct_global {
-        apply_correct_global(wrapped, opts.mask);
+        correct_global(wrapped, opts.mask);
     }
     Ok(())
 }
@@ -122,7 +126,6 @@ pub fn unwrap_4d(
             mask,
             correct_global,
             maxseeds,
-            wrap_addition: 0.0,
             phase2: Some((&rest[..vol], tes[0], tes[1])),
         };
         unwrap_3d(first, dims, opts)?;

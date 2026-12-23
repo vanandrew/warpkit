@@ -304,7 +304,6 @@ pub fn romeo_unwrap3d<'py>(
                 mask: mask_data,
                 correct_global,
                 maxseeds,
-                wrap_addition: 0.0,
                 phase2: None,
             },
         )
@@ -503,5 +502,53 @@ pub fn romeo_unwrap_echoes<'py>(
     let tes_data = data(&tes)?;
     let vol = shape[0] * shape[1] * shape[2];
     py.detach(|| romeo::unwrap_later_echoes(&mut out, vol, tes_data, start));
+    to_farray(py, out, &shape)
+}
+
+/// Remove the global 2π offset from unwrapped phase.
+///
+/// This is the last step of :func:`romeo_unwrap3d` with `correct_global` on its
+/// own: the median multiple of 2π over the (masked) volume is subtracted from
+/// every voxel, so the result is centered near 0.
+///
+/// Parameters
+/// ----------
+/// phase : array_like of float32, shape (nx, ny, nz)
+///     Unwrapped phase in radians.
+/// mask : array_like of bool, shape (nx, ny, nz), optional
+///     Voxels the median is taken over. Pass an empty array to use every voxel.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float32, shape (nx, ny, nz)
+///     Phase in radians, shifted by a whole number of turns.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `phase` is not 3D, or if a non-empty `mask` does not match `phase`.
+///
+/// See Also
+/// --------
+/// romeo_unwrap3d : Unwraps a volume, then runs this step.
+#[pyfunction]
+#[pyo3(signature = (phase, mask=None))]
+pub fn romeo_correct_global<'py>(
+    py: Python<'py>,
+    phase: &Bound<'py, PyAny>,
+    mask: Option<&Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let phase = as_farray::<f32>(phase)?;
+    if phase.ndim() != 3 {
+        return Err(value_error("romeo_correct_global: phase must be 3D"));
+    }
+    let shape = phase.shape().to_vec();
+    let mask = optional_farray::<bool>(mask)?;
+    if mask.as_ref().is_some_and(|m| m.shape() != shape.as_slice()) {
+        return Err(value_error("romeo_correct_global: mask shape mismatch"));
+    }
+    let mut out = data(&phase)?.to_vec();
+    let mask_data = mask.as_ref().map(data).transpose()?;
+    py.detach(|| romeo::correct_global(&mut out, mask_data));
     to_farray(py, out, &shape)
 }

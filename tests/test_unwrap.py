@@ -480,9 +480,14 @@ def test_branch_flip_frame_is_a_genuine_tie(branch_flip_data):
     This is the evidence for keeping the tiebreaker, so pin it.
     """
     args = _branch_flip_frame(branch_flip_data, 1)
-    te0, te1 = args[5], args[6]
+    diff, phase0, phase1, mag0, _, te0, te1, mask, score_mask = args
     step = _branch_intercept_step(te0, te1)
-    scores = {n: _phase_offset._evaluate_branch(n, *args)[0] for n in (-1, 0, 1)}
+    scores = {
+        n: _phase_offset._evaluate_branch(
+            n, diff, phase0, phase1, mag0, te0, te1, mask, score_mask
+        )[0]
+        for n in (-1, 0, 1)
+    }
     cutoff = min(max(scores.values()), step) / 2
     fits = sorted(n for n, s in scores.items() if s < cutoff)
     assert fits == [0, 1], f"expected a 0/+1 tie, got {fits} from {scores}"
@@ -500,11 +505,9 @@ def test_romeo_unwrap3d_rejects_unknown_weight_preset():
 
 
 @pytest.mark.parametrize("index", [0, 1])
-def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
-    """_mcpc_3d_s returns the selected branch's phase offset and, as that
-    branch's unwrap, exactly what romeo_unwrap4d gives on the first two echoes
-    with the offset removed."""
-    from warpkit._core import romeo_unwrap4d
+def test_mcpc_3d_s_returns_the_selected_branch(branch_flip_data, index):
+    """_mcpc_3d_s returns the selected branch's phase offset and its unwrap of
+    the first two echoes with the offset removed."""
     from warpkit._phase_offset import _mcpc_3d_s
 
     _, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask = _branch_flip_frame(
@@ -515,16 +518,34 @@ def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
     expected_offset = wrap_phase(phase0 - ((te0 * unwrapped_diff) / (te1 - te0)))
     assert offset.tobytes() == expected_offset.tobytes()
 
+    # whole turns away from the wrapped phase
+    phases = np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
+    assert pair.shape == phases.shape
+    assert np.abs(wrap_phase(pair - phases)).max() < 1e-5
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("n_wraps", [-1, 1])
+def test_branches_share_one_spatial_unwrap(branch_flip_data, index, n_wraps):
+    """Deriving a branch's first echo from branch 0 gives what unwrapping it
+    spatially does."""
+    from warpkit._core import romeo_unwrap4d
+
+    diff, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask = _branch_flip_frame(
+        branch_flip_data, index
+    )
+    _, offset, _, pair = _phase_offset._evaluate_branch(
+        n_wraps, diff, phase0, phase1, mag0, te0, te1, mask, score_mask
+    )
     phases = np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
     expected = romeo_unwrap4d(
-        phase=phases.astype(np.float32),
+        phase=wrap_phase(phases),
         tes=np.array([te0, te1], dtype=np.float32),
         weights="romeo",
         mag=np.stack([mag0, mag1], axis=-1),
         mask=mask,
     )
-    assert pair.shape == expected.shape
-    assert pair.tobytes(order="A") == expected.tobytes(order="A")
+    np.testing.assert_allclose(pair[mask, 0], expected[mask, 0], atol=1e-4)
 
 
 def test_unwrap_phases_echo_order_does_not_change_results(test_data):

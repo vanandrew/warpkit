@@ -187,12 +187,9 @@ def unwrap_phase(
     # remove phase offset from data
     phase_data -= phase_offset[..., np.newaxis]
 
-    # unwrap the phase data. romeo_unwrap4d unwraps echo 0 spatially (with
-    # echo 1 in the weights) and then each later echo voxel by voxel against
-    # the one before. Its first two echoes depend only on the first two
-    # offset-corrected echoes, the mask and mag echo 0, which is the dual-echo
-    # unwrap branch selection already ran for the selected branch: take it and
-    # unwrap only the remaining echoes
+    # unwrap the phase data. Branch selection already unwrapped the first two
+    # offset-corrected echoes: the first spatially, the second voxel by voxel
+    # against it. Unwrap the remaining echoes, each against the one before
     unwrapped = np.array(phase_data, dtype=np.float32, order="F")
     unwrapped[..., :2] = unwrapped_pair
     unwrapped = romeo_unwrap_echoes(unwrapped, tes, start_echo=2)

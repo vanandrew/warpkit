@@ -21,9 +21,17 @@ The port deliberately omits anything warpkit doesn't exercise:
 - `temporal_uncertain_unwrapping`
 - flags 5–6 (`magweight`, `magweight2`)
 
-A couple of small behavior choices worth knowing:
+Behavior choices worth knowing, including where results differ from ROMEO.jl:
 
 - `phase_linearity_triplet` adopts the post-v1.0.0 ROMEO master NaN guard
   (triplet collapses to `0.5` rather than propagating NaN).
 - The bucket priority queue matches Julia's LIFO-within-bin dequeue order so
   tie-breaking across voxels is deterministic.
+- `correct_global` always shifts by whole turns: it rounds the median number of
+  turns down when that falls between two integers. ROMEO.jl shifts by half a turn
+  there.
+- An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
+  leave the mask in the positive direction of an axis.
+- Phase linearity uses the voxels beyond an edge along its own axis only.
+  At the x and y borders, ROMEO.jl takes them from the neighbouring row or
+  slice, on the opposite side of the volume.
