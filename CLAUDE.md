@@ -18,7 +18,8 @@ imaging/linear-algebra crate for them. The Rust crate's only dependencies are
 The ROMEO and warp modules are step-for-step ports of the earlier C++
 implementation (`include/` before the Rust switch). Built without FMA contraction
 (`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
-outputs for the warp kernels. ROMEO differs from it, and from ROMEO.jl, only in
+outputs for the warp kernels, apart from Lanczos resampling and the inversion of
+displacement maps, which agree with it to rounding. ROMEO differs from it, and from ROMEO.jl, only in
 the ways `src/romeo/README.md` lists; add to that list if you change its
 results. Rust never fuses multiply-adds by itself, so keep arithmetic in the
 order it is written: do not reach for `mul_add` or reassociate sums in the
@@ -127,7 +128,16 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   handling), so outputs match the old ITK build bit for bit on axis-aligned
   grids and to ~1e-13 on oblique ones (ITK inverted the index-to-physical
   matrix with an SVD; we use the exact adjugate). Keep that structure when
-  editing them: `tests/test_itk_reference.py` checks them against outputs
+  editing them. Two are arranged for speed instead and match to rounding
+  (~1e-14 of the image's largest value, ~1e-13 mm): `interpolate_lanczos` sums
+  one axis at a time with weights from three sines and cosines, and
+  `invert_along_axis` inverts a map line by line when it moves points along one
+  voxel axis, as MEDIC's always do. Any other map goes through `invert_field`,
+  and a test holds the two inversions together. A field that folds over itself
+  has no inverse: there the iteration magnifies rounding errors, so compare
+  inversions on smooth fields. `resample` returns undisplaced voxels as they
+  are when input and output share a grid.
+  `tests/test_itk_reference.py` checks them against outputs
   recorded from the ITK build (`tests/data/itk_reference/`, made by
   `scripts/generate-itk-reference.py`, which only runs on the old build).
   `src/geometry.rs` has the 3x3 matrix and grid helpers; `src/parallel.rs`

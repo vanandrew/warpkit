@@ -6,9 +6,10 @@
 //! WarpImageFilter with a Lanczos WindowedSincInterpolateImageFunction,
 //! DisplacementFieldJacobianDeterminantFilter, HausdorffDistanceImageFilter).
 //! Each follows the corresponding ITK algorithm step for step, including its
-//! boundary handling, except that the Lanczos interpolation sums the same terms
-//! in another order. All are checked against outputs recorded from the ITK build
-//! (tests/test_itk_reference.py).
+//! boundary handling, with two exceptions that change the rounding: the Lanczos
+//! interpolation sums the same terms in another order, and a displacement map
+//! along one voxel axis is inverted line by line. All are checked against outputs
+//! recorded from the ITK build (tests/test_itk_reference.py).
 //!
 //! Conventions: every image is a Fortran-ordered buffer whose first three
 //! axes are voxel indices (i, j, k); a vector field has a trailing axis of 3
@@ -217,13 +218,84 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
+/// When an inversion stops: after `iterations` steps, or once the largest
+/// voxel-scaled residual is <= 0.1 or the mean is <= 0.001.
+struct Convergence {
+    iterations: i64,
+    verbose: bool,
+    /// steps begun so far
+    iteration: i64,
+    max_error: f64,
+    mean_error: f64,
+}
+
+impl Convergence {
+    const MAX_ERROR_TOLERANCE: f64 = 0.1;
+    const MEAN_ERROR_TOLERANCE: f64 = 0.001;
+
+    fn new(iterations: i64, verbose: bool) -> Self {
+        if verbose {
+            println!("Maximum number of iterations: {iterations}");
+            println!(
+                "Max error tolerance threshold: {}",
+                fmt_g(Self::MAX_ERROR_TOLERANCE)
+            );
+            println!(
+                "Mean error tolerance threshold: {}",
+                fmt_g(Self::MEAN_ERROR_TOLERANCE)
+            );
+        }
+        Convergence {
+            iterations,
+            verbose,
+            iteration: 0,
+            max_error: f64::MAX,
+            mean_error: f64::MAX,
+        }
+    }
+
+    /// Whether to take another step. A NaN mean ends the inversion.
+    fn begin_step(&mut self) -> bool {
+        let continuing = self.iteration < self.iterations
+            && self.max_error > Self::MAX_ERROR_TOLERANCE
+            && self.mean_error > Self::MEAN_ERROR_TOLERANCE;
+        if continuing {
+            if self.verbose {
+                println!(
+                    "Iteration {}: mean error norm = {}, max error norm = {}",
+                    self.iteration,
+                    fmt_g(self.mean_error),
+                    fmt_g(self.max_error)
+                );
+            }
+            self.iteration += 1;
+        }
+        continuing
+    }
+
+    /// Record the residual of the current estimate, given as the sum and the
+    /// largest value in each slab, and return the step's damping factor.
+    fn measured(&mut self, slabs: &[(f64, f64)], num_voxels: usize) -> f64 {
+        self.mean_error = 0.0;
+        self.max_error = 0.0;
+        // in slab order, so the sum does not depend on thread scheduling
+        for &(sum, max) in slabs {
+            self.mean_error += sum;
+            if self.max_error < max {
+                self.max_error = max;
+            }
+        }
+        self.mean_error /= num_voxels as f64;
+        if self.iteration == 1 { 0.75 } else { 0.5 }
+    }
+}
+
 /// Iteratively invert a displacement field (the fixed-point scheme of
 /// itk::InvertDisplacementFieldImageFilter, as modified for warpkit).
 ///
 /// Each iteration composes the field with the current inverse estimate and
 /// steps the estimate against the residual, damped by epsilon and capped at
-/// epsilon times the largest residual. Stops after `iterations` steps or once
-/// the largest voxel-scaled residual is <= 0.1 or the mean is <= 0.001. The
+/// epsilon times the largest residual, until [`Convergence`] stops it. The
 /// inverse is pinned to zero on the outer face of the grid.
 ///
 /// `field` is the forward field and `inverse` the output, both
@@ -235,9 +307,6 @@ pub fn invert_field(
     verbose: bool,
     inverse: &mut [f64],
 ) {
-    const MAX_ERROR_TOLERANCE: f64 = 0.1;
-    const MEAN_ERROR_TOLERANCE: f64 = 0.001;
-
     let n = grid.num_voxels();
     inverse.fill(0.0);
     if n == 0 {
@@ -253,46 +322,13 @@ pub fn invert_field(
 
     let forward = VectorField { data: field, grid };
 
-    let mut max_error = f64::MAX;
-    let mut mean_error = f64::MAX;
-    let mut iteration: i64 = 0;
-
-    if verbose {
-        println!("Maximum number of iterations: {iterations}");
-        println!(
-            "Max error tolerance threshold: {}",
-            fmt_g(MAX_ERROR_TOLERANCE)
-        );
-        println!(
-            "Mean error tolerance threshold: {}",
-            fmt_g(MEAN_ERROR_TOLERANCE)
-        );
-    }
-
-    // Per-slab partial sums, combined in slab order so the result does not
-    // depend on thread scheduling.
-    let num_slabs = (grid.size[2] as usize).max(1);
-    let mut slab_sum = vec![0.0; num_slabs];
-    let mut slab_max = vec![0.0; num_slabs];
+    let num_slabs = grid.size[2] as usize;
     let slab_size = n / num_slabs;
+    // sum and largest value of the residual norm in each slab
+    let mut slabs = vec![(0.0, 0.0); num_slabs];
 
-    loop {
-        let continuing = iteration < iterations
-            && max_error > MAX_ERROR_TOLERANCE
-            && mean_error > MEAN_ERROR_TOLERANCE;
-        iteration += 1;
-        if !continuing {
-            break;
-        }
-        if verbose {
-            println!(
-                "Iteration {}: mean error norm = {}, max error norm = {}",
-                iteration - 1,
-                fmt_g(mean_error),
-                fmt_g(max_error)
-            );
-        }
-
+    let mut convergence = Convergence::new(iterations, verbose);
+    while convergence.begin_step() {
         // residual of the current estimate: composed = estimate o forward
         let estimate = VectorField {
             data: inverse,
@@ -304,8 +340,7 @@ pub fn invert_field(
         {
             let composed = SharedMut::new(&mut composed);
             let scaled_norm = SharedMut::new(&mut scaled_norm);
-            let slab_sum = SharedMut::new(&mut slab_sum);
-            let slab_max = SharedMut::new(&mut slab_max);
+            let slabs = SharedMut::new(&mut slabs);
             parallel_for(num_slabs, |begin, end| {
                 for s in begin..end {
                     let mut local_sum = 0.0;
@@ -328,24 +363,12 @@ pub fn invert_field(
                             unsafe { composed.set(v + d * n, -composed.get(v + d * n)) };
                         }
                     }
-                    unsafe {
-                        slab_sum.set(s, local_sum);
-                        slab_max.set(s, local_max);
-                    }
+                    unsafe { slabs.set(s, (local_sum, local_max)) };
                 }
             });
         }
-        mean_error = 0.0;
-        max_error = 0.0;
-        for s in 0..num_slabs {
-            mean_error += slab_sum[s];
-            if max_error < slab_max[s] {
-                max_error = slab_max[s];
-            }
-        }
-        mean_error /= n as f64;
-
-        let epsilon = if iteration == 1 { 0.75 } else { 0.5 };
+        let epsilon = convergence.measured(&slabs, n);
+        let max_error = convergence.max_error;
 
         // step the estimate
         let composed = &composed;
@@ -374,6 +397,133 @@ pub fn invert_field(
             }
         });
     }
+}
+
+/// The voxel axis that a displacement along physical axis `axis` moves points
+/// along, and the voxels it moves them by per mm. None if it moves them along
+/// more than one.
+fn voxel_axis_of(grid: &Grid, axis: usize) -> Option<(usize, f64)> {
+    let mut moved = (0..3)
+        .map(|d| (d, grid.physical_to_index[d][axis]))
+        .filter(|&(_, voxels_per_mm)| voxels_per_mm != 0.0);
+    match (moved.next(), moved.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// [`invert_field`] for a field with one nonzero component, `map`, which moves
+/// points along voxel axis `along` by `voxels_per_mm`. Returns that component of
+/// the inverse.
+///
+/// The other components stay zero throughout, so each line of voxels is
+/// interpolated on its own, between two neighbours. `inverse_spacing` scales the
+/// residual, as it does in `invert_field`.
+fn invert_along_axis(
+    map: &[f64],
+    grid: &Grid,
+    (along, voxels_per_mm): (usize, f64),
+    inverse_spacing: f64,
+    iterations: i64,
+    verbose: bool,
+) -> Vec<f64> {
+    let n = grid.num_voxels();
+    let mut inverse = vec![0.0; n];
+    if n == 0 {
+        return inverse;
+    }
+    let [nx, ny, nz] = grid.size.map(|s| s as usize);
+    let slab_size = nx * ny;
+    let stride = [1, nx, slab_size][along];
+    let last = grid.size[along] - 1;
+    let end = last as f64 + 0.5;
+    // position along the axis of the first voxel in row (j, k), and its change
+    // from one voxel of the row to the next
+    let row_position = |j: usize, k: usize| match along {
+        0 => (0, 1),
+        1 => (j, 0),
+        _ => (k, 0),
+    };
+
+    let mut residual = vec![0.0; n];
+    let mut slabs = vec![(0.0, 0.0); nz];
+    let mut convergence = Convergence::new(iterations, verbose);
+    while convergence.begin_step() {
+        // residual(x) = w(x) + map(x + w(x)), for the current estimate w, with
+        // map taken as zero where x + w(x) leaves the grid
+        {
+            let inverse = &inverse;
+            let residual = SharedMut::new(&mut residual);
+            let slabs = SharedMut::new(&mut slabs);
+            parallel_for(nz, |begin, stop| {
+                for k in begin..stop {
+                    // SAFETY: slab k belongs to this chunk only.
+                    let residual = unsafe { residual.slice_mut(k * slab_size, slab_size) };
+                    let mut sum = 0.0;
+                    let mut max = 0.0;
+                    for j in 0..ny {
+                        let (start, change) = row_position(j, k);
+                        let row = nx * (j + ny * k);
+                        let warps = &inverse[row..row + nx];
+                        let residuals = &mut residual[nx * j..nx * (j + 1)];
+                        for (i, (&warp, residual)) in warps.iter().zip(residuals).enumerate() {
+                            let position = start + change * i;
+                            let target = position as f64 + warp * voxels_per_mm;
+                            let mut moved = warp;
+                            if target >= -0.5 && target < end {
+                                let base = target.floor();
+                                let distance = target - base;
+                                let base = base as isize;
+                                let line = row + i - position * stride;
+                                let lower = map[line + base.max(0) as usize * stride];
+                                // keeps a NaN out of points it has no weight at
+                                moved += if distance == 0.0 {
+                                    lower
+                                } else {
+                                    let upper = map[line + (base + 1).min(last) as usize * stride];
+                                    (1.0 - distance) * lower + distance * upper
+                                };
+                            }
+                            let norm = (moved * inverse_spacing).abs();
+                            sum += norm;
+                            if max < norm {
+                                max = norm;
+                            }
+                            *residual = moved;
+                        }
+                    }
+                    // SAFETY: as above.
+                    unsafe { slabs.set(k, (sum, max)) };
+                }
+            });
+        }
+        let epsilon = convergence.measured(&slabs, n);
+        let largest = epsilon * convergence.max_error;
+
+        // step the estimate, which stays zero on the outer face of the grid
+        let residual = &residual;
+        let inverse = SharedMut::new(&mut inverse);
+        parallel_for(nz, |begin, stop| {
+            for k in begin.max(1)..stop.min(nz - 1) {
+                let slab = k * slab_size;
+                // SAFETY: slab k belongs to this chunk only.
+                let inverse = unsafe { inverse.slice_mut(slab, slab_size) };
+                let residual = &residual[slab..slab + slab_size];
+                for j in 1..ny - 1 {
+                    let row = nx * j + 1..(nx * (j + 1) - 1).max(nx * j + 1);
+                    for (warp, r) in inverse[row.clone()].iter_mut().zip(&residual[row]) {
+                        let mut update = -r;
+                        let norm = (update * inverse_spacing).abs();
+                        if norm > largest {
+                            update *= largest / norm;
+                        }
+                        *warp += update * epsilon;
+                    }
+                }
+            }
+        });
+    }
+    inverse
 }
 
 /// How [`resample`] interpolates the image. Displacement fields are always
@@ -798,6 +948,10 @@ pub fn invert_displacement_map(
     iterations: i64,
     verbose: bool,
 ) -> Vec<f64> {
+    if let Some(moved) = voxel_axis_of(grid, axis) {
+        let inverse_spacing = 1.0 / grid.spacing[axis];
+        return invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
+    }
     let n = grid.num_voxels();
     let mut field = vec![0.0; 3 * n];
     field[axis * n..(axis + 1) * n].copy_from_slice(map);

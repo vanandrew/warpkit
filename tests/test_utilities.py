@@ -302,6 +302,67 @@ def test_kernels_accept_misaligned_arrays():
     )
 
 
+_TILT = np.array([[0.8, -0.6, 0.0], [0.6, 0.8, 0.0], [0.0, 0.0, 1.0]])
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize(
+    "direction",
+    [
+        np.eye(3),
+        np.diag([-1.0, -1.0, 1.0]),
+        np.array([[0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        _TILT,
+    ],
+    ids=["identity", "flipped", "permuted", "tilted"],
+)
+@pytest.mark.parametrize("shape", [(13, 11, 9), (9, 12, 3), (7, 1, 8), (2, 8, 9)])
+@pytest.mark.parametrize("kind", ["noise", "smooth"])
+def test_map_inversion_matches_field_inversion(axis, direction, shape, kind):
+    """A displacement map is inverted as the field with that one component is,
+    also where points leave the grid.
+
+    Noise folds over itself, so it has no inverse and rounding errors grow with
+    every step: it is compared after a few. The smooth map converges."""
+    from warpkit import invert_displacement_field, invert_displacement_map
+
+    rng = np.random.default_rng(3)
+    geometry = (np.array([3.0, -7.0, 11.0]), direction, np.array([2.0, 1.5, 3.0]))
+    if kind == "noise":
+        dmap = rng.normal(0.0, 6.0, shape)
+        dmap[:, :, : shape[2] // 3] = 0.0
+        steps = (0, 1, 2)
+    else:
+        i, j, k = np.indices(shape)
+        dmap = 4.0 + np.sin(0.4 * i) * np.cos(0.3 * j) * np.cos(0.35 * k)
+        steps = (5, 50)
+    field = np.zeros((*shape, 3))
+    field[..., axis] = dmap
+    for iterations in steps:
+        inverse = invert_displacement_map(
+            dmap, *geometry, axis=axis, iterations=iterations
+        )
+        expected = invert_displacement_field(field, *geometry, iterations=iterations)
+        np.testing.assert_allclose(inverse, expected[..., axis], rtol=0, atol=1e-10)
+        if iterations and min(shape) > 2:
+            assert np.abs(inverse).max() > 1.0
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_map_inversion_treats_non_finite_values_as_field_inversion(bad):
+    from warpkit import invert_displacement_field, invert_displacement_map
+
+    geometry = (np.zeros(3), np.eye(3), np.ones(3))
+    dmap = np.random.default_rng(4).normal(0.0, 0.5, (9, 8, 7))
+    dmap[4, 4, 3] = bad
+    field = np.zeros((*dmap.shape, 3))
+    field[..., 1] = dmap
+    with np.errstate(invalid="ignore"):
+        inverse = invert_displacement_map(dmap, *geometry, axis=1)
+        expected = invert_displacement_field(field, *geometry)[..., 1]
+    np.testing.assert_allclose(inverse, expected, rtol=0, atol=1e-10)
+
+
 def test_cpp_inverters_leave_input_unchanged():
     """The Rust inverters return a new array instead of writing into the input."""
     from warpkit import invert_displacement_field as invert_field_cpp
