@@ -7,6 +7,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit.concurrency import cpu_limit
 from warpkit.debug import DebugOptions
 from warpkit.scripts.compute_jacobian import compute_jacobian
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
@@ -57,11 +58,11 @@ jacobian = partial(compute_jacobian, from_type="map", axis="j")
 
 @pytest.mark.parametrize(
     ("command", "volumes"),
-    [(to_hz, 0), (jacobian, 0), (to_ants, 3), (to_fsl, 3), (invert, 3)],
+    [(to_hz, 0), (jacobian, 0), (to_ants, 3), (to_fsl, 3), (invert, 2)],
     ids=["fieldmap", "jacobian", "map-to-field", "field-to-field", "invert"],
 )
 def test_memory_per_frame(tmp_path, command, volumes):
-    """In float32 volumes. These used to be 8, 4, 16, 21 and 6."""
+    """In float32 volumes, on one CPU: more would hold more frames at a time."""
     peaks, counts = [], (5, 25)
     for n_frames in counts:
         data = _maps(n_frames)
@@ -71,7 +72,8 @@ def test_memory_per_frame(tmp_path, command, volumes):
         del data
         tracemalloc.start()
         try:
-            command(input=[path], output=[tmp_path / "out.nii"])
+            with cpu_limit(1):
+                command(input=[path], output=[tmp_path / "out.nii"])
             peaks.append(tracemalloc.get_traced_memory()[1])
         finally:
             tracemalloc.stop()
