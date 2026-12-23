@@ -26,7 +26,7 @@ from typing import cast
 
 import nibabel as nib
 
-from warpkit.utilities import _validate_acquisition
+from warpkit._fieldmaps import _validate_acquisition
 
 
 def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:

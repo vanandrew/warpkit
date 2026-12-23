@@ -16,12 +16,16 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_phases
 from warpkit.utilities import setup_logging
 
 from . import epilog
-from ._cli import add_n_cpus_arg, add_version_arg
+from ._cli import add_debug_args, add_n_cpus_arg, add_version_arg, debug_from_args
 from ._metadata import ensure_images, resolve_acquisition, trim_noise_frames
+
+# the stages of warpkit.debug.DEBUG_STAGES that are part of phase unwrapping
+_STAGES = ("temporal",)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +62,7 @@ def unwrap_phase(
     metadata: Sequence[PathLike[str] | str] | None = None,
     noise_frames: int = 0,
     n_cpus: int = 4,
-    debug: bool = False,
+    debug: bool | DebugOptions = False,
 ) -> UnwrapPhaseResult:
     """Unwrap multi-echo phase with ROMEO and write the results.
 
@@ -89,8 +93,10 @@ def unwrap_phase(
         with more than ``noise_frames`` frames.
     n_cpus : int, default 4
         Number of CPUs to use.
-    debug : bool, default False
-        Skip the temporal-consistency pass and write intermediate files.
+    debug : bool or warpkit.api.DebugOptions, default False
+        Which intermediate images to save, where, and whether to skip the
+        temporal-consistency pass. True saves all of them to the current
+        working directory and skips that pass.
 
     Returns
     -------
@@ -176,7 +182,7 @@ def main():
             "automask. Pair with `wk-compute-fieldmap` to obtain a "
             "native-space B0 field map."
         ),
-        epilog=f"{epilog} 04/24/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument("--magnitude", nargs="+", required=True, help="Magnitude data")
@@ -208,11 +214,7 @@ def main():
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
     add_n_cpus_arg(parser)
-    parser.add_argument(
-        "--debug",
-        action="store_true",
-        help="Skip the temporal consistency pass and dump intermediate files.",
-    )
+    add_debug_args(parser, _STAGES)
 
     args = parser.parse_args()
     setup_logging()
@@ -227,7 +229,7 @@ def main():
             metadata=args.metadata,
             noise_frames=args.noiseframes,
             n_cpus=args.n_cpus,
-            debug=args.debug,
+            debug=debug_from_args(args, _STAGES),
         )
     except ValueError as e:
         parser.error(str(e))

@@ -175,7 +175,7 @@ def main():
             "NIfTIs: native-space field map (Hz), displacement maps (mm) and "
             "undistorted-space field map (Hz)."
         ),
-        epilog=f"{epilog} 04/24/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument(

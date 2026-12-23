@@ -1,0 +1,543 @@
+"""Warp inversion, composition, resampling and measures on NIfTI images.
+
+Each function reorients its images to RAS, hands them to a compiled kernel of
+``warpkit._core`` and returns the result on the original grid.
+"""
+
+import logging
+from collections.abc import Sequence
+from typing import cast
+
+import nibabel as nib
+import numpy as np
+import numpy.typing as npt
+from transforms3d.affines import decompose44
+
+from . import _core
+from ._warp_formats import (
+    _MAP_FIELD_SIGN,
+    AXIS_MAP,
+    _finish_warp,
+    _store_as_float,
+    get_ras_orient_transform,
+)
+from .concurrency import run_executor
+
+# image interpolation modes of resample_image, also the CLI ``choices=`` list
+INTERPOLATIONS = ("nearest", "linear", "cubic", "lanczos")
+
+
+def invert_displacement_maps(
+    displacement_maps: nib.Nifti1Image,
+    axis: str = "y",
+    verbose: bool = False,
+    ignore_rotation: bool = False,
+    n_cpus: int = 1,
+) -> nib.Nifti1Image:
+    """Invert a series of 1-channel displacement maps frame by frame.
+
+    Each frame is inverted iteratively. The volume is padded by one
+    voxel on every side during inversion and cropped back afterwards. Progress
+    is logged at INFO level.
+
+    Parameters
+    ----------
+    displacement_maps : nibabel.Nifti1Image
+        4D displacement maps in mm along the voxel axis ``axis``, shape
+        ``(X, Y, Z, frames)``.
+    axis : str, default "y"
+        Voxel axis the displacement maps are along, one of the keys of
+        ``AXIS_MAP``. Only the axis is used; a trailing ``"-"`` has no effect.
+    verbose : bool, default False
+        If True, print per-iteration output from the inverter.
+    ignore_rotation : bool, default False
+        If True, invert in voxel (data) space by passing an identity rotation
+        to the inverter instead of the rotation from the affine. Use this for
+        maps defined along a voxel axis of an oblique acquisition, so the
+        inversion is done in the grid frame the maps are defined in.
+    n_cpus : int, default 1
+        Number of frames to invert at once, each on its own thread. The result
+        does not depend on it.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Inverted displacement maps in mm along ``axis``, float32, on the same
+        grid as ``displacement_maps``.
+
+    Raises
+    ------
+    ValueError
+        If ``displacement_maps`` is not 4D.
+    """
+    if displacement_maps.ndim != 4:
+        raise ValueError(
+            "displacement_maps must be 4D (X, Y, Z, frames); got shape "
+            f"{tuple(displacement_maps.shape)}. Add a trailing frame axis of "
+            "length 1 to invert a single 3D map."
+        )
+    # get the axis (in the native data grid) this displacement map is along
+    axis_code = AXIS_MAP[axis]
+
+    # we convert the data to RAS, for passing to the Rust inverter
+    # but then return to original coordinate system after
+    to_canonical, from_canonical = get_ras_orient_transform(displacement_maps)
+
+    # get to RAS orientation
+    displacement_maps_ras = displacement_maps.as_reoriented(to_canonical)
+
+    # as_reoriented moves the grid to RAS but carries neither the PE axis index
+    # nor the sign of the (scalar, data-space) displacement values with it.
+    # Reconstruct both here, in RAS.
+    # to_canonical[q] = (n, f) means native axis q maps to RAS axis n with flip f:
+    #   * ras_axis_code  - the RAS axis the native PE axis (axis_code) maps to.
+    #   * reorient_sign  - if that mapping flipped the axis (f == -1), "+axis"
+    #     now points the other way, so the values need negating to stay in the
+    #     +RAS-axis convention.
+    #   * map_field_sign - the content-shift -> sampling-offset sign
+    #     (_MAP_FIELD_SIGN), the same on every axis: the Rust inverter works on
+    #     sampling-offset fields.
+    to_canonical_arr = np.asarray(to_canonical)
+    ras_axis_code = int(to_canonical_arr[axis_code, 0])
+    reorient_sign = float(to_canonical_arr[axis_code, 1])
+    map_field_sign = _MAP_FIELD_SIGN
+    sign = reorient_sign * map_field_sign
+
+    # get data
+    data = displacement_maps_ras.dataobj
+
+    # split affine into components
+    translations, rotations, zooms, _ = decompose44(displacement_maps_ras.affine)
+
+    # invert in data space: drop the affine's rotation so the inverter works in the
+    # voxel grid frame the map is composed along, not the physical orientation
+    if ignore_rotation:
+        rotations = np.eye(3)
+
+    # invert maps
+    new_data = np.zeros(data.shape, dtype=np.float32)
+    logging.info("Inverting displacement maps...")
+
+    def frames():
+        for i_vol in range(data.shape[-1]):
+            # convert the values to the sampling-offset, +RAS-axis convention
+            # the inverter expects, and pad to avoid edge effects of the inverse
+            yield (np.pad(data[..., i_vol] * sign, pad_width=1),)
+
+    def invert_frame(mod_data):
+        # the Rust inverter releases the GIL, so frames run in parallel threads
+        return _core.invert_displacement_map(
+            mod_data,
+            translations,
+            rotations,
+            zooms,
+            axis=ras_axis_code,
+            verbose=verbose,
+        )
+
+    def store_frame(i_vol, inverted):
+        logging.info(f"Inverted frame: {i_vol}")
+        # crop the padding and convert back to the native data-space convention
+        new_data[..., i_vol] = (
+            inverted[
+                1 : data.shape[0] + 1, 1 : data.shape[1] + 1, 1 : data.shape[2] + 1
+            ]
+            * sign
+        )
+
+    run_executor(
+        ncpus=n_cpus,
+        fn=invert_frame,
+        iterator=frames(),
+        post_fn=store_frame,
+    )
+
+    # make new image in original orientation
+    inv_displacement_maps = nib.Nifti1Image(
+        new_data, displacement_maps_ras.affine, displacement_maps_ras.header
+    ).as_reoriented(from_canonical)
+
+    # return inverted maps
+    return cast(nib.Nifti1Image, inv_displacement_maps)
+
+
+def invert_displacement_field(
+    displacement_field: nib.Nifti1Image,
+    verbose: bool = False,
+    ignore_rotation: bool = False,
+) -> nib.Nifti1Image:
+    """Invert a 3-channel displacement field.
+
+    The field is inverted iteratively. The spatial axes are padded by
+    one voxel on every side during inversion and cropped back afterwards.
+
+    Parameters
+    ----------
+    displacement_field : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape
+        ``(X, Y, Z, 3)``.
+    verbose : bool, default False
+        If True, print per-iteration output from the inverter.
+    ignore_rotation : bool, default False
+        If True, invert in voxel (data) space by passing an identity rotation
+        to the inverter instead of the rotation from the affine.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Inverted displacement field in mm, shape ``(X, Y, Z, 3)``, on the same
+        grid as ``displacement_field``.
+
+    See Also
+    --------
+    invert_displacement_maps : Inversion of 1-channel displacement maps.
+    """
+    # we convert the data to RAS, for passing to the Rust inverter
+    # but then return to original coordinate system after
+    to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
+
+    # get to RAS orientation
+    displacement_field_ras = displacement_field.as_reoriented(to_canonical)
+
+    # get data
+    data = displacement_field_ras.get_fdata()
+
+    # split affine into components
+    translations, rotations, zooms, _ = decompose44(displacement_field_ras.affine)
+
+    # invert in data space: drop the affine's rotation so the inverter works in the
+    # voxel grid frame rather than the physical orientation
+    if ignore_rotation:
+        rotations = np.eye(3)
+
+    # Pad spatial dims only — leaving the 3-channel axis at size 3 — so we
+    # can avoid edge effects of the inverse without inflating the channel
+    # count. (Earlier versions padded all 4 axes which produced a 5-channel
+    # output.)
+    mod_data = np.pad(data, ((1, 1), (1, 1), (1, 1), (0, 0)))
+
+    # invert displacement field
+    new_data = _core.invert_displacement_field(
+        mod_data, translations, rotations, zooms, verbose=verbose
+    )[1 : data.shape[0] + 1, 1 : data.shape[1] + 1, 1 : data.shape[2] + 1, :]
+
+    # make new image
+    inv_displacement_field = nib.Nifti1Image(
+        new_data, displacement_field_ras.affine, displacement_field_ras.header
+    ).as_reoriented(from_canonical)
+
+    # return inverted maps
+    return cast(nib.Nifti1Image, inv_displacement_field)
+
+
+def _kernel_field(
+    transform: nib.Nifti1Image,
+) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray, npt.NDArray]:
+    """An ITK-format field as the kernels take it, in RAS orientation.
+
+    Parameters
+    ----------
+    transform : nibabel.Nifti1Image
+        Displacement field, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
+
+    Returns
+    -------
+    tuple of numpy.ndarray
+        The vectors, then the origin, directions and spacing of their grid.
+
+    Raises
+    ------
+    ValueError
+        If the last axis of ``transform`` does not have size 3.
+    """
+    to_canonical, _ = get_ras_orient_transform(transform)
+    transform_ras = transform.as_reoriented(to_canonical)
+    data = transform_ras.get_fdata()
+
+    # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
+    # squeeze would also drop a spatial axis of size 1 (a single-slice image)
+    if data.ndim == 5 and data.shape[3] == 1:
+        data = data[..., 0, :]
+
+    # check the last dimension for size 3
+    if data.shape[-1] != 3:
+        raise ValueError("Transform data must have size 3 in last axis")
+
+    origin, rotations, zooms, _ = decompose44(transform_ras.affine)
+    return data, origin, rotations, zooms
+
+
+def compose_transforms(
+    reference_image: nib.Nifti1Image,
+    transforms: Sequence[npt.NDArray | nib.Nifti1Image],
+) -> nib.Nifti1Image:
+    """Combine a chain of transforms into one displacement field.
+
+    Resampling an image once through the result is the same as resampling it
+    through each transform in turn, without the blurring of repeated
+    interpolation.
+
+    Parameters
+    ----------
+    reference_image : nibabel.Nifti1Image
+        Image that defines the output grid. Its data is not used.
+    transforms : sequence of numpy.ndarray or nibabel.Nifti1Image
+        The transforms, **output side first**: the first is applied to the points
+        of ``reference_image``. Each takes a point to the point it samples, and is
+        either a 4x4 matrix in RAS scanner millimetres or a displacement field in
+        the ITK convention. A field is interpolated linearly, and holds the value
+        at its nearest edge for points outside it.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``, on
+        the grid of ``reference_image``. Give it to :func:`resample_image`.
+
+    Raises
+    ------
+    ValueError
+        If a matrix is not 4x4 with a last row of ``0 0 0 1``, or a field does not
+        have three components.
+
+    See Also
+    --------
+    warpkit.transforms.read_affines : Read affines written by other tools. It
+        returns LPS matrices.
+    """
+    to_canonical, from_canonical = get_ras_orient_transform(reference_image)
+    # only the grid matters, so do not reorient (and read) the data
+    shape = np.zeros(3)
+    shape[np.asarray(to_canonical)[:, 0].astype(int)] = reference_image.shape[:3]
+    affine = reference_image.affine @ nib.orientations.inv_ornt_aff(
+        to_canonical, reference_image.shape[:3]
+    )
+    chain = []
+    for transform in transforms:
+        if isinstance(transform, np.ndarray):
+            if transform.shape != (4, 4) or not np.array_equal(
+                transform[3], [0, 0, 0, 1]
+            ):
+                raise ValueError("an affine must be 4x4 with a last row of 0 0 0 1")
+            chain.append((transform[:3, :3], transform[:3, 3]))
+        else:
+            chain.append(_kernel_field(transform))
+    origin, rotations, zooms, _ = decompose44(affine)
+    field = nib.Nifti1Image(
+        _core.compose_transforms(shape, origin, rotations, zooms, chain), affine
+    ).as_reoriented(from_canonical)
+    return _finish_warp(field, "itk")
+
+
+def resample_image(
+    reference_image: nib.Nifti1Image,
+    input_image: nib.Nifti1Image,
+    transform: nib.Nifti1Image,
+    interpolation: str = "lanczos",
+) -> nib.Nifti1Image:
+    """Warp an image onto a reference grid with a displacement field.
+
+    Points more than half a voxel outside ``input_image`` are set to 0.
+
+    Parameters
+    ----------
+    reference_image : nibabel.Nifti1Image
+        Image that defines the output grid (shape and affine). Its data is
+        not used.
+    input_image : nibabel.Nifti1Image
+        3D image to resample.
+    transform : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``
+        or ``(X, Y, Z, 1, 3)``. Use :func:`convert_warp` to convert fields from
+        other conventions.
+    interpolation : str, default "lanczos"
+        How ``input_image`` is interpolated:
+
+        * ``"nearest"``: value of the nearest voxel. Use it for label images
+          and masks; no new values appear.
+        * ``"linear"``: trilinear. Fastest of the smooth modes; blurs slightly.
+        * ``"cubic"``: interpolating cubic B-spline. A NaN or infinite voxel
+          spreads along whole rows, so replace those first.
+        * ``"lanczos"``: Lanczos windowed sinc, radius 5. Slowest; preserves the
+          most detail.
+
+        ``transform`` is always interpolated linearly.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        Resampled image on the grid of ``reference_image``. With
+        ``"nearest"``, an unscaled integer ``input_image`` gives an image of the
+        same integer type, so labels are saved exactly. Otherwise it saves as
+        floating point.
+
+    Raises
+    ------
+    ValueError
+        If the last axis of ``transform`` does not have size 3, or
+        ``interpolation`` is not recognized.
+    """
+    # get all data in RAS orientation
+    ref_to_canonical, ref_from_canonical = get_ras_orient_transform(reference_image)
+    in_to_canonical, _ = get_ras_orient_transform(input_image)
+
+    # get to RAS orientation
+    reference_image_ras = reference_image.as_reoriented(ref_to_canonical)
+    input_image_ras = input_image.as_reoriented(in_to_canonical)
+
+    # get data
+    ref_shape = reference_image_ras.shape
+    # Nearest only repeats input values, so integers stay integers
+    in_dtype = np.asarray(input_image.dataobj[:1, :1, :1]).dtype
+    keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
+    labels = None
+    if keep_integers:
+        input_data = np.asarray(input_image_ras.dataobj)
+        # The kernel works in float64, which holds every integer only up to 2^53.
+        # Beyond that, resample positions in a table of the values instead. Entry 0
+        # is the 0 that points outside the image get.
+        if input_data.size and (
+            int(input_data.max()) > 2**53 or int(input_data.min()) < -(2**53)
+        ):
+            values, positions = np.unique(input_data, return_inverse=True)
+            labels = np.concatenate([np.zeros(1, values.dtype), values])
+            input_data = positions.reshape(input_data.shape) + 1
+    else:
+        input_data = input_image_ras.get_fdata()
+    transform_data, tr_origin, tr_rotations, tr_zooms = _kernel_field(transform)
+
+    # split affine into components
+    ref_origin, ref_rotations, ref_zooms, _ = decompose44(reference_image_ras.affine)
+    in_origin, in_rotations, in_zooms, _ = decompose44(input_image_ras.affine)
+
+    # call resample function
+    resampled_data = _core.resample(
+        input_data,
+        in_origin,
+        in_rotations,
+        in_zooms,
+        ref_shape,
+        ref_origin,
+        ref_rotations,
+        ref_zooms,
+        transform_data,
+        tr_origin,
+        tr_rotations,
+        tr_zooms,
+        interpolation,
+    )
+
+    # make new image
+    resampled_image = nib.Nifti1Image(
+        resampled_data, reference_image_ras.affine, reference_image_ras.header
+    ).as_reoriented(ref_from_canonical)
+
+    # The header comes from the reference: its data type may not hold integer
+    # labels, and saving floats to an integer type would rescale them.
+    if keep_integers:
+        out = np.asarray(resampled_image.dataobj)
+        if labels is not None:
+            out = labels[out.astype(np.intp)]
+        resampled_image = nib.Nifti1Image(
+            out.astype(in_dtype), resampled_image.affine, resampled_image.header
+        )
+        resampled_image.set_data_dtype(in_dtype)
+    else:
+        _store_as_float(resampled_image)
+
+    # return resampled image
+    return cast(nib.Nifti1Image, resampled_image)
+
+
+def compute_hausdorff_distance(
+    image1: nib.Nifti1Image, image2: nib.Nifti1Image
+) -> float:
+    """Compute the average Hausdorff distance between two 3D images.
+
+    The distance is computed from exact Euclidean distance maps using image
+    spacing, so it is in mm. Each image is reoriented to RAS before the
+    comparison, so the two may store their voxel axes in different orders.
+
+    Parameters
+    ----------
+    image1 : nibabel.Nifti1Image
+        First 3D image, typically a binary mask.
+    image2 : nibabel.Nifti1Image
+        Second 3D image, typically a binary mask.
+
+    Returns
+    -------
+    float
+        Average Hausdorff distance in mm.
+    """
+    # get each image in RAS orientation with its own transform, so two images
+    # on the same grid line up voxel for voxel however each one is stored
+    image1_ras = image1.as_reoriented(get_ras_orient_transform(image1)[0])
+    image2_ras = image2.as_reoriented(get_ras_orient_transform(image2)[0])
+
+    # get data
+    image1_data = image1_ras.get_fdata()
+    image2_data = image2_ras.get_fdata()
+
+    # split affine into components
+    image1_origin, image1_rotations, image1_zooms, _ = decompose44(image1_ras.affine)
+    image2_origin, image2_rotations, image2_zooms, _ = decompose44(image2_ras.affine)
+
+    # compute hausdorff distance
+    hausdorff_distance = _core.compute_hausdorff_distance(
+        image1_data,
+        image1_origin,
+        image1_rotations,
+        image1_zooms,
+        image2_data,
+        image2_origin,
+        image2_rotations,
+        image2_zooms,
+    )
+
+    # return hausdorff distance
+    return hausdorff_distance
+
+
+def compute_jacobian_determinant(
+    displacement_field: nib.Nifti1Image,
+) -> nib.Nifti1Image:
+    """Compute the voxelwise Jacobian determinant of a displacement field.
+
+    Parameters
+    ----------
+    displacement_field : nibabel.Nifti1Image
+        Displacement field in mm in the ITK convention, shape ``(X, Y, Z, 3)``.
+
+    Returns
+    -------
+    nibabel.Nifti1Image
+        3D image of the Jacobian determinant, shape ``(X, Y, Z)``, on the same
+        grid as ``displacement_field``.
+    """
+    # get data in RAS orientation
+    to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
+
+    # get to RAS orientation
+    displacement_field_ras = displacement_field.as_reoriented(to_canonical)
+
+    # get data
+    data = displacement_field_ras.get_fdata()
+
+    # split affine into components
+    origin, rotations, zooms, _ = decompose44(displacement_field_ras.affine)
+
+    # compute jacobian determinant
+    jacobian_determinant = _core.compute_jacobian_determinant(
+        data, origin, rotations, zooms
+    )
+
+    # make new image
+    jacobian_determinant_image = nib.Nifti1Image(
+        jacobian_determinant,
+        displacement_field_ras.affine,
+        displacement_field_ras.header,
+    ).as_reoriented(from_canonical)
+
+    # return jacobian determinant
+    return cast(nib.Nifti1Image, jacobian_determinant_image)

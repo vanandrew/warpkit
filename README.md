@@ -106,6 +106,16 @@ Returns are `nibabel.Nifti1Image` objects:
 - `displacement_maps` — displacement in undistorted space (mm). Convert with `displacement_map_to_field` before applying.
 - `field_maps` — field maps in undistorted space (Hz). Equivalent to topup/fugue output, but framewise.
 
+To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
+
+```python
+from warpkit.debug import DebugOptions
+
+medic(..., debug=DebugOptions(directory="debug", save=("masks",), skip=()))
+```
+
+`wk-medic` and `wk-unwrap-phase` have the matching `--debug`, `--debug-dir`, `--debug-save` and `--debug-skip`; `wk-medic --debug` skips the SVD filtering too.
+
 To convert a displacement map to a per-frame warp field for your tool of choice:
 
 ```python

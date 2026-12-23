@@ -1,15 +1,15 @@
-# ROMEO C++ port
+# ROMEO Rust port
 
-Header-only implementation of the algorithms behind ROMEO.jl's `unwrap` and
-`voxelquality`. Public entry points are bundled into `Romeo<T>` (see
-`romeo.h`).
+Implementation of the algorithms behind ROMEO.jl's `unwrap` and
+`voxelquality`. The entry points are in `unwrap.rs` and `voxel_quality.rs`;
+`../bindings/romeo.rs` exposes them to Python.
 
 ## Provenance
 
 Ported from [ROMEO.jl](https://github.com/korbinian90/ROMEO.jl) at **v1.0.0**
 (commit `9faef5bb8a9d8b251822f618a26df3d4337d2891`). The [LICENSE](LICENSE)
 file is the upstream MIT license, reproduced here per its terms. Individual
-header comments point at the corresponding Julia source files (e.g.
+doc comments point at the corresponding Julia source files (e.g.
 `ROMEO.jl src/weights.jl`) so the algorithmic provenance stays obvious.
 
 The port deliberately omits anything warpkit doesn't exercise:

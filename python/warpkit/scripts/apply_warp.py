@@ -32,6 +32,7 @@ from ._cli import add_version_arg
 from ._frame_writer import FrameWriter
 from ._metadata import ensure_image
 from ._transform_chain import TransformChain, TransformStep, build_transform_getter
+from ._warp_io import check_choice
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,19 +147,10 @@ def apply_warp(
         raise ValueError(
             f"transform_type must be 'map' or 'field'; got {transform_type!r}"
         )
-    if format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"format must be one of {tuple(WARP_ITK_FLIPS)}; got {format!r}"
-        )
-    if phase_encoding_axis is not None and phase_encoding_axis not in AXIS_MAP:
-        raise ValueError(
-            f"phase_encoding_axis must be one of {tuple(AXIS_MAP)}; "
-            f"got {phase_encoding_axis!r}"
-        )
-    if interpolation not in INTERPOLATIONS:
-        raise ValueError(
-            f"interpolation must be one of {INTERPOLATIONS}; got {interpolation!r}"
-        )
+    check_choice("format", format, WARP_ITK_FLIPS)
+    if phase_encoding_axis is not None:
+        check_choice("phase_encoding_axis", phase_encoding_axis, AXIS_MAP)
+    check_choice("interpolation", interpolation, INTERPOLATIONS)
 
     input_img = ensure_image(input)
 
@@ -284,7 +276,7 @@ def main():
             "--step repeatedly instead of --transform to combine displacements "
             "with AFNI, FSL or ANTs affines and fields in a single resampling."
         ),
-        epilog=f"{epilog} 04/24/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument(

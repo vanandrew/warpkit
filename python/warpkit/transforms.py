@@ -28,7 +28,8 @@ import numpy as np
 import numpy.typing as npt
 from scipy.io import loadmat, whosmat
 
-from .utilities import _check_warp, _finish_warp, afni_orientation, convert_warp
+from ._warp_formats import _check_warp, _finish_warp
+from .utilities import afni_orientation, convert_warp
 
 # the names WARP_ITK_FLIPS uses for displacement fields; "itk" and "ants" are the
 # same thing for an affine file

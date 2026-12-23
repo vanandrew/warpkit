@@ -31,8 +31,14 @@ from warpkit.utilities import (
 )
 
 from . import epilog
-from ._cli import add_version_arg
-from ._warp_io import read_input_frames, write_output
+from ._cli import add_version_arg, name_frame_flag
+from ._warp_io import (
+    check_choice,
+    frame_to_itk_field,
+    read_input_frames,
+    select_frame,
+    write_output,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,16 +103,7 @@ def _invert_frames(
     """
     n = len(frames)
     if n == 1:
-        img = frames[0]
-        if in_type == "map":
-            assert axis is not None
-            field_itk = displacement_map_to_field(img, axis=axis, format="itk", frame=0)
-        else:
-            field_itk = (
-                img
-                if in_format == "itk"
-                else _convert_warp_image(img, in_type=in_format, out_type="itk")
-            )
+        field_itk = frame_to_itk_field(frames[0], in_type, in_format, axis)
         return [invert_displacement_field(field_itk, verbose=verbose)], "field", "itk"
 
     # N > 1: per-frame -> 1-channel maps -> single batched inversion.
@@ -267,26 +264,13 @@ def convert_warp(
         raise ValueError(f"from_type must be 'map' or 'field'; got {from_type!r}")
     if to_type is not None and to_type not in ("map", "field"):
         raise ValueError(f"to_type must be 'map' or 'field'; got {to_type!r}")
-    if from_format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"from_format must be one of {tuple(WARP_ITK_FLIPS)}; got {from_format!r}"
-        )
-    if to_format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"to_format must be one of {tuple(WARP_ITK_FLIPS)}; got {to_format!r}"
-        )
-    if axis is not None and axis not in AXIS_MAP:
-        raise ValueError(f"axis must be one of {tuple(AXIS_MAP)}; got {axis!r}")
+    check_choice("from_format", from_format, WARP_ITK_FLIPS)
+    check_choice("to_format", to_format, WARP_ITK_FLIPS)
+    if axis is not None:
+        check_choice("axis", axis, AXIS_MAP)
 
     out_type = to_type or from_type
-    frames = read_input_frames(list(input), from_type)
-
-    if frame is not None:
-        if frame < 0 or frame >= len(frames):
-            raise ValueError(
-                f"frame {frame} is out of range; input has {len(frames)} frame(s)"
-            )
-        frames = [frames[frame]]
+    frames = select_frame(read_input_frames(list(input), from_type), frame)
 
     multi_frame = len(frames) > 1
     needs_axis = (
@@ -354,7 +338,7 @@ def main():
             "output paths). Replaces the older extract_field_from_maps "
             "script."
         ),
-        epilog=f"{epilog} 04/25/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument(
@@ -452,6 +436,4 @@ def main():
             verbose=args.verbose,
         )
     except ValueError as e:
-        msg = str(e)
-        msg = msg.replace("frame ", "--frame ", 1) if msg.startswith("frame ") else msg
-        parser.error(msg)
+        parser.error(name_frame_flag(str(e)))

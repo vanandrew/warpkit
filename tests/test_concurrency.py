@@ -40,11 +40,11 @@ def test_dummy_executor_rejects_submit_after_shutdown():
 
 
 # ---------------------------------------------------------------------------
-# run_executor across all three executor backends
+# run_executor, serial and on threads
 # ---------------------------------------------------------------------------
 
 
-def _gather_results(ncpus, executor_type):
+def _gather_results(ncpus):
     out = np.zeros(10)
 
     def gen(n):
@@ -54,50 +54,28 @@ def _gather_results(ncpus, executor_type):
     def post(idx, result):
         out[idx] = result
 
-    run_executor(ncpus, executor_type, _add, gen(10), post_fn=post)
+    run_executor(ncpus, _add, gen(10), post_fn=post)
     return out
 
 
-@pytest.mark.parametrize(
-    "ncpus,executor_type",
-    [(1, "thread"), (2, "thread"), (2, "process")],
-)
-def test_run_executor_backends(ncpus, executor_type):
-    out = _gather_results(ncpus, executor_type)
+@pytest.mark.parametrize("ncpus", [1, 2])
+def test_run_executor_backends(ncpus):
+    out = _gather_results(ncpus)
     assert np.array_equal(out, np.arange(10) + 1)
-
-
-def test_run_executor_rejects_unknown_type():
-    with pytest.raises(ValueError, match="must be either"):
-        run_executor(2, "magic", _add, iter([(1, 1)]))
-
-
-def test_run_executor_calls_initializer_in_single_cpu_path():
-    """ncpus=1 takes the DummyExecutor branch, which manually invokes the
-    initializer once before submitting any work."""
-    calls = []
-
-    def init():
-        calls.append("init")
-
-    run_executor(1, "thread", _add, iter([(1, 1), (2, 2)]), initializer=init)
-    assert calls == ["init"]
 
 
 def test_run_executor_no_post_fn_smoke():
     """post_fn=None is allowed: results are simply discarded."""
-    run_executor(1, "thread", _add, iter([(1, 2)]))
+    run_executor(1, _add, iter([(1, 2)]))
 
 
-@pytest.mark.parametrize(
-    ("ncpus", "executor_type"), [(1, "thread"), (2, "thread"), (2, "process")]
-)
+@pytest.mark.parametrize("ncpus", [1, 2])
 @pytest.mark.parametrize("with_post_fn", [False, True])
-def test_run_executor_propagates_exceptions(ncpus, executor_type, with_post_fn):
+def test_run_executor_propagates_exceptions(ncpus, with_post_fn):
     """An exception raised by fn reaches the caller, with or without post_fn."""
     post_fn = (lambda idx, result: None) if with_post_fn else None
     with pytest.raises(RuntimeError, match="boom"):
-        run_executor(ncpus, executor_type, _raise, iter([()]), post_fn=post_fn)
+        run_executor(ncpus, _raise, iter([()]), post_fn=post_fn)
 
 
 def test_run_executor_cancels_queued_calls_after_failure():
@@ -126,12 +104,12 @@ def test_run_executor_cancels_queued_calls_after_failure():
     n_queued = 4
     jobs = [("block", -1), ("raise", -1)] + [("queued", i) for i in range(n_queued)]
     with pytest.raises(RuntimeError, match="boom"):
-        run_executor(2, "thread", task, iter(jobs))
+        run_executor(2, task, iter(jobs))
     assert len(started) <= 1, f"queued calls ran after the failure: {started}"
 
 
-@pytest.mark.parametrize(("ncpus", "executor_type"), [(1, "thread"), (2, "thread")])
-def test_run_executor_consumes_iterator_lazily(ncpus, executor_type):
+@pytest.mark.parametrize("ncpus", [1, 2])
+def test_run_executor_consumes_iterator_lazily(ncpus):
     """Only a bounded number of items are pulled ahead of completed calls.
 
     Each item stands in for a frame's input arrays: draining the iterator up
@@ -154,6 +132,6 @@ def test_run_executor_consumes_iterator_lazily(ncpus, executor_type):
         return i
 
     results = {}
-    run_executor(ncpus, executor_type, task, gen(50), post_fn=results.__setitem__)
+    run_executor(ncpus, task, gen(50), post_fn=results.__setitem__)
     assert results == {i: i for i in range(50)}
     assert counts["max_ahead"] <= 2 * ncpus

@@ -12,7 +12,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from typing import cast
 
 import nibabel as nib
 
@@ -20,14 +19,18 @@ from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
     compute_jacobian_determinant,
-    convert_warp,
-    displacement_map_to_field,
     setup_logging,
 )
 
 from . import epilog
-from ._cli import add_version_arg
-from ._warp_io import read_input_frames, write_output
+from ._cli import add_version_arg, name_frame_flag
+from ._warp_io import (
+    check_choice,
+    frame_to_itk_field,
+    read_input_frames,
+    select_frame,
+    write_output,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,41 +50,6 @@ class ComputeJacobianResult:
     """
 
     output: list[Path]
-
-
-def _frame_to_itk_field(
-    img: nib.Nifti1Image,
-    in_type: str,
-    in_format: str,
-    axis: str | None,
-) -> nib.Nifti1Image:
-    """Convert a single displacement frame to an ITK-format displacement field.
-
-    Parameters
-    ----------
-    img : nib.Nifti1Image
-        Single-frame displacement map (3D) or field (4D ``(X, Y, Z, 3)``).
-    in_type : str
-        Type of ``img``: ``"map"`` or ``"field"``.
-    in_format : str
-        Convention of ``img`` when it is a field: ``"itk"``, ``"fsl"``,
-        ``"ants"`` or ``"afni"``.
-    axis : str or None
-        Axis the map is along (a key of :data:`warpkit.utilities.AXIS_MAP`).
-        Required when ``in_type`` is ``"map"``.
-
-    Returns
-    -------
-    nib.Nifti1Image
-        ITK-format 3-channel displacement field. An ITK-format field input is
-        returned unchanged.
-    """
-    if in_type == "map":
-        assert axis is not None
-        return displacement_map_to_field(img, axis=axis, format="itk", frame=0)
-    if in_format == "itk":
-        return img
-    return cast(nib.Nifti1Image, convert_warp(img, in_type=in_format, out_type="itk"))
 
 
 def compute_jacobian(
@@ -138,21 +106,11 @@ def compute_jacobian(
     """
     if from_type not in ("map", "field"):
         raise ValueError(f"from_type must be 'map' or 'field'; got {from_type!r}")
-    if from_format not in WARP_ITK_FLIPS:
-        raise ValueError(
-            f"from_format must be one of {tuple(WARP_ITK_FLIPS)}; got {from_format!r}"
-        )
-    if axis is not None and axis not in AXIS_MAP:
-        raise ValueError(f"axis must be one of {tuple(AXIS_MAP)}; got {axis!r}")
+    check_choice("from_format", from_format, WARP_ITK_FLIPS)
+    if axis is not None:
+        check_choice("axis", axis, AXIS_MAP)
 
-    frames = read_input_frames(list(input), from_type)
-
-    if frame is not None:
-        if frame < 0 or frame >= len(frames):
-            raise ValueError(
-                f"frame {frame} is out of range; input has {len(frames)} frame(s)"
-            )
-        frames = [frames[frame]]
+    frames = select_frame(read_input_frames(list(input), from_type), frame)
 
     if from_type == "map" and not axis:
         raise ValueError("--axis is required when the input is a displacement map.")
@@ -165,7 +123,7 @@ def compute_jacobian(
 
     jacobians: list[nib.Nifti1Image] = []
     for img in frames:
-        field_itk = _frame_to_itk_field(img, from_type, from_format, axis)
+        field_itk = frame_to_itk_field(img, from_type, from_format, axis)
         jacobians.append(compute_jacobian_determinant(field_itk))
 
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
@@ -193,7 +151,7 @@ def main():
             "paths for one file per frame. A Jacobian of 1 means no local "
             "volume change; <1 = compression, >1 = expansion."
         ),
-        epilog=f"{epilog} 04/25/2026",
+        epilog=epilog,
     )
     add_version_arg(parser)
     parser.add_argument(
@@ -252,6 +210,4 @@ def main():
             frame=args.frame,
         )
     except ValueError as e:
-        msg = str(e)
-        msg = msg.replace("frame ", "--frame ", 1) if msg.startswith("frame ") else msg
-        parser.error(msg)
+        parser.error(name_frame_flag(str(e)))
