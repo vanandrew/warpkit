@@ -108,6 +108,15 @@ def test_failed_stage_ends_its_line(terminal):
         assert output().endswith("\n")
 
 
+def test_failed_stage_is_in_the_log_file(tmp_path, clean_logging):
+    log_file = tmp_path / "warpkit.log"
+    with clean_logging():
+        setup_logging(str(log_file))
+        with pytest.raises(RuntimeError), Stage("Unwrapping", 2):
+            raise RuntimeError
+    assert "INFO: Unwrapping: stopped after" in log_file.read_text()
+
+
 def test_terminal_lines_fit_the_window(terminal, monkeypatch):
     monkeypatch.setenv("COLUMNS", "40")
     with terminal() as output:

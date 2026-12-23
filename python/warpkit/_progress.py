@@ -92,7 +92,7 @@ class Stage:
     ) -> None:
         seconds = time.perf_counter() - self._start
         if exc_type is not None:
-            self._log(PROGRESS, "failed", f"stopped after {seconds:.1f} s")
+            self._log(logging.INFO, "failed", f"stopped after {seconds:.1f} s")
         elif self._total is None:
             self._log(logging.INFO, "finished", f"done in {seconds:.1f} s")
         else:
