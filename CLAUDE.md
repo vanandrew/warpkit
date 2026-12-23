@@ -307,6 +307,9 @@ requests, main and releases alike: the wheels, their tests and the PyInstaller
 bundle. GitHub is short of macOS runners and drops jobs that wait too long, so
 do not split it or make it wait for other jobs. Its Python versions must match
 the `wheels-build` matrix.
+While the repository variable `MACOS_RUNNER` is set, that job runs on the
+self-hosted runner with that label instead, for releases too but not for pull
+requests from forks. If it stays queued, start the runner or delete the variable.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 cibuildwheel installs Rust with rustup in each manylinux container
 (`before-all`); macOS runners already have it. Free-threaded support is
