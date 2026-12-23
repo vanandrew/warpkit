@@ -18,7 +18,10 @@ from ._progress import Stage
 from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
+    _apply_orientation,
     _finish_warp,
+    _ras_grid,
+    _RasGrid,
     _reorient,
     _split_affine,
     _store_as_float,
@@ -286,9 +289,9 @@ def _kernel_field(
     ValueError
         If the last axis of ``transform`` does not have size 3.
     """
-    to_canonical, _ = get_ras_orient_transform(transform)
-    transform_ras = _reorient(transform, to_canonical)
-    data = transform_ras.get_fdata(caching="unchanged")
+    grid = _ras_grid(transform)
+    data = np.asarray(transform.get_fdata(caching="unchanged"))
+    data = _apply_orientation(data, grid.to_ras)
 
     # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
     # squeeze would also drop a spatial axis of size 1 (a single-slice image)
@@ -299,8 +302,66 @@ def _kernel_field(
     if data.shape[-1] != 3:
         raise ValueError("Transform data must have size 3 in last axis")
 
-    origin, rotations, zooms = _split_affine(transform_ras.affine)
-    return data, origin, rotations, zooms
+    return data, grid.origin, grid.directions, grid.spacing
+
+
+def _resample_frame(
+    output_grid: _RasGrid,
+    data: npt.NDArray[Any],
+    input_grid: _RasGrid,
+    transform: nib.Nifti1Image,
+    interpolation: str,
+) -> npt.NDArray[Any]:
+    """:func:`resample_image` for the data of an image alone.
+
+    Parameters
+    ----------
+    output_grid, input_grid : _RasGrid
+        Grids of the reference image and the input image.
+    data : numpy.ndarray
+        The input image's data, shape ``(X, Y, Z)``, as it is stored.
+    transform, interpolation
+        See :func:`resample_image`.
+
+    Returns
+    -------
+    numpy.ndarray
+        The resampled data, **in RAS orientation**: integers of the type of
+        ``data`` if that is an integer type and ``interpolation`` is
+        ``"nearest"``, and float64 otherwise.
+    """
+    # Nearest only repeats input values, so integers stay integers
+    keep_integers = interpolation == "nearest" and np.issubdtype(data.dtype, np.integer)
+    in_dtype = data.dtype
+    labels = None
+    if keep_integers:
+        # The kernel works in float64, which holds every integer only up to 2^53.
+        # Beyond that, resample positions in a table of the values instead. Entry 0
+        # is the 0 that points outside the image get.
+        if data.size and (int(data.max()) > 2**53 or int(data.min()) < -(2**53)):
+            values, positions = np.unique(data, return_inverse=True)
+            labels = np.concatenate([np.zeros(1, values.dtype), values])
+            data = positions.reshape(data.shape) + 1
+    else:
+        data = data.astype(np.float64, copy=False)
+
+    resampled = _core.resample(
+        _apply_orientation(data, input_grid.to_ras),
+        input_grid.origin,
+        input_grid.directions,
+        input_grid.spacing,
+        output_grid.shape,
+        output_grid.origin,
+        output_grid.directions,
+        output_grid.spacing,
+        *_kernel_field(transform),
+        interpolation,
+    )
+    if not keep_integers:
+        return resampled
+    if labels is not None:
+        return labels[resampled.astype(np.intp)]
+    return resampled.astype(in_dtype)
 
 
 def compose_transforms(
@@ -419,78 +480,36 @@ def resample_image(
         If the last axis of ``transform`` does not have size 3, or
         ``interpolation`` is not recognized.
     """
-    # get all data in RAS orientation
-    ref_to_canonical, ref_from_canonical = get_ras_orient_transform(reference_image)
-    in_to_canonical, _ = get_ras_orient_transform(input_image)
-
-    # get to RAS orientation
-    reference_image_ras = _reorient(reference_image, ref_to_canonical)
-    input_image_ras = _reorient(input_image, in_to_canonical)
-
-    # get data
-    ref_shape = reference_image_ras.shape
     # Nearest only repeats input values, so integers stay integers
     in_dtype = np.asarray(_read_slice(input_image.dataobj, (slice(1),) * 3)).dtype
     keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
-    labels = None
-    if keep_integers:
-        input_data = np.asarray(input_image_ras.dataobj)
-        # The kernel works in float64, which holds every integer only up to 2^53.
-        # Beyond that, resample positions in a table of the values instead. Entry 0
-        # is the 0 that points outside the image get.
-        if input_data.size and (
-            int(input_data.max()) > 2**53 or int(input_data.min()) < -(2**53)
-        ):
-            values, positions = np.unique(input_data, return_inverse=True)
-            labels = np.concatenate([np.zeros(1, values.dtype), values])
-            input_data = positions.reshape(input_data.shape) + 1
-    else:
-        input_data = input_image_ras.get_fdata(caching="unchanged")
-    transform_data, tr_origin, tr_rotations, tr_zooms = _kernel_field(transform)
-
-    # split affine into components
-    ref_origin, ref_rotations, ref_zooms = _split_affine(reference_image_ras.affine)
-    in_origin, in_rotations, in_zooms = _split_affine(input_image_ras.affine)
-
-    # call resample function
-    resampled_data = _core.resample(
-        input_data,
-        in_origin,
-        in_rotations,
-        in_zooms,
-        ref_shape,
-        ref_origin,
-        ref_rotations,
-        ref_zooms,
-        transform_data,
-        tr_origin,
-        tr_rotations,
-        tr_zooms,
+    data = np.asarray(
+        input_image.dataobj
+        if keep_integers
+        else input_image.get_fdata(caching="unchanged")
+    )
+    resampled = _resample_frame(
+        _ras_grid(reference_image),
+        data,
+        _ras_grid(input_image),
+        transform,
         interpolation,
     )
 
-    # make new image
+    # return to the orientation of the reference
+    to_canonical, from_canonical = get_ras_orient_transform(reference_image)
+    reference_ras = _reorient(reference_image, to_canonical)
     resampled_image = _reorient(
-        nib.Nifti1Image(
-            resampled_data, reference_image_ras.affine, reference_image_ras.header
-        ),
-        ref_from_canonical,
+        nib.Nifti1Image(resampled, reference_ras.affine, reference_ras.header),
+        from_canonical,
     )
 
     # The header comes from the reference: its data type may not hold integer
     # labels, and saving floats to an integer type would rescale them.
     if keep_integers:
-        out = np.asarray(resampled_image.dataobj)
-        if labels is not None:
-            out = labels[out.astype(np.intp)]
-        resampled_image = nib.Nifti1Image(
-            out.astype(in_dtype), resampled_image.affine, resampled_image.header
-        )
         resampled_image.set_data_dtype(in_dtype)
     else:
         _store_as_float(resampled_image)
-
-    # return resampled image
     return resampled_image
 
 

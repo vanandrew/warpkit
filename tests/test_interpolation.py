@@ -13,9 +13,14 @@ from scipy.ndimage import map_coordinates
 
 from warpkit import _core
 from warpkit.concurrency import cpu_limit
+from warpkit.scripts._transform_chain import TransformStep
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.apply_warp import main as apply_warp_main
-from warpkit.utilities import INTERPOLATIONS, resample_image
+from warpkit.utilities import (
+    INTERPOLATIONS,
+    displacement_map_to_field,
+    resample_image,
+)
 
 SHAPE = (14, 11, 9)
 
@@ -188,6 +193,79 @@ def test_unknown_mode_is_rejected(tmp_path):
             interpolation="bogus",
         )
     assert not (tmp_path / "out.nii").exists()
+
+
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("kind", ["map", "field", "steps"])
+def test_series_do_not_depend_on_thread_count(tmp_path, extension, kind):
+    """Frames are resampled several at a time and written in order, each as
+    resample_image gives it, on a grid that is not stored in RAS order."""
+    rng = np.random.default_rng(0)
+    shape, n_frames = (12, 10, 9), 23
+    affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0)) @ np.diag([-1, 1, 1, 1])
+    series = nib.Nifti1Image(
+        rng.integers(-900, 900, (*shape, n_frames)).astype(np.int16), affine
+    )
+    maps = nib.Nifti1Image(
+        rng.uniform(-4, 4, (*shape, n_frames)).astype(np.float32), affine
+    )
+    nib.save(series, tmp_path / f"in{extension}")
+    nib.save(maps, tmp_path / f"map{extension}")
+    # a file holds the affine in float32
+    series, maps = (
+        _load(tmp_path / f"in{extension}"),
+        _load(tmp_path / f"map{extension}"),
+    )
+    affine = series.affine
+    fields = [
+        displacement_map_to_field(maps, axis="j", frame=t) for t in range(n_frames)
+    ]
+    stacked = np.stack([f.get_fdata() for f in fields], axis=3)
+    nib.save(nib.Nifti1Image(stacked, affine), tmp_path / f"field{extension}")
+
+    transform = tmp_path / f"{'field' if kind == 'field' else 'map'}{extension}"
+    how: dict[str, Any] = {
+        "map": {
+            "transform": [transform],
+            "transform_type": "map",
+            "phase_encoding_axis": "j",
+        },
+        "field": {"transform": [transform], "transform_type": "field"},
+        "steps": {"steps": [TransformStep("map", [transform], axis="j")]},
+    }[kind]
+    outputs = []
+    for n_cpus in (1, 4):
+        out = tmp_path / f"out{n_cpus}{extension}"
+        apply_warp(input=tmp_path / f"in{extension}", output=out, n_cpus=n_cpus, **how)
+        outputs.append(np.asarray(_load(out).dataobj))
+    assert_array_equal(outputs[1], outputs[0])
+
+    first = nib.Nifti1Image(np.asarray(series.dataobj)[..., 0], affine)
+    for t in range(n_frames):
+        frame = nib.Nifti1Image(np.asarray(series.dataobj)[..., t], affine)
+        expected = resample_image(first, frame, fields[t]).get_fdata()
+        assert_array_equal(outputs[0][..., t], expected.astype(np.float32))
+
+
+def test_no_output_is_left_when_a_frame_cannot_be_read(tmp_path, monkeypatch):
+    """The error comes from one of the threads."""
+    series = nib.Nifti1Image(np.ones((6, 5, 4, 12), np.float32), np.eye(4))
+    maps = nib.Nifti1Image(np.ones((6, 5, 4, 12), np.float32), np.eye(4))
+
+    def fail(*_args) -> None:
+        raise OSError("cannot read")
+
+    monkeypatch.setattr("warpkit.scripts._transform_chain._map_to_vectors", fail)
+    with pytest.raises(OSError, match="cannot read"):
+        apply_warp(
+            input=series,
+            transform=[maps],
+            output=tmp_path / "out.nii",
+            transform_type="map",
+            phase_encoding_axis="j",
+            n_cpus=4,
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_results_do_not_depend_on_thread_count():

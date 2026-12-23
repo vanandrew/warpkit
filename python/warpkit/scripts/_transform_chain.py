@@ -3,7 +3,7 @@
 ``--transform`` is one displacement map or field. ``--step``, repeated, is a chain
 of maps, fields and affines from different tools, in the order the data went
 through them. Either way ``wk-apply-warp`` needs one displacement field per input
-frame, read one at a time.
+frame, read when that frame is resampled, on any of several threads.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import numpy as np
 import numpy.typing as npt
 
 from warpkit._dataobj import _read_slice
+from warpkit._warp_formats import _map_to_vectors
 from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
     AXIS_MAP,
@@ -409,7 +410,7 @@ def build_transform_getter(
     """
     transforms = ensure_images(sources)
     # Single-frame transforms are converted to ITK once, up front. The frames of
-    # a series are read and converted on each call, so only one is in memory.
+    # a series are read and converted on each call, and not kept.
     if len(transforms) > 1:
         if transform_type != "field":
             raise ValueError(
@@ -452,13 +453,13 @@ def build_transform_getter(
             if n == 1:
                 cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
                 return 1, "map", lambda _i: cached
-            return (
-                n,
-                "map",
-                lambda i: displacement_map_to_field(
-                    t, axis=axis, format="itk", frame=i
-                ),
-            )
+
+            def get_map_frame(i: int) -> nib.Nifti1Image:
+                # displacement_map_to_field without the work on the header
+                data = np.asarray(_read_slice(t.dataobj, (..., i)))
+                return nib.Nifti1Image(_map_to_vectors(data, t, axis, "itk"), t.affine)
+
+            return n, "map", get_map_frame
         raise ValueError(
             f"displacement map must be 3D or 4D; got {t.ndim}D shape {t.shape}"
         )

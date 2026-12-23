@@ -74,6 +74,51 @@ def test_run_executor_backends(ncpus):
     assert np.array_equal(out, np.arange(10) + 1)
 
 
+@pytest.mark.parametrize("ncpus", [1, 3])
+def test_run_executor_in_order(ncpus):
+    """Results are handed over in order, however long each call takes, and while
+    one is late no more than the usual number are held."""
+    created, finished, held = [], [], []
+
+    def arguments():
+        for i in range(24):
+            created.append(i)
+            yield (i,)
+
+    def task(i):
+        # every fourth call finishes after the ones that follow it
+        time.sleep(0.02 if i % 4 == 0 else 0)
+        return i
+
+    def post(idx, result):
+        assert idx == result
+        held.append(len(created) - len(finished))
+        finished.append(result)
+
+    run_executor(ncpus, task, arguments(), post_fn=post, in_order=True)
+    assert finished == list(range(24))
+    assert max(held) <= 2 * ncpus
+
+
+def test_run_executor_in_order_stops_at_an_error():
+    finished = []
+
+    def task(i):
+        if i == 5:
+            raise RuntimeError("boom")
+        return i
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_executor(
+            3,
+            task,
+            ((i,) for i in range(50)),
+            post_fn=lambda _idx, result: finished.append(result),
+            in_order=True,
+        )
+    assert finished == list(range(len(finished))) and len(finished) <= 5
+
+
 def test_run_executor_no_post_fn_smoke():
     """post_fn=None is allowed: results are simply discarded."""
     run_executor(1, _add, iter([(1, 2)]))

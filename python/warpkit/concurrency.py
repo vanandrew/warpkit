@@ -264,6 +264,7 @@ def run_executor[*Ts, T](
     iterator: Iterator[tuple[*Ts]],
     post_fn: Callable[[int, T], object] | None = None,
     n_items: int | None = None,
+    in_order: bool = False,
 ) -> None:
     """Call a function on every argument tuple from an iterator, optionally in parallel.
 
@@ -272,9 +273,9 @@ def run_executor[*Ts, T](
     thread (via :class:`DummyExecutor`); otherwise the calls are distributed
     over a :class:`~concurrent.futures.ThreadPoolExecutor` with ``ncpus`` workers.
     Results are passed to ``post_fn`` as they complete, which may be out of
-    submission order. The iterator is consumed lazily: at most
-    ``2 * ncpus`` calls are queued or running at a time, so only that many
-    argument tuples are held in memory at once.
+    submission order unless ``in_order`` is set. The iterator is consumed lazily:
+    at most ``2 * ncpus`` calls are queued, running or waiting for ``post_fn`` at a
+    time, so only that many argument tuples and results are held in memory at once.
 
     No more than ``ncpus`` CPUs are busy at any time. That includes the calling
     thread, which runs ``iterator`` and ``post_fn``, and the threads that the
@@ -299,6 +300,8 @@ def run_executor[*Ts, T](
     n_items : int or None, optional
         Number of items ``iterator`` yields, if known. When there are fewer than
         ``ncpus``, the compiled kernels share the CPUs that are left over.
+    in_order : bool, default False
+        Whether ``post_fn`` gets the results in the order of ``iterator``.
 
     Raises
     ------
@@ -347,7 +350,9 @@ def run_executor[*Ts, T](
                     raise errors[0]
                 if not futures:
                     break
-                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                # the first key is the oldest call
+                awaited = [next(iter(futures))] if in_order else futures
+                done, _ = wait(awaited, return_when=FIRST_COMPLETED)
                 # Collect results as they complete, even without a post_fn
                 for future in done:
                     if errors:

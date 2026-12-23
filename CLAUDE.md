@@ -49,10 +49,15 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   it once, keep no frame, and let `write_output` write them as they come. Only a
   series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
   whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
-  a float64 copy stays on the image. `wk-apply-warp`
-  reads, resamples and writes one frame at a time through `_frame_writer.py`:
+  a float64 copy stays on the image. `wk-apply-warp` reads frames in order on the
+  calling thread (a compressed file cannot be read in any other order), resamples
+  several at a time and writes them in order through `_frame_writer.py`
+  (`run_executor(in_order=True)`, at most two frames per CPU in memory):
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
-  both of which read (and may cache) the whole series.
+  both of which read (and may cache) the whole series. Keep the work per frame in
+  numpy and the kernels. Building nibabel images or working out orientations for
+  every frame is many small Python steps, which threads can only take in turn:
+  use `_ras_grid` (remembered per grid), `_map_to_vectors` and `_resample_frame`.
 - `python/warpkit/utilities.py` is only the public door to the helpers, which
   live by subject in private modules: `_masks.py` (brain masks, morphology),
   `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
@@ -82,7 +87,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   together, and nested limits only lower it. A function with an `n_cpus`
   argument is decorated with `@limits_cpus(default=...)` and passes
   `thread_count()` to `run_executor`, which spreads frames first and gives the
-  kernels the CPUs left over. No environment variable sets the number.
+  kernels the CPUs left over. Results come as they finish, or in order with
+  `in_order=True`. No environment variable sets the number.
 - `python/warpkit/_progress.py` — status messages. Wrap a processing stage in
   `Stage(title, total)` and call `step()` from the thread that collects the
   results (`post_fn`). `TerminalHandler` draws stages in place; log files get

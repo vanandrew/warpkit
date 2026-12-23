@@ -1,4 +1,4 @@
-"""``wk-apply-warp`` reads, resamples and writes one frame at a time."""
+"""``wk-apply-warp`` holds a few frames at a time, never the whole series."""
 
 import tracemalloc
 from typing import Any
@@ -245,9 +245,10 @@ def test_interrupted_run_leaves_no_output(monkeypatch, tmp_path):
         calls.append(None)
         if len(calls) == 3:
             raise RuntimeError("stop")
-        return resample_image(*args)
+        return resample_frame(*args)
 
-    monkeypatch.setattr(apply_warp_module, "resample_image", fail_on_third)
+    resample_frame = apply_warp_module._resample_frame
+    monkeypatch.setattr(apply_warp_module, "_resample_frame", fail_on_third)
     with pytest.raises(RuntimeError, match="stop"):
         _apply(_bold(5), [_maps(5)], tmp_path / "out.nii")
     assert list(tmp_path.iterdir()) == []
@@ -255,11 +256,20 @@ def test_interrupted_run_leaves_no_output(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
 @pytest.mark.parametrize("transform", ["map", "field", "files"])
-def test_memory_does_not_grow_with_the_series(transform, extension, tmp_path):
+@pytest.mark.parametrize(
+    ("n_cpus", "lengths", "allowed"),
+    # At most two frames per CPU are held, so both series must be longer than that.
+    # How far the threads overlap varies, so several CPUs need a longer series to
+    # tell growth from chance.
+    [(1, (4, 24), 2), (3, (12, 132), 20)],
+)
+def test_memory_does_not_grow_with_the_series(
+    n_cpus, lengths, allowed, transform, extension, tmp_path
+):
     shape = (32, 32, 20)
     frame_bytes = int(np.prod(shape)) * 8
     peaks = []
-    for frames in (4, 24):
+    for frames in lengths:
         folder = tmp_path / str(frames)
         folder.mkdir()
         # scaled integers, as MEDIC's maps are: they cannot be memory-mapped
@@ -289,9 +299,10 @@ def test_memory_does_not_grow_with_the_series(transform, extension, tmp_path):
             paths,
             folder / "out.nii",
             interpolation="linear",
+            n_cpus=n_cpus,
             **kwargs,
         )
         peaks.append(tracemalloc.get_traced_memory()[1])
         tracemalloc.stop()
-    # holding the 20 extra frames of anything would exceed this many times over
-    assert peaks[1] - peaks[0] < 2 * frame_bytes
+    # holding the extra frames of anything, even in float32, would exceed this
+    assert peaks[1] - peaks[0] < allowed * frame_bytes

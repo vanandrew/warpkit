@@ -10,23 +10,26 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
+from typing import Any
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 
 from warpkit._dataobj import _read_slice
 from warpkit._progress import Stage
-from warpkit.concurrency import limits_cpus
+from warpkit._warp_formats import _apply_orientation, _ras_grid
+from warpkit._warp_kernels import _resample_frame
+from warpkit.concurrency import limits_cpus, run_executor, thread_count
 from warpkit.transforms import same_grid
 from warpkit.utilities import (
     AXIS_MAP,
     INTERPOLATIONS,
     WARP_ITK_FLIPS,
-    resample_image,
 )
 
 from . import epilog
@@ -75,8 +78,8 @@ def apply_warp(
 
     A 3D input is resampled once. A 4D input is resampled frame by frame:
     with an N-frame transform, input frame i uses transform frame i; a
-    single-frame transform is applied to every input frame. Frames are read,
-    resampled and written one at a time, so memory use does not grow with the
+    single-frame transform is applied to every input frame. Several frames are
+    resampled at a time, at most two per CPU, so memory use does not grow with the
     length of a series given as files.
 
     Give either ``transform``, for one displacement transform, or ``steps``, for a
@@ -241,32 +244,52 @@ def apply_warp(
         zoom_t = float(np.asarray(in_header.get_zooms())[3])
         header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
 
+    out_dtype = in_dtype if keep_integers else np.dtype(np.float32)
     writer = FrameWriter(
         Path(str(output)).resolve(),
         (*reference_img.shape[:3], n_input) if is_series else reference_img.shape[:3],
         np.asarray(reference_img.affine),
         header,
-        in_dtype if keep_integers else np.float32,
+        out_dtype,
         zoom_t=zoom_t,
     )
-    with writer, Stage("Resampling", n_input) as stage:
+
+    output_grid, input_grid = _ras_grid(reference_img), _ras_grid(input_img)
+
+    def read_frames() -> Iterator[tuple[int, npt.NDArray[Any]]]:
+        # read here, one after the other: a compressed file cannot be read in
+        # any other order without starting over
         for i in range(n_input):
-            data = (
-                _read_slice(input_img.dataobj, (..., i))
-                if is_series
-                else input_img.dataobj
-            )
-            frame_img = nib.Nifti1Image(
-                np.asarray(data), input_img.affine, input_img.header
-            )
-            resampled = resample_image(
-                reference_img,
-                frame_img,
-                get_transform(i if n_transform > 1 else 0),
-                interpolation,
-            )
-            writer.write(np.asarray(resampled.dataobj))
+            index = (..., i) if is_series else ...
+            yield i, np.asarray(_read_slice(input_img.dataobj, index))
+
+    def resample(i: int, data: npt.NDArray[Any]) -> npt.NDArray[Any]:
+        resampled = _resample_frame(
+            output_grid,
+            data,
+            input_grid,
+            get_transform(i if n_transform > 1 else 0),
+            interpolation,
+        )
+        # in the output's data type, so that waiting frames take less memory
+        return _apply_orientation(
+            resampled.astype(out_dtype, copy=False), output_grid.from_ras
+        )
+
+    with writer, Stage("Resampling", n_input) as stage:
+
+        def write(_i: int, frame: npt.NDArray[Any]) -> None:
+            writer.write(frame)
             stage.step()
+
+        run_executor(
+            thread_count(),
+            resample,
+            read_frames(),
+            post_fn=write,
+            n_items=n_input,
+            in_order=True,
+        )
     logger.info("Saved %s", writer.path)
     return ApplyWarpResult(output=writer.path)
 

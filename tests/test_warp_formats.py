@@ -484,7 +484,7 @@ def test_map_moves_content_along_its_voxel_axis(fmt, axis, storage, tilt):
 
 def test_map_to_field_rejects_what_no_converter_can_read():
     affine = _affine("RAS", 0)
-    with pytest.raises(ValueError, match="must be 4D or 5D"):
+    with pytest.raises(ValueError, match="must be 3D or 4D"):
         displacement_map_to_field(
             nib.Nifti1Image(np.zeros((*SHAPE, 2, 2), np.float32), affine), axis="j"
         )
