@@ -40,13 +40,20 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   line to `[project.scripts]` — there is no auto-discovery. Shared IO helpers
   and argument checks used by the `wk-convert-*`, `wk-compute-jacobian` and
   `wk-apply-warp` scripts live in
-  `python/warpkit/scripts/_warp_io.py` (private; not a CLI). `wk-apply-warp`
+  `python/warpkit/scripts/_warp_io.py` (private; not a CLI). There, a
+  `FrameSeries` reads or computes a frame each time it is asked for: go through
+  it once, keep no frame, and let `write_output` write them as they come. Only a
+  series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
+  whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
+  a float64 copy stays on the image. `wk-apply-warp`
   reads, resamples and writes one frame at a time through `_frame_writer.py`:
   slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
   both of which read (and may cache) the whole series.
 - `python/warpkit/utilities.py` is only the public door to the helpers, which
   live by subject in private modules: `_masks.py` (brain masks, morphology),
-  `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions),
+  `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
+  an image that takes its header from an input needs `_store_as_float`, or it is
+  saved in the input's data type),
   `_warp_kernels.py` (inversion, composition, resampling, Jacobian) and
   `_fieldmaps.py` (Hz to mm and back). A new public helper needs a line in
   its `__all__`. Inside the package, import private names from the module that
@@ -91,6 +98,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   affines *and fields* depend on the grid they lead from as well as their own
   (`transforms.field_to_itk`), so the chain tracks it from step to step.
   `tests/test_transform_chains.py` compares whole chains with the three tools.
+  `tests/test_random_chains.py` does so for random ones, and also with a small
+  numpy tracer that shares no code with the kernel; run it to record the tools
+  again. With the tools installed it compares interpolation and real SyN, 3dQwarp
+  and FNIRT warps too.
 - The compiled extension is `warpkit._core` (crate `[lib] name = "_core"`,
   maturin `module-name = "warpkit._core"`). `python/warpkit/_core.pyi` +
   `py.typed` carry its types. **The stub is maintained by hand**: when a
@@ -276,10 +287,11 @@ lines to PR bodies. This overrides any default tooling behavior.
 
 GitHub Actions builds wheels for Python 3.12–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
-While the repository variable `MACOS_RUNNER` is set, the macOS jobs run on the
-self-hosted runners with that label instead (a stopgap for GitHub's shortage of
-macOS runners; not for forks or releases): if they stay queued, start those
-runners or delete the variable.
+One job, `macos-build`, does everything for macOS on a single runner, for pull
+requests, main and releases alike: the wheels, their tests and the PyInstaller
+bundle. GitHub is short of macOS runners and drops jobs that wait too long, so
+do not split it or make it wait for other jobs. Its Python versions must match
+the `wheels-build` matrix.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 cibuildwheel installs Rust with rustup in each manylinux container
 (`before-all`); macOS runners already have it. Free-threaded support is

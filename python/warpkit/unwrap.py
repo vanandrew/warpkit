@@ -31,12 +31,14 @@ from ._core import (
     temporal_consistency,
     thread_count,
 )
-from ._dataobj import _read_slice
+from ._dataobj import _read_slice, _zero_non_finite
 from ._inputs import (
+    _as_series,
+    _check_echo_times,
+    _check_frames,
     _decompressed_inputs,
     _require_affines,
     _same_affine,
-    _select_frames,
 )
 from ._masks import (
     _binary_dilation,
@@ -50,7 +52,8 @@ from ._masks import (
 )
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
-from ._svd_filter import svd_filtering
+from ._svd_filter import _check_filter_settings, svd_filtering
+from ._warp_formats import _store_as_float
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
 from .model import weighted_regression
@@ -307,11 +310,15 @@ def check_temporal_consistency_corr(
 
     # generate brain mask (with 1 voxel erosion)
     echo_idx = np.argmin(tes)
-    mag_shortest = _read_slice(mag[echo_idx].dataobj, (..., frame_idx))
+    mag_shortest = _zero_non_finite(
+        _read_slice(mag[echo_idx].dataobj, (..., frame_idx))
+    )
     brain_mask = create_brain_mask(mag_shortest, -1)
 
     # weights for the regression through the earlier echoes
-    weights = np.stack([_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1)
+    weights = _zero_non_finite(
+        np.stack([_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1)
+    )
     tes = np.asarray(tes)
     return temporal_consistency(
         frame,
@@ -363,8 +370,8 @@ def compute_field_map(
         Field map in Hz, shape ``(x, y, z)``.
     """
     logger.debug("Computing the field map of frame %d", frame_num)
-    mag_data = np.stack(
-        [_read_slice(m.dataobj, (..., frame_num)) for m in mag], axis=-1
+    mag_data = _zero_non_finite(
+        np.stack([_read_slice(m.dataobj, (..., frame_num)) for m in mag], axis=-1)
     ).astype(np.float32)
     unwrapped_mat = np.reshape(unwrapped_mat, (*mag_data.shape[:3], num_echos))
     tes = np.asarray(tes_mat).ravel()
@@ -434,13 +441,18 @@ def _phase_range(
     """Return the values that stand for -pi and pi, or None for phase in radians.
 
     They are the most common minimum and maximum across echoes of one frame.
+    NaN and infinite values are left out.
 
     Raises
     ------
     ValueError
-        If ``in_radians`` is True but an echo spans clearly more than 2*pi.
+        If ``in_radians`` is True but an echo spans clearly more than 2*pi, or
+        if an echo has no finite values.
     """
     firsts = [_read_slice(p.dataobj, (..., frame)) for p in phase]
+    firsts = [f[np.isfinite(f)] for f in firsts]
+    if any(f.size == 0 for f in firsts):
+        raise ValueError(f"the phase of frame {frame} has no finite values")
     lows, highs = [f.min() for f in firsts], [f.max() for f in firsts]
     if in_radians:
         for low, high in zip(lows, highs, strict=True):
@@ -515,6 +527,8 @@ def _unwrap_frames(
     The first part of :func:`unwrap_phases`, which describes the parameters and
     the errors raised. Saves the masks if ``options`` asks for them.
     """
+    _check_echo_times(tes)
+
     # check tes if < 0.1, tell user they probably need to convert to ms
     if np.min(tes) < 0.1:
         logger.warning(
@@ -540,15 +554,21 @@ def _unwrap_frames(
             ):
                 raise ValueError("Affines/Shapes of images do not all match.")
 
+    _check_frames(frames, phase[0])
+
     # check if data is 4D or 3D
     if len(phase[0].shape) == 3:
         # convert data to 4D
         phase = [
-            nib.Nifti1Image(p.get_fdata()[..., np.newaxis], p.affine, p.header)
+            nib.Nifti1Image(
+                p.get_fdata(caching="unchanged")[..., np.newaxis], p.affine, p.header
+            )
             for p in phase
         ]
         mag = [
-            nib.Nifti1Image(m.get_fdata()[..., np.newaxis], m.affine, m.header)
+            nib.Nifti1Image(
+                m.get_fdata(caching="unchanged")[..., np.newaxis], m.affine, m.header
+            )
             for m in mag
         ]
         if frames is None:
@@ -588,15 +608,13 @@ def _unwrap_frames(
     echoes = [np.zeros(shape, dtype=np.float32, order="F") for _ in tes]
     new_masks = np.zeros(shape, dtype=np.int8, order="F")
 
-    # allocate mask if needed
+    # with no mask, every voxel is unwrapped (automasking ignores the mask)
     if not mask:
         mask = SimpleNamespace()
-        if (
-            automask
-        ):  # if we are automasking use a fake array that plays nice with the logic
-            mask.dataobj = np.ones((1, 1, 1, phase[0].shape[-1]))
-        else:
-            mask.dataobj = np.ones(phase[0].shape)
+        mask.dataobj = np.broadcast_to(np.True_, phase[0].shape)
+
+    # frames with NaN or infinite values, to warn about once
+    non_finite: list[int] = []
 
     # write a function to iterate over each frame for phase unwrapping
     def phase_iterator(
@@ -633,10 +651,16 @@ def _unwrap_frames(
                 raw_phase = rescale_phase(
                     raw_phase, min=phase_range[0], max=phase_range[1]
                 )
-            phase_data: npt.NDArray[np.float32] = raw_phase.astype(np.float32)
-            mag_data: npt.NDArray[np.float32] = np.stack(
+            raw_mag = np.stack(
                 [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
-            ).astype(np.float32)
+            )
+            # after rescaling, so that 0 is a phase of 0
+            finite_phase = _zero_non_finite(raw_phase)
+            finite_mag = _zero_non_finite(raw_mag)
+            if finite_phase is not raw_phase or finite_mag is not raw_mag:
+                non_finite.append(frame_idx)
+            phase_data: npt.NDArray[np.float32] = finite_phase.astype(np.float32)
+            mag_data: npt.NDArray[np.float32] = finite_mag.astype(np.float32)
             mask_data = _read_slice(mask.dataobj, (..., frame_idx)).astype(bool)
             yield (
                 phase_data,
@@ -670,6 +694,14 @@ def _unwrap_frames(
             post_fn=save_unwrapped_and_mask,
         )
 
+    if non_finite:
+        logger.warning(
+            "the phase or magnitude has NaN or infinite values in %d of %d frames; "
+            "they were taken as 0",
+            len(non_finite),
+            len(frames),
+        )
+
     debug_writer.save("masks", new_masks)
     return _UnwrappedPhase(
         echoes, new_masks, mag, tes, np.argsort(echo_order).tolist(), frames, grid
@@ -699,7 +731,8 @@ def unwrap_phases(
 
     Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
     using the most common minimum and maximum across echoes of the first
-    requested frame, unless ``phase_in_radians`` is True.
+    requested frame, unless ``phase_in_radians`` is True. NaN and infinite
+    values in the phase or magnitude are taken as 0, with a warning.
 
     Parameters
     ----------
@@ -756,8 +789,10 @@ def unwrap_phases(
         If any input image has no affine, if the affines or shapes of the
         phase and magnitude images do not all match, if the images are not
         3D or 4D, if the number of echo times differs from the number of
-        phase or magnitude images, or if ``phase_in_radians`` is True but the
-        phase spans more than 2*pi.
+        phase or magnitude images, if there are fewer than two echoes or two
+        with the same echo time, if ``frames`` is empty or out of range, if the
+        phase of the first requested frame has no finite values, or if
+        ``phase_in_radians`` is True but the phase spans more than 2*pi.
     """
     options = DebugOptions.resolve(debug, skip=("temporal",))
     unwrapped = _unwrap_frames(
@@ -812,8 +847,12 @@ def unwrap_phases(
     unwrapped_imgs = [
         nib.Nifti1Image(echo, grid.affine, grid.header) for echo in echoes
     ]
+    for img in unwrapped_imgs:
+        _store_as_float(img)
     mag_grid = unwrapped.mag[unwrapped.given_order[0]]
     masks_img = nib.Nifti1Image(unwrapped.masks, mag_grid.affine, mag_grid.header)
+    # not in the data type of the magnitude, which can take 8 bytes per voxel
+    masks_img.set_data_dtype(np.uint8)
     return unwrapped_imgs, masks_img
 
 
@@ -827,6 +866,7 @@ def compute_field_maps(
     svd_filt: int = 10,
     n_cpus: int | None = None,
     filtering: bool = True,
+    border_fwhm: float = 4.0,
 ) -> nib.Nifti1Image:
     """Compute native-space B0 field maps from unwrapped phase.
 
@@ -862,6 +902,10 @@ def compute_field_maps(
     filtering : bool, default True
         Whether to denoise the field maps. If False, ``border_filt`` and
         ``svd_filt`` are not used.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -872,10 +916,41 @@ def compute_field_maps(
     Raises
     ------
     ValueError
-        If ``unwrapped``, ``mag`` and ``tes`` differ in length, or if
-        ``masks`` is not 4D with the spatial shape and frame count of
-        ``unwrapped``.
+        If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
+        is not 4D with the spatial shape and frame count of ``unwrapped``, if
+        ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
+        is negative.
     """
+    return _fit_unwrapped(
+        unwrapped,
+        masks,
+        mag,
+        tes,
+        border_filt,
+        svd_filt,
+        filtering,
+        border_fwhm,
+        mag_frames=None,
+    )
+
+
+def _fit_unwrapped(
+    unwrapped: list[nib.Nifti1Image],
+    masks: nib.Nifti1Image,
+    mag: list[nib.Nifti1Image],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+    border_filt: tuple[int, int],
+    svd_filt: int,
+    filtering: bool,
+    border_fwhm: float,
+    mag_frames: list[int] | None,
+) -> nib.Nifti1Image:
+    """Do the work of :func:`compute_field_maps`.
+
+    ``mag_frames`` says which frame of ``mag`` belongs to each frame of
+    ``unwrapped``; None stands for the same one.
+    """
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
     if len(unwrapped) != len(mag) or len(unwrapped) != len(tes):
         raise ValueError(
             "Number of unwrapped phase images, magnitude images, and echo "
@@ -901,14 +976,21 @@ def compute_field_maps(
 
     def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
         frame = np.stack([echo[..., t] for echo in echoes], axis=-1)
-        return compute_field_map(frame, mag, len(tes), tes_mat, t)
+        mag_frame = t if mag_frames is None else mag_frames[t]
+        return compute_field_map(frame, mag, len(tes), tes_mat, mag_frame)
 
     _fill_field_maps(field_maps, fit_frame)
     # read from a file, they are not needed again: make room for the filters
     echoes.clear()
 
     return _finish_field_maps(
-        field_maps, new_masks, unwrapped[0], border_filt, svd_filt, filtering
+        field_maps,
+        new_masks,
+        unwrapped[0],
+        border_filt,
+        svd_filt,
+        filtering,
+        border_fwhm,
     )
 
 
@@ -948,6 +1030,7 @@ def _finish_field_maps(
     border_filt: tuple[int, int],
     svd_filt: int,
     filtering: bool,
+    border_fwhm: float,
 ) -> nib.Nifti1Image:
     """Filter field maps in place, if asked to, and make an image of them.
 
@@ -964,8 +1047,11 @@ def _finish_field_maps(
                 field_maps.shape[-1],
                 border_filt,
                 svd_filt,
+                border_fwhm,
             )
-    return nib.Nifti1Image(field_maps, grid.affine, grid.header)
+    result = nib.Nifti1Image(field_maps, grid.affine, grid.header)
+    _store_as_float(result)
+    return result
 
 
 def _correct_and_fit(
@@ -1034,6 +1120,7 @@ def unwrap_and_compute_field_maps(
     n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
+    border_fwhm: float = 4.0,
 ) -> nib.Nifti1Image:
     """Unwrap multi-echo phase and compute native-space field maps.
 
@@ -1081,6 +1168,10 @@ def unwrap_and_compute_field_maps(
     phase_in_radians : bool, default False
         Whether the phase is in radians already. It is then used as it is;
         otherwise it is rescaled to ``[-pi, pi]``.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -1094,6 +1185,7 @@ def unwrap_and_compute_field_maps(
     compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
     debug = DebugOptions.resolve(debug, skip=("temporal",))
     n_phase = len(phase)
     with _decompressed_inputs([*phase, *mag], thread_count()) as imgs:
@@ -1117,6 +1209,7 @@ def unwrap_and_compute_field_maps(
                 border_filt,
                 svd_filt,
                 "filtering" not in debug.skip,
+                border_fwhm,
             )
 
         # the corrected phase is to be saved, so all of it has to be kept
@@ -1132,16 +1225,14 @@ def unwrap_and_compute_field_maps(
             debug=debug,
             phase_in_radians=phase_in_radians,
         )
-        # compute_field_maps pairs output frame i with magnitude frame i, so
-        # give it the magnitude frames that were unwrapped (as 4D, for 3D
-        # input) rather than the full input series.
-        return compute_field_maps(
+        return _fit_unwrapped(
             unwrapped_imgs,
             masks_img,
-            _select_frames(mag, frames),
+            _as_series(mag),
             tes,
-            border_filt=border_filt,
-            svd_filt=svd_filt,
-            n_cpus=n_cpus,
-            filtering="filtering" not in debug.skip,
+            border_filt,
+            svd_filt,
+            "filtering" not in debug.skip,
+            border_fwhm,
+            mag_frames=frames,
         )

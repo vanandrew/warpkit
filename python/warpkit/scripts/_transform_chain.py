@@ -53,6 +53,9 @@ class TransformStep:
     format : str or None, optional
         Convention of a field (``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``) or of
         an affine file (``"afni"``, ``"fsl"`` or ``"ants"``). Required for both.
+        An FSL field must hold relative displacements: absolute warps and FNIRT
+        coefficients are not detected. Convert them with ``convertwarp --abs
+        --relout`` or ``fnirtfileutils --withaff``.
     axis : str or None, optional
         Axis a displacement map is along, as ``phase_encoding_axis`` of
         ``apply_warp``. Required for a map.

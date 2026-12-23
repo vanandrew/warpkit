@@ -12,6 +12,7 @@ import argparse
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import partial
 from os import PathLike
 from pathlib import Path
 
@@ -41,6 +42,7 @@ from ._cli import (
     start_logging,
 )
 from ._warp_io import (
+    FrameSeries,
     check_choice,
     frame_to_itk_field,
     read_input_frames,
@@ -71,12 +73,12 @@ class ConvertWarpResult:
 
 
 def _invert_frames(
-    frames: list[nib.Nifti1Image],
+    frames: FrameSeries,
     in_type: str,
     in_format: str,
     axis: str | None,
     verbose: bool,
-) -> tuple[list[nib.Nifti1Image], str, str]:
+) -> tuple[FrameSeries, str, str]:
     """Invert displacement frames.
 
     A single frame is converted to an ITK-format displacement field (a map is
@@ -86,7 +88,7 @@ def _invert_frames(
 
     Parameters
     ----------
-    frames : list[nib.Nifti1Image]
+    frames : FrameSeries
         Single-frame displacement maps (3D) or fields (4D ``(X, Y, Z, 3)``).
     in_type : str
         Type of ``frames``: ``"map"`` or ``"field"``.
@@ -102,7 +104,7 @@ def _invert_frames(
 
     Returns
     -------
-    frames : list[nib.Nifti1Image]
+    frames : FrameSeries
         Inverted frames, in input order.
     post_type : str
         Type of the inverted frames: ``"field"`` for a single frame, ``"map"``
@@ -114,55 +116,65 @@ def _invert_frames(
     n = len(frames)
     if n == 1:
         field_itk = frame_to_itk_field(frames[0], in_type, in_format, axis)
-        return [invert_displacement_field(field_itk, verbose=verbose)], "field", "itk"
+        inverted = invert_displacement_field(field_itk, verbose=verbose)
+        return FrameSeries(1, lambda _i: inverted), "field", "itk"
 
     # N > 1: per-frame -> 1-channel maps -> single batched inversion.
     assert axis is not None
     if in_type == "field":
-        map_frames = [
-            displacement_field_to_map(f, axis=axis, format=in_format) for f in frames
-        ]
+        maps = frames.map(
+            lambda f: displacement_field_to_map(f, axis=axis, format=in_format)
+        )
     else:
-        map_frames = frames
-    template = map_frames[0]
-    stacked = np.stack([f.get_fdata() for f in map_frames], axis=-1).astype(np.float32)
-    stacked_img = nib.Nifti1Image(stacked, template.affine, template.header)
+        maps = frames
+    remaining = iter(maps)
+    first = next(remaining)
+    stacked = np.empty((*first.shape, n), dtype=np.float32, order="F")
+    stacked[..., 0] = first.dataobj
+    for t, frame in enumerate(remaining, 1):
+        if frame.shape != first.shape:
+            raise ValueError(
+                "all frames must have the same shape; "
+                f"got {first.shape} and {frame.shape}"
+            )
+        stacked[..., t] = frame.dataobj
+    stacked_img = nib.Nifti1Image(stacked, first.affine, first.header)
     # the maps are along a voxel axis, so invert in the grid's own frame; with the
     # affine's rotation an oblique grid would be inverted along the wrong direction
     inverted_4d = invert_displacement_maps(
         stacked_img, axis=axis, verbose=verbose, ignore_rotation=True
     )
     inv_data = np.asarray(inverted_4d.dataobj)
-    inverted = [
-        nib.Nifti1Image(inv_data[..., i], inverted_4d.affine, inverted_4d.header)
-        for i in range(n)
-    ]
-    return inverted, "map", in_format
+
+    def get(t: int) -> nib.Nifti1Image:
+        return nib.Nifti1Image(inv_data[..., t], inverted_4d.affine, inverted_4d.header)
+
+    return FrameSeries(n, get), "map", in_format
 
 
-def _convert_frames(
-    frames: list[nib.Nifti1Image],
+def _convert_frame(
+    img: nib.Nifti1Image,
     in_type: str,
     out_type: str,
     in_format: str,
     out_format: str,
     axis: str | None,
-) -> list[nib.Nifti1Image]:
-    """Convert displacement frames to another type or field convention.
+) -> nib.Nifti1Image:
+    """Convert a displacement frame to another type or field convention.
 
     Parameters
     ----------
-    frames : list[nib.Nifti1Image]
-        Single-frame displacement maps (3D) or fields (4D ``(X, Y, Z, 3)``).
+    img : nib.Nifti1Image
+        Single-frame displacement map (3D) or field (4D ``(X, Y, Z, 3)``).
     in_type : str
-        Type of ``frames``: ``"map"`` or ``"field"``.
+        Type of ``img``: ``"map"`` or ``"field"``.
     out_type : str
         Output type: ``"map"`` or ``"field"``.
     in_format : str
-        Convention of input fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        Convention of an input field: ``"itk"``, ``"fsl"``, ``"ants"`` or
         ``"afni"``.
     out_format : str
-        Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
+        Convention of an output field: ``"itk"``, ``"fsl"``, ``"ants"`` or
         ``"afni"``.
     axis : str or None
         Axis the maps are along (a key of
@@ -171,32 +183,17 @@ def _convert_frames(
 
     Returns
     -------
-    list[nib.Nifti1Image]
-        Converted frames, in input order. Frames that need no conversion are
-        returned unchanged.
+    nib.Nifti1Image
+        The converted frame, or ``img`` itself if it needs no conversion.
     """
-    converted: list[nib.Nifti1Image] = []
-    for img in frames:
-        if in_type == "map" and out_type == "map":
-            converted.append(img)
-        elif in_type == "field" and out_type == "field":
-            if in_format == out_format:
-                converted.append(img)
-            else:
-                converted.append(
-                    _convert_warp_image(img, in_type=in_format, out_type=out_format)
-                )
-        elif in_type == "map" and out_type == "field":
-            assert axis is not None
-            converted.append(
-                displacement_map_to_field(img, axis=axis, format=out_format, frame=0)
-            )
-        else:  # field -> map
-            assert axis is not None
-            converted.append(
-                displacement_field_to_map(img, axis=axis, format=in_format)
-            )
-    return converted
+    if in_type == out_type:
+        if in_type == "map" or in_format == out_format:
+            return img
+        return _convert_warp_image(img, in_type=in_format, out_type=out_format)
+    assert axis is not None
+    if in_type == "map":
+        return displacement_map_to_field(img, axis=axis, format=out_format, frame=0)
+    return displacement_field_to_map(img, axis=axis, format=in_format)
 
 
 @limits_cpus()
@@ -318,17 +315,19 @@ def convert_warp(
             verbose=verbose,
         )
 
-    converted = _convert_frames(
-        frames,
-        in_type=post_type,
-        out_type=out_type,
-        in_format=post_format,
-        out_format=to_format,
-        axis=axis,
+    converted = frames.map(
+        partial(
+            _convert_frame,
+            in_type=post_type,
+            out_type=out_type,
+            in_format=post_format,
+            out_format=to_format,
+            axis=axis,
+        )
     )
 
     out_paths_resolved = [Path(str(p)).resolve() for p in output]
-    write_output(converted, [str(p) for p in out_paths_resolved], out_type)
+    write_output(converted, out_paths_resolved, out_type)
     for path in out_paths_resolved:
         logger.info("Saved %s", path)
     return ConvertWarpResult(output=out_paths_resolved)

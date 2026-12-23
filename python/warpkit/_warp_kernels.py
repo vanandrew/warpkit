@@ -181,6 +181,7 @@ def _invert_maps(
         nib.Nifti1Image(new_data, maps_ras.affine, maps_ras.header),
         from_canonical,
     )
+    _store_as_float(inv_displacement_maps)
 
     # return inverted maps
     return inv_displacement_maps
@@ -225,7 +226,7 @@ def invert_displacement_field(
     displacement_field_ras = _reorient(displacement_field, to_canonical)
 
     # get data
-    data = displacement_field_ras.get_fdata()
+    data = displacement_field_ras.get_fdata(caching="unchanged")
 
     # split affine into components
     translations, rotations, zooms = _split_affine(displacement_field_ras.affine)
@@ -289,7 +290,7 @@ def _kernel_field(
     """
     to_canonical, _ = get_ras_orient_transform(transform)
     transform_ras = _reorient(transform, to_canonical)
-    data = transform_ras.get_fdata()
+    data = transform_ras.get_fdata(caching="unchanged")
 
     # drop the singleton frame axis of a 5D (X, Y, Z, 1, 3) field; a plain
     # squeeze would also drop a spatial axis of size 1 (a single-slice image)
@@ -446,7 +447,7 @@ def resample_image(
             labels = np.concatenate([np.zeros(1, values.dtype), values])
             input_data = positions.reshape(input_data.shape) + 1
     else:
-        input_data = input_image_ras.get_fdata()
+        input_data = input_image_ras.get_fdata(caching="unchanged")
     transform_data, tr_origin, tr_rotations, tr_zooms = _kernel_field(transform)
 
     # split affine into components
@@ -522,8 +523,8 @@ def compute_hausdorff_distance(
     image2_ras = _reorient(image2, get_ras_orient_transform(image2)[0])
 
     # get data
-    image1_data = image1_ras.get_fdata()
-    image2_data = image2_ras.get_fdata()
+    image1_data = image1_ras.get_fdata(caching="unchanged")
+    image2_data = image2_ras.get_fdata(caching="unchanged")
 
     # split affine into components
     image1_origin, image1_rotations, image1_zooms = _split_affine(image1_ras.affine)
@@ -568,7 +569,7 @@ def compute_jacobian_determinant(
     displacement_field_ras = _reorient(displacement_field, to_canonical)
 
     # get data
-    data = displacement_field_ras.get_fdata()
+    data = displacement_field_ras.get_fdata(caching="unchanged")
 
     # split affine into components
     origin, rotations, zooms = _split_affine(displacement_field_ras.affine)
@@ -587,6 +588,7 @@ def compute_jacobian_determinant(
         ),
         from_canonical,
     )
+    _store_as_float(jacobian_determinant_image)
 
     # return jacobian determinant
     return jacobian_determinant_image

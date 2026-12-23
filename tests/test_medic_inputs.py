@@ -1,0 +1,442 @@
+"""What MEDIC accepts, what it says about the rest, and what it saves."""
+
+import logging
+import tracemalloc
+from typing import Any
+
+import nibabel as nib
+import numpy as np
+import pytest
+
+import warpkit.distortion as distortion
+from warpkit._svd_filter import svd_filtering
+from warpkit.debug import DebugOptions, DebugWriter
+from warpkit.distortion import medic
+from warpkit.scripts._metadata import frames_without_noise
+from warpkit.scripts._warp_io import write_output
+from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
+from warpkit.scripts.convert_fieldmap import convert_fieldmap
+from warpkit.scripts.medic import main as medic_main
+from warpkit.scripts.medic import medic as medic_to_files
+from warpkit.scripts.unwrap_phase import unwrap_phase as unwrap_to_files
+from warpkit.unwrap import compute_field_maps, unwrap_phases
+from warpkit.utilities import (
+    compute_jacobian_determinant,
+    displacement_field_to_map,
+    displacement_maps_to_field_maps,
+    field_maps_to_displacement_maps,
+)
+
+
+def _first_frames(images, n_frames, change=lambda data: None):
+    """Return the first frames as float32 images in memory, after ``change``."""
+    out = []
+    for img in images:
+        data = np.asarray(img.dataobj[..., :n_frames]).astype(np.float32)
+        change(data)
+        out.append(nib.Nifti1Image(data, img.affine))
+    return out
+
+
+@pytest.fixture
+def acquisition(test_data) -> dict[str, Any]:
+    return {
+        "tes": test_data["tes"],
+        "total_readout_time": test_data["total_readout_time"],
+        "phase_encoding_direction": test_data["phase_encoding_direction"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# saved data types
+# ---------------------------------------------------------------------------
+
+
+def test_medic_saves_what_it_computed(test_data, acquisition, tmp_path):
+    """The outputs used to be saved in the phase images' uint16, with a scale factor."""
+    assert test_data["phase"][0].get_data_dtype() == np.uint16
+    images = medic(test_data["phase"], test_data["mag"], frames=[0, 1], **acquisition)
+    for img in images:
+        path = tmp_path / "saved.nii"
+        img.to_filename(path)
+        saved = nib.Nifti1Image.from_filename(path)
+        assert saved.get_data_dtype() == np.float32
+        np.testing.assert_array_equal(saved.dataobj, img.dataobj)
+        assert np.count_nonzero(np.asarray(saved.dataobj) == 0) > 0
+
+
+def test_unwrapped_phase_is_saved_as_float(test_data):
+    unwrapped, masks = unwrap_phases(
+        test_data["phase"], test_data["mag"], test_data["tes"], frames=[0]
+    )
+    assert [img.get_data_dtype() for img in unwrapped] == [np.float32] * 3
+    native = compute_field_maps(
+        unwrapped,
+        masks,
+        [img.slicer[..., :1] for img in test_data["mag"]],
+        test_data["tes"],
+    )
+    assert native.get_data_dtype() == np.float32
+
+
+def test_conversions_of_integer_images_are_saved_as_float(tmp_path):
+    data = np.arange(125, dtype=np.int16).reshape(5, 5, 5)
+    img = nib.Nifti1Image(data, np.eye(4))
+    field = nib.Nifti1Image(np.stack([data] * 3, axis=-1), np.eye(4))
+    results = [
+        field_maps_to_displacement_maps(img, 0.05, "j"),
+        displacement_maps_to_field_maps(img, 0.05, "j"),
+        displacement_field_to_map(field, axis="j", format="itk"),
+        compute_jacobian_determinant(field),
+    ]
+    assert [r.get_data_dtype() for r in results] == [np.float32] * 4
+    assert img.get_data_dtype() == np.int16
+
+    for frames, names in (([img, img], ["all"]), ([img, img], ["a", "b"])):
+        paths = [str(tmp_path / f"{name}.nii") for name in names]
+        write_output(frames, paths, "map")
+        for path in paths:
+            assert nib.Nifti1Image.from_filename(path).get_data_dtype() == np.float32
+
+
+@pytest.mark.parametrize("stored", [np.int16, np.float32, np.float64])
+def test_output_types_do_not_depend_on_the_input_type(test_data, acquisition, stored):
+    """float32 results used to take 8 bytes per voxel after float64 input."""
+
+    def store(images):
+        out = _first_frames(images, 2)
+        for img in out:
+            img.set_data_dtype(stored)
+        return out
+
+    phase, mag = store(test_data["phase"]), store(test_data["mag"])
+    unwrapped, masks = unwrap_phases(phase, mag, test_data["tes"])
+    results = [*medic(phase, mag, **acquisition), *unwrapped]
+    assert [img.get_data_dtype() for img in results] == [np.float32] * 6
+    assert masks.get_data_dtype() == np.uint8
+
+
+def test_float64_data_is_saved_as_float64():
+    data = np.linspace(0, 1, 27).reshape(3, 3, 3)
+    img = nib.Nifti1Image(data, np.eye(4))
+    assert img.get_data_dtype() == np.float64
+    result = field_maps_to_displacement_maps(img, 0.05, "j")
+    assert result.get_data_dtype() == np.float64
+
+
+def test_debug_images_are_saved_as_computed(tmp_path):
+    grid = nib.Nifti1Image(np.zeros((3, 3, 3), dtype=np.uint16), np.eye(4))
+    writer = DebugWriter(DebugOptions(directory=tmp_path), grid)
+    data = np.linspace(-1, 1, 27, dtype=np.float32).reshape(3, 3, 3)
+    writer.save("offset", data, 0)
+    (path,) = tmp_path.iterdir()
+    saved = nib.Nifti1Image.from_filename(path)
+    assert saved.get_data_dtype() == np.float32
+    np.testing.assert_array_equal(saved.dataobj, data)
+    path.unlink()
+
+    masks = np.array([0, 1, 2] * 9, dtype=np.int8).reshape(3, 3, 3)
+    writer.save("masks", masks)
+    (path,) = tmp_path.iterdir()
+    saved = nib.Nifti1Image.from_filename(path)
+    assert saved.get_data_dtype() == np.uint8
+    np.testing.assert_array_equal(saved.dataobj, masks)
+
+
+# ---------------------------------------------------------------------------
+# noise frames
+# ---------------------------------------------------------------------------
+
+
+def test_noise_frames_are_never_read(test_data_paths, acquisition, tmp_path):
+    """Leaving frames out gives what a file without them gives."""
+    inputs: dict[str, Any] = {
+        "phase": test_data_paths["phase"],
+        "magnitude": test_data_paths["mag"],
+    }
+    trimmed = medic_to_files(
+        **inputs, **acquisition, noise_frames=12, out_prefix=tmp_path / "trimmed"
+    )
+    short: dict[str, Any] = {
+        key: [nib.Nifti1Image.from_filename(p).slicer[..., :3] for p in paths]
+        for key, paths in inputs.items()
+    }
+    expected = medic_to_files(**short, **acquisition, out_prefix=tmp_path / "short")
+    for name in ("fieldmap_native", "displacement_map", "fieldmap"):
+        a, b = (
+            nib.Nifti1Image.from_filename(getattr(r, name)) for r in (trimmed, expected)
+        )
+        assert a.shape[-1] == 3
+        np.testing.assert_array_equal(a.dataobj, b.dataobj)
+
+
+@pytest.mark.parametrize("command", ["medic", "unwrap_phase"])
+def test_noise_frames_do_not_load_the_series(
+    test_data_paths, acquisition, tmp_path, monkeypatch, command
+):
+    """The frames kept used to be copied into memory first, as float64."""
+    inputs: dict[str, Any] = {"phase": [], "magnitude": []}
+    for key, paths in (
+        ("phase", test_data_paths["phase"]),
+        ("magnitude", test_data_paths["mag"]),
+    ):
+        for i, path in enumerate(paths):
+            source = nib.Nifti1Image.from_filename(path)
+            copy = tmp_path / f"{key}{i}.nii"
+            source.to_filename(copy)
+            inputs[key].append(copy)
+    n_voxels = np.prod(nib.Nifti1Image.from_filename(inputs["phase"][0]).shape)
+
+    class ReachedError(Exception):
+        pass
+
+    def stop(phase, mag, *args, frames, **kwargs):
+        assert frames == list(range(14))
+        assert phase[0].shape[-1] == mag[0].shape[-1] == 15
+        raise ReachedError
+
+    import warpkit.scripts.medic as medic_script
+    import warpkit.scripts.unwrap_phase as unwrap_script
+
+    monkeypatch.setattr(medic_script, "_medic_distortion", stop)
+    monkeypatch.setattr(unwrap_script, "unwrap_phases", stop)
+    run, parameters = {
+        "medic": (medic_to_files, acquisition),
+        "unwrap_phase": (unwrap_to_files, {"tes": acquisition["tes"]}),
+    }[command]
+    tracemalloc.start()
+    try:
+        with pytest.raises(ReachedError):
+            run(**inputs, **parameters, noise_frames=1, out_prefix=tmp_path / "out")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # less than a single echo in its two bytes per voxel
+    assert peak < 2 * n_voxels
+
+
+def test_frames_without_noise_checks_every_image():
+    series = nib.Nifti1Image(np.zeros((2, 2, 2, 5), dtype=np.float32), np.eye(4))
+    volume = nib.Nifti1Image(np.zeros((2, 2, 2), dtype=np.float32), np.eye(4))
+    assert frames_without_noise([series], 0) is None
+    assert frames_without_noise([series], 2) == [0, 1, 2]
+    with pytest.raises(ValueError, match="requires 4D images; image #1"):
+        frames_without_noise([series, volume], 1)
+
+
+# ---------------------------------------------------------------------------
+# NaN and infinite values
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["phase", "mag"])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_non_finite_background_counts_as_zero(
+    test_data, acquisition, caplog, which, value
+):
+    def put(what):
+        def change(data):
+            data[0, 0, 0, 0] = what
+
+        return change
+
+    def run(what):
+        images = {k: _first_frames(test_data[k], 2) for k in ("phase", "mag")}
+        images[which] = _first_frames(test_data[which], 2, put(what))
+        return medic(**images, **acquisition)
+
+    # a phase of 0 is the middle of the range, which goes from -4096 to 4094
+    expected = run(-1.0 if which == "phase" else 0.0)
+    with caplog.at_level(logging.WARNING, logger="warpkit"):
+        caplog.clear()
+        result = run(value)
+    for a, b in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(a.dataobj, b.dataobj)
+    messages = [r.message for r in caplog.records if "NaN" in r.message]
+    assert len(messages) == 1
+    assert "1 of 2 frames" in messages[0]
+
+
+def test_phase_without_finite_values_is_an_error(test_data, acquisition):
+    def erase(data):
+        data[..., 0] = np.nan
+
+    phase = _first_frames(test_data["phase"], 2, erase)
+    mag = _first_frames(test_data["mag"], 2)
+    with pytest.raises(ValueError, match="frame 0 has no finite values"):
+        medic(phase, mag, **acquisition)
+
+
+# ---------------------------------------------------------------------------
+# wrong parameters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"frames": [0, 7]}, r"frames \[7\] are out of range; .* 2 frame"),
+        ({"frames": [-3]}, r"frames \[-3\] are out of range"),
+        ({"frames": []}, "frames is empty"),
+        ({"tes": [14.0, 14.0]}, "its own echo time; got 14, 14 ms"),
+        ({"tes": [14.0]}, "at least two echoes"),
+        ({"tes": []}, "at least two echoes are needed; got 0"),
+    ],
+)
+def test_wrong_frames_and_echo_times_are_named(monkeypatch, change, match):
+    """Before any work, and without blaming noise frames."""
+    img = nib.Nifti1Image(np.zeros((4, 4, 4, 2), dtype=np.float32), np.eye(4))
+    parameters: dict[str, Any] = {"tes": [14.0, 38.0], "frames": None, **change}
+    images = [img] * max(1, len(parameters["tes"]))
+    with pytest.raises(ValueError, match=match):
+        unwrap_phases(images, images, **parameters)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("unwrapping started before validation")
+
+    monkeypatch.setattr(distortion, "unwrap_and_compute_field_maps", fail)
+    with pytest.raises(ValueError, match=match):
+        medic(
+            images,
+            images,
+            total_readout_time=0.05,
+            phase_encoding_direction="j",
+            **parameters,
+        )
+
+
+def test_frames_can_count_from_the_end(test_data):
+    last, _ = unwrap_phases(
+        test_data["phase"], test_data["mag"], test_data["tes"], frames=[-1]
+    )
+    expected, _ = unwrap_phases(
+        test_data["phase"], test_data["mag"], test_data["tes"], frames=[14]
+    )
+    np.testing.assert_array_equal(last[0].dataobj, expected[0].dataobj)
+
+
+@pytest.mark.parametrize(("readout_time", "warns"), [(50.0, True), (0.05, False)])
+def test_readout_time_in_ms_gives_a_warning(tmp_path, caplog, readout_time, warns):
+    img = nib.Nifti1Image(np.ones((4, 4, 4, 3), dtype=np.float32), np.eye(4))
+    with caplog.at_level(logging.WARNING, logger="warpkit"):
+        convert_fieldmap(
+            input=[img],
+            output=[tmp_path / "out.nii"],
+            from_type="fieldmap",
+            to_type="map",
+            total_readout_time=readout_time,
+            phase_encoding_direction="j",
+        )
+    messages = [r.message for r in caplog.records if "readout time" in r.message]
+    assert len(messages) == warns
+
+
+# ---------------------------------------------------------------------------
+# SVD filter settings
+# ---------------------------------------------------------------------------
+
+
+def _medic_command(test_data_paths, out_prefix, *options):
+    return [
+        "wk-medic",
+        "--magnitude",
+        *test_data_paths["mag"],
+        "--phase",
+        *test_data_paths["phase"],
+        "--metadata",
+        *test_data_paths["metadata"],
+        "--out-prefix",
+        str(out_prefix),
+        *options,
+    ]
+
+
+def test_medic_command_passes_on_the_svd_settings(
+    monkeypatch, test_data, acquisition, test_data_paths, tmp_path
+):
+    settings: dict[str, Any] = {
+        "border_filt": (2, 3),
+        "border_fwhm": 8.0,
+        "svd_filt": 4,
+    }
+    options = ["--border-filt", "2", "3", "--border-fwhm", "8", "--svd-filt", "4"]
+    options += ["-f", "9"]
+    monkeypatch.setattr(
+        "sys.argv", _medic_command(test_data_paths, tmp_path / "out", *options)
+    )
+    medic_main()
+    saved = nib.Nifti1Image.from_filename(tmp_path / "out_fieldmaps_native.nii")
+
+    def run(**kwargs):
+        return medic(
+            test_data["phase"],
+            test_data["mag"],
+            frames=list(range(6)),
+            **acquisition,
+            **kwargs,
+        )[0]
+
+    np.testing.assert_array_equal(saved.dataobj, run(**settings).dataobj)
+    for name in settings:
+        others = {k: v for k, v in settings.items() if k != name}
+        assert not np.array_equal(saved.dataobj, run(**others).dataobj)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--svd-filt", "0"], "--svd-filt must be at least 1; got 0"),
+        (["--border-filt", "0", "5"], "--border-filt must be at least 1"),
+        (["--border-fwhm", "-1"], "--border-fwhm must be 0 mm or more; got -1"),
+        (["--border-fwhm", "nan"], "--border-fwhm must be 0 mm or more"),
+    ],
+)
+def test_invalid_svd_settings_are_errors(
+    monkeypatch, capsys, test_data_paths, tmp_path, options, message
+):
+    """Keeping no components used to give field maps of 0."""
+    command = _medic_command(test_data_paths, tmp_path / "out", *options)
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit):
+        medic_main()
+    assert message in capsys.readouterr().err
+
+    mag = test_data_paths["mag"]
+    command[0] = "wk-compute-fieldmap"
+    command[command.index("--phase")] = "--unwrapped"
+    monkeypatch.setattr("sys.argv", [*command, "--masks", mag[0]])
+    with pytest.raises(SystemExit):
+        compute_fieldmap_main()
+    assert message in capsys.readouterr().err
+
+
+def test_skipped_svd_filters_are_logged(caplog):
+    field_maps = np.ones((3, 3, 3, 4), dtype=np.float32)
+    masks = np.full(field_maps.shape, 2, dtype=np.int8)
+    with caplog.at_level(logging.INFO, logger="warpkit"):
+        svd_filtering(field_maps, masks, 2.0, 4, (1, 3), 10)
+    assert [r.message for r in caplog.records] == [
+        "Skipping the global SVD filter: it needs 10 frames, there are 4"
+    ]
+
+
+def test_border_fwhm_sets_the_smoothing():
+    """In mm, 4 by default as before it could be set, and none for 0."""
+    rng = np.random.default_rng(0)
+    data = rng.normal(0.0, 20.0, (8, 8, 8, 6)).astype(np.float32)
+    masks = np.full(data.shape, 2, dtype=np.int8)
+    masks[:2] = 1
+
+    def run(series, voxel_size, **kwargs):
+        out = series.copy()
+        svd_filtering(out, masks, voxel_size, 6, (6, 6), 6, **kwargs)
+        return out
+
+    np.testing.assert_array_equal(run(data, 2.0), run(data, 2.0, border_fwhm=4))
+    np.testing.assert_array_equal(
+        run(data, 2.0, border_fwhm=6), run(data, 3.0, border_fwhm=9)
+    )
+    # every component is kept, so only the smoothing can change anything
+    np.testing.assert_allclose(run(data, 2.0, border_fwhm=0), data, atol=1e-4)
+    border = [run(data, 2.0, border_fwhm=w)[:2].std() for w in (0, 2, 4, 8)]
+    assert border == sorted(border, reverse=True)

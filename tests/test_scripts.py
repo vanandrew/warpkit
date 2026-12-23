@@ -700,7 +700,7 @@ def test_unwrap_phase_metadata_missing_echotime(argv, capsys, tmp_path):
 
 def test_medic_noiseframes_consumes_all_frames(argv, capsys, tmp_path):
     """``-f`` >= n_frames now raises a clean parser error in medic too: the
-    check moved into ``trim_noise_frames`` so every caller is protected from
+    check is in ``frames_without_noise`` so every caller is protected from
     silently producing an empty 4D series."""
     mag = _write_nifti(tmp_path / "m.nii", (4, 4, 4, 5))
     phase = _write_nifti(tmp_path / "p.nii", (4, 4, 4, 5))
@@ -1812,11 +1812,12 @@ def _vector_intent_frame(shape=(4, 4, 4)) -> nib.Nifti1Image:
     return img
 
 
-def test_bundle_frames_to_3d_series_clears_vector_intent():
-    from warpkit.scripts._warp_io import bundle_frames_to_3d_series
+def test_write_output_map_series_clears_vector_intent(tmp_path):
+    from warpkit.scripts._warp_io import write_output
 
-    frames = [_vector_intent_frame() for _ in range(3)]
-    bundled = bundle_frames_to_3d_series(frames)
+    path = str(tmp_path / "series.nii")
+    write_output([_vector_intent_frame() for _ in range(3)], [path], "map")
+    bundled = _load(path)
     assert bundled.shape == (4, 4, 4, 3)
     assert bundled.header.get_intent()[0] != "vector"
 

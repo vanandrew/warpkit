@@ -15,6 +15,8 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
+from ._warp_formats import _store_as_float
+
 # Intermediate images that can be saved, with the names of their files.
 _FILE_NAMES = {
     "offset": "phase_offset{}.nii",
@@ -134,4 +136,10 @@ class DebugWriter:
         if name not in self._options.save:
             return
         path = Path(self._options.directory) / _FILE_NAMES[name].format(index)
-        nib.Nifti1Image(np.asarray(data), self._affine, self._header).to_filename(path)
+        img = nib.Nifti1Image(np.asarray(data), self._affine, self._header)
+        # the header is an input's: its data type does not suit these images
+        if np.issubdtype(data.dtype, np.integer):
+            img.set_data_dtype(np.uint8)  # masks, with values up to 2
+        else:
+            _store_as_float(img)
+        img.to_filename(path)

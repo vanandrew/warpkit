@@ -322,7 +322,7 @@ def _convert_components(
     if np.abs(matrix - rounded).max() < 1e-6:
         matrix = rounded
 
-    data = np.asarray(warp.get_fdata())
+    data = np.asarray(warp.get_fdata(caching="unchanged"))
     # drop only the singleton frame axis of a 5D warp, so a spatial axis of
     # size 1 (a single-slice image) is kept
     if data.ndim == 5:
@@ -485,13 +485,14 @@ def displacement_field_to_map(
     reorient_sign = float(to_canonical_arr[axis_code, 1])
     map_field_sign = _MAP_FIELD_SIGN
 
-    data = field_ras.get_fdata()
+    data = field_ras.get_fdata(caching="unchanged")
     map_data = data[..., ras_axis_code] * (reorient_sign * map_field_sign)
     # Drop the vector intent so downstream tools don't misread the 1-channel
     # result as a field.
     map_header = field_ras.header.copy()
     map_header.set_intent("none", (), "")
     map_ras = nib.Nifti1Image(map_data, field_ras.affine, map_header)
+    _store_as_float(map_ras)
     return _reorient(map_ras, from_canonical)
 
 
@@ -535,14 +536,16 @@ def _store_as_float(img: nib.Nifti1Image) -> None:
     type. nibabel would then save them as scaled integers. That loses precision
     (an 8-bit header leaves 256 levels), and ITK does not apply the scaling to
     vector images, so ANTs would read a displacement field's raw integers as mm.
+    A float64 header would double the size of float32 results for nothing.
 
     Parameters
     ----------
     img : nibabel.Nifti1Image
-        Image whose header is set to float32, unless its data type is already
-        floating point. Its data is not touched.
+        Image whose header is set to float32, or left at float64 if its data is
+        float64 too. Its data is not touched.
     """
-    if not np.issubdtype(img.get_data_dtype(), np.floating):
+    data_dtype = _read_slice(img.dataobj, (slice(1),) * img.ndim).dtype
+    if not (img.get_data_dtype() == np.float64 and data_dtype == np.float64):
         img.set_data_dtype(np.float32)
 
 

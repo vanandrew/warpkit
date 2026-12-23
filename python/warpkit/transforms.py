@@ -141,7 +141,8 @@ def field_to_itk(
     ----------
     warp : nibabel.Nifti1Image
         Displacement field in mm, shape ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``.
-        FSL fields must hold relative displacements, not coefficients.
+        FSL fields must hold relative displacements, not absolute ones or FNIRT
+        coefficients.
     format : str
         Convention of ``warp``: ``"itk"``, ``"fsl"``, ``"ants"`` or ``"afni"``.
     moving : nibabel.Nifti1Image

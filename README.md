@@ -108,6 +108,8 @@ Returns are `nibabel.Nifti1Image` objects:
 
 Phase can be in any units: its lowest and highest values are rescaled to -π and π. If yours is in radians already, pass `phase_in_radians=True` (`--phase-in-radians` for `wk-medic` and `wk-unwrap-phase`) to use it as it is. This matters when the values do not reach ±π, because rescaling would then stretch them.
 
+The field maps are denoised by keeping only their strongest temporal components (SVD). `svd_filt` (`--svd-filt`, default 10) is the number kept in the whole mask: fewer give smoother field maps, more keep faster changes. `border_filt` (`--border-filt`, default 1 and 5) sets it for two earlier passes over only the voxels around the edge of the brain. Before the first of them, the field maps are smoothed with a Gaussian of `border_fwhm` mm (`--border-fwhm`, default 4). A filter is skipped when the run has fewer frames than components. `wk-medic` and `wk-compute-fieldmap` have all three options.
+
 To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
 
 ```python
@@ -233,6 +235,17 @@ wk-apply-warp \
   to; motion correction, with one affine per frame, does not need it. Add
   `invert=true` to apply an affine backwards.
 - **Frames**: each step has one transform, or one for every input frame.
+- **FSL warps**: a field must hold relative displacements in mm. warpkit does not
+  detect the other kinds of FSL warp, so convert them first:
+
+  ```bash
+  # absolute warp
+  convertwarp --ref=ref.nii.gz --warp1=absolute.nii.gz --abs --relout --out=field.nii.gz
+  # FNIRT coefficients (fnirt --cout), with FNIRT's affine included
+  fnirtfileutils --in=coefficients.nii.gz --ref=ref.nii.gz --withaff --out=field.nii.gz
+  ```
+
+  `ref.nii.gz` is the image the warp leads to.
 
 Convert MEDIC's per-frame displacement maps into per-frame ANTs-format
 displacement fields:

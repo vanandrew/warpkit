@@ -15,6 +15,7 @@ from os import PathLike
 
 import nibabel as nib
 
+from warpkit._fieldmaps import _warn_long_readout
 from warpkit.concurrency import limits_cpus
 from warpkit.unwrap import compute_field_maps
 from warpkit.utilities import reconstruct_displacement_and_field_maps
@@ -22,9 +23,11 @@ from warpkit.utilities import reconstruct_displacement_and_field_maps
 from . import epilog
 from ._cli import (
     add_n_cpus_arg,
+    add_svd_args,
     add_trt_pe_args,
     add_verbose_arg,
     add_version_arg,
+    name_svd_flags,
     start_logging,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
@@ -48,6 +51,7 @@ def compute_fieldmap(
     border_filt: Sequence[int] = (1, 5),
     svd_filt: int = 10,
     n_cpus: int | None = None,
+    border_fwhm: float = 4.0,
 ) -> ComputeFieldmapResult:
     """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
@@ -92,6 +96,10 @@ def compute_fieldmap(
         Number of SVD components for global denoising of the field maps.
     n_cpus : int or None, optional
         Most CPUs to use, for everything (default: 4).
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -107,7 +115,8 @@ def compute_fieldmap(
     ------
     ValueError
         If the numbers of echo times, unwrapped images and magnitude images
-        differ; if ``border_filt`` does not have exactly two elements; if
+        differ; if ``border_filt`` does not have exactly two elements; if it
+        or ``svd_filt`` is less than 1; if ``border_fwhm`` is negative; if
         ``metadata`` is combined with any of ``tes``, ``total_readout_time``
         or ``phase_encoding_direction``, or neither source is complete; or if
         a sidecar lacks a required key.
@@ -125,6 +134,7 @@ def compute_fieldmap(
         require_trt_pe=True,
     )
     assert trt is not None and ped is not None
+    _warn_long_readout(trt)
 
     if len(tes_ms) != len(unwrapped) or len(tes_ms) != len(magnitude):
         raise ValueError(
@@ -152,6 +162,7 @@ def compute_fieldmap(
         list(tes_ms),
         border_filt=border_filt_tuple,
         svd_filt=svd_filt,
+        border_fwhm=border_fwhm,
         n_cpus=n_cpus,
     )
 
@@ -227,20 +238,7 @@ def main() -> None:
         required=True,
         help="Prefix for output field maps and displacement maps.",
     )
-    parser.add_argument(
-        "--border-filt",
-        nargs=2,
-        type=int,
-        default=(1, 5),
-        metavar=("PASS1", "PASS2"),
-        help="SVD components for the two-pass border filter (default: 1 5).",
-    )
-    parser.add_argument(
-        "--svd-filt",
-        type=int,
-        default=10,
-        help="SVD components for global denoising (default: 10).",
-    )
+    add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_verbose_arg(parser)
 
@@ -259,7 +257,8 @@ def main() -> None:
             metadata=args.metadata,
             border_filt=tuple(args.border_filt),
             svd_filt=args.svd_filt,
+            border_fwhm=args.border_fwhm,
             n_cpus=args.n_cpus,
         )
     except ValueError as e:
-        parser.error(str(e))
+        parser.error(name_svd_flags(str(e)))
