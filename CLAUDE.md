@@ -48,7 +48,7 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   live by subject in private modules: `_masks.py` (brain masks, morphology),
   `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
   an image that takes its header from an input needs `_store_as_float`, or it is
-  saved in the input's integer type),
+  saved in the input's data type),
   `_warp_kernels.py` (inversion, composition, resampling, Jacobian) and
   `_fieldmaps.py` (Hz to mm and back). A new public helper needs a line in
   its `__all__`. Inside the package, import private names from the module that

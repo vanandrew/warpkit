@@ -10,6 +10,7 @@ import pytest
 
 import warpkit.distortion as distortion
 from warpkit._svd_filter import svd_filtering
+from warpkit.debug import DebugOptions, DebugWriter
 from warpkit.distortion import medic
 from warpkit.scripts._metadata import frames_without_noise
 from warpkit.scripts._warp_io import write_output
@@ -96,6 +97,50 @@ def test_conversions_of_integer_images_are_saved_as_float(tmp_path):
         write_output(frames, paths, "map")
         for path in paths:
             assert nib.Nifti1Image.from_filename(path).get_data_dtype() == np.float32
+
+
+@pytest.mark.parametrize("stored", [np.int16, np.float32, np.float64])
+def test_output_types_do_not_depend_on_the_input_type(test_data, acquisition, stored):
+    """float32 results used to take 8 bytes per voxel after float64 input."""
+
+    def store(images):
+        out = _first_frames(images, 2)
+        for img in out:
+            img.set_data_dtype(stored)
+        return out
+
+    phase, mag = store(test_data["phase"]), store(test_data["mag"])
+    unwrapped, masks = unwrap_phases(phase, mag, test_data["tes"])
+    results = [*medic(phase, mag, **acquisition), *unwrapped]
+    assert [img.get_data_dtype() for img in results] == [np.float32] * 6
+    assert masks.get_data_dtype() == np.uint8
+
+
+def test_float64_data_is_saved_as_float64():
+    data = np.linspace(0, 1, 27).reshape(3, 3, 3)
+    img = nib.Nifti1Image(data, np.eye(4))
+    assert img.get_data_dtype() == np.float64
+    result = field_maps_to_displacement_maps(img, 0.05, "j")
+    assert result.get_data_dtype() == np.float64
+
+
+def test_debug_images_are_saved_as_computed(tmp_path):
+    grid = nib.Nifti1Image(np.zeros((3, 3, 3), dtype=np.uint16), np.eye(4))
+    writer = DebugWriter(DebugOptions(directory=tmp_path), grid)
+    data = np.linspace(-1, 1, 27, dtype=np.float32).reshape(3, 3, 3)
+    writer.save("offset", data, 0)
+    (path,) = tmp_path.iterdir()
+    saved = nib.Nifti1Image.from_filename(path)
+    assert saved.get_data_dtype() == np.float32
+    np.testing.assert_array_equal(saved.dataobj, data)
+    path.unlink()
+
+    masks = np.array([0, 1, 2] * 9, dtype=np.int8).reshape(3, 3, 3)
+    writer.save("masks", masks)
+    (path,) = tmp_path.iterdir()
+    saved = nib.Nifti1Image.from_filename(path)
+    assert saved.get_data_dtype() == np.uint8
+    np.testing.assert_array_equal(saved.dataobj, masks)
 
 
 # ---------------------------------------------------------------------------
@@ -235,13 +280,14 @@ def test_phase_without_finite_values_is_an_error(test_data, acquisition):
         ({"frames": []}, "frames is empty"),
         ({"tes": [14.0, 14.0]}, "its own echo time; got 14, 14 ms"),
         ({"tes": [14.0]}, "at least two echoes"),
+        ({"tes": []}, "at least two echoes are needed; got 0"),
     ],
 )
 def test_wrong_frames_and_echo_times_are_named(monkeypatch, change, match):
     """Before any work, and without blaming noise frames."""
     img = nib.Nifti1Image(np.zeros((4, 4, 4, 2), dtype=np.float32), np.eye(4))
     parameters: dict[str, Any] = {"tes": [14.0, 38.0], "frames": None, **change}
-    images = [img] * len(parameters["tes"])
+    images = [img] * max(1, len(parameters["tes"]))
     with pytest.raises(ValueError, match=match):
         unwrap_phases(images, images, **parameters)
 
@@ -308,8 +354,13 @@ def _medic_command(test_data_paths, out_prefix, *options):
 def test_medic_command_passes_on_the_svd_settings(
     monkeypatch, test_data, acquisition, test_data_paths, tmp_path
 ):
-    settings = {"border_filt": (2, 3), "svd_filt": 4}
-    options = ["--border-filt", "2", "3", "--svd-filt", "4", "-f", "9"]
+    settings: dict[str, Any] = {
+        "border_filt": (2, 3),
+        "border_fwhm": 8.0,
+        "svd_filt": 4,
+    }
+    options = ["--border-filt", "2", "3", "--border-fwhm", "8", "--svd-filt", "4"]
+    options += ["-f", "9"]
     monkeypatch.setattr(
         "sys.argv", _medic_command(test_data_paths, tmp_path / "out", *options)
     )
@@ -336,12 +387,14 @@ def test_medic_command_passes_on_the_svd_settings(
     [
         (["--svd-filt", "0"], "--svd-filt must be at least 1; got 0"),
         (["--border-filt", "0", "5"], "--border-filt must be at least 1"),
+        (["--border-fwhm", "-1"], "--border-fwhm must be 0 mm or more; got -1"),
+        (["--border-fwhm", "nan"], "--border-fwhm must be 0 mm or more"),
     ],
 )
-def test_no_svd_components_is_an_error(
+def test_invalid_svd_settings_are_errors(
     monkeypatch, capsys, test_data_paths, tmp_path, options, message
 ):
-    """Keeping none used to give field maps of 0."""
+    """Keeping no components used to give field maps of 0."""
     command = _medic_command(test_data_paths, tmp_path / "out", *options)
     monkeypatch.setattr("sys.argv", command)
     with pytest.raises(SystemExit):
@@ -365,3 +418,25 @@ def test_skipped_svd_filters_are_logged(caplog):
     assert [r.message for r in caplog.records] == [
         "Skipping the global SVD filter: it needs 10 frames, there are 4"
     ]
+
+
+def test_border_fwhm_sets_the_smoothing():
+    """In mm, 4 by default as before it could be set, and none for 0."""
+    rng = np.random.default_rng(0)
+    data = rng.normal(0.0, 20.0, (8, 8, 8, 6)).astype(np.float32)
+    masks = np.full(data.shape, 2, dtype=np.int8)
+    masks[:2] = 1
+
+    def run(series, voxel_size, **kwargs):
+        out = series.copy()
+        svd_filtering(out, masks, voxel_size, 6, (6, 6), 6, **kwargs)
+        return out
+
+    np.testing.assert_array_equal(run(data, 2.0), run(data, 2.0, border_fwhm=4))
+    np.testing.assert_array_equal(
+        run(data, 2.0, border_fwhm=6), run(data, 3.0, border_fwhm=9)
+    )
+    # every component is kept, so only the smoothing can change anything
+    np.testing.assert_allclose(run(data, 2.0, border_fwhm=0), data, atol=1e-4)
+    border = [run(data, 2.0, border_fwhm=w)[:2].std() for w in (0, 2, 4, 8)]
+    assert border == sorted(border, reverse=True)

@@ -536,14 +536,16 @@ def _store_as_float(img: nib.Nifti1Image) -> None:
     type. nibabel would then save them as scaled integers. That loses precision
     (an 8-bit header leaves 256 levels), and ITK does not apply the scaling to
     vector images, so ANTs would read a displacement field's raw integers as mm.
+    A float64 header would double the size of float32 results for nothing.
 
     Parameters
     ----------
     img : nibabel.Nifti1Image
-        Image whose header is set to float32, unless its data type is already
-        floating point. Its data is not touched.
+        Image whose header is set to float32, or left at float64 if its data is
+        float64 too. Its data is not touched.
     """
-    if not np.issubdtype(img.get_data_dtype(), np.floating):
+    data_dtype = _read_slice(img.dataobj, (slice(1),) * img.ndim).dtype
+    if not (img.get_data_dtype() == np.float64 and data_dtype == np.float64):
         img.set_data_dtype(np.float32)
 
 

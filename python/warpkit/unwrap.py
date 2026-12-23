@@ -52,7 +52,7 @@ from ._masks import (
 )
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
-from ._svd_filter import _check_components, svd_filtering
+from ._svd_filter import _check_filter_settings, svd_filtering
 from ._warp_formats import _store_as_float
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
@@ -527,6 +527,8 @@ def _unwrap_frames(
     The first part of :func:`unwrap_phases`, which describes the parameters and
     the errors raised. Saves the masks if ``options`` asks for them.
     """
+    _check_echo_times(tes)
+
     # check tes if < 0.1, tell user they probably need to convert to ms
     if np.min(tes) < 0.1:
         logger.warning(
@@ -551,6 +553,8 @@ def _unwrap_frames(
                 and np.allclose(p2.shape, m2.shape, rtol=1e-3, atol=1e-3)
             ):
                 raise ValueError("Affines/Shapes of images do not all match.")
+
+    _check_frames(frames, phase[0])
 
     # check if data is 4D or 3D
     if len(phase[0].shape) == 3:
@@ -577,8 +581,6 @@ def _unwrap_frames(
         raise ValueError(
             "Number of echo times must equal number of mag and phase images."
         )
-    _check_echo_times(tes)
-    _check_frames(frames, phase[0])
 
     debug_writer = DebugWriter(options, phase[0])
 
@@ -850,6 +852,8 @@ def unwrap_phases(
         _store_as_float(img)
     mag_grid = unwrapped.mag[unwrapped.given_order[0]]
     masks_img = nib.Nifti1Image(unwrapped.masks, mag_grid.affine, mag_grid.header)
+    # not in the data type of the magnitude, which can take 8 bytes per voxel
+    masks_img.set_data_dtype(np.uint8)
     return unwrapped_imgs, masks_img
 
 
@@ -863,6 +867,7 @@ def compute_field_maps(
     svd_filt: int = 10,
     n_cpus: int | None = None,
     filtering: bool = True,
+    border_fwhm: float = 4.0,
 ) -> nib.Nifti1Image:
     """Compute native-space B0 field maps from unwrapped phase.
 
@@ -898,6 +903,10 @@ def compute_field_maps(
     filtering : bool, default True
         Whether to denoise the field maps. If False, ``border_filt`` and
         ``svd_filt`` are not used.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -909,10 +918,11 @@ def compute_field_maps(
     ------
     ValueError
         If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
-        is not 4D with the spatial shape and frame count of ``unwrapped``, or
-        if ``border_filt`` or ``svd_filt`` is less than 1.
+        is not 4D with the spatial shape and frame count of ``unwrapped``, if
+        ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
+        is negative.
     """
-    _check_components(border_filt, svd_filt)
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
     if len(unwrapped) != len(mag) or len(unwrapped) != len(tes):
         raise ValueError(
             "Number of unwrapped phase images, magnitude images, and echo "
@@ -945,7 +955,13 @@ def compute_field_maps(
     echoes.clear()
 
     return _finish_field_maps(
-        field_maps, new_masks, unwrapped[0], border_filt, svd_filt, filtering
+        field_maps,
+        new_masks,
+        unwrapped[0],
+        border_filt,
+        svd_filt,
+        filtering,
+        border_fwhm,
     )
 
 
@@ -985,6 +1001,7 @@ def _finish_field_maps(
     border_filt: tuple[int, int],
     svd_filt: int,
     filtering: bool,
+    border_fwhm: float,
 ) -> nib.Nifti1Image:
     """Filter field maps in place, if asked to, and make an image of them.
 
@@ -1001,6 +1018,7 @@ def _finish_field_maps(
                 field_maps.shape[-1],
                 border_filt,
                 svd_filt,
+                border_fwhm,
             )
     result = nib.Nifti1Image(field_maps, grid.affine, grid.header)
     _store_as_float(result)
@@ -1073,6 +1091,7 @@ def unwrap_and_compute_field_maps(
     n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
+    border_fwhm: float = 4.0,
 ) -> nib.Nifti1Image:
     """Unwrap multi-echo phase and compute native-space field maps.
 
@@ -1120,6 +1139,10 @@ def unwrap_and_compute_field_maps(
     phase_in_radians : bool, default False
         Whether the phase is in radians already. It is then used as it is;
         otherwise it is rescaled to ``[-pi, pi]``.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -1133,7 +1156,7 @@ def unwrap_and_compute_field_maps(
     compute_field_maps : Field map fitting and SVD filtering stage.
     """
     del border_size  # accepted for back-compat; not consumed by either stage
-    _check_components(border_filt, svd_filt)
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
     debug = DebugOptions.resolve(debug, skip=("temporal",))
     n_phase = len(phase)
     with _decompressed_inputs([*phase, *mag], thread_count()) as imgs:
@@ -1157,6 +1180,7 @@ def unwrap_and_compute_field_maps(
                 border_filt,
                 svd_filt,
                 "filtering" not in debug.skip,
+                border_fwhm,
             )
 
         # the corrected phase is to be saved, so all of it has to be kept
@@ -1184,4 +1208,5 @@ def unwrap_and_compute_field_maps(
             svd_filt=svd_filt,
             n_cpus=n_cpus,
             filtering="filtering" not in debug.skip,
+            border_fwhm=border_fwhm,
         )

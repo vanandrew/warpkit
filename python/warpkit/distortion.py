@@ -18,7 +18,7 @@ from warpkit._inputs import (
     _require_affines,
     _same_affine,
 )
-from warpkit._svd_filter import _check_components
+from warpkit._svd_filter import _check_filter_settings
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
@@ -39,6 +39,7 @@ def medic(
     n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
+    border_fwhm: float = 4.0,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
     """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
@@ -94,6 +95,10 @@ def medic(
     phase_in_radians : bool, default False
         Whether the phase is in radians already. It is then used as it is;
         otherwise it is rescaled to ``[-pi, pi]``.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -120,10 +125,10 @@ def medic(
         have different lengths, if the affines or shapes differ between
         echoes, if there are fewer than two echoes or two with the same echo
         time, if ``frames`` is empty or out of range, if ``border_filt`` or
-        ``svd_filt`` is less than 1, if the phase of the first requested frame
-        has no finite values, or if ``phase_in_radians`` is True but the phase
-        spans more than 2*pi. All but the last two are
-        checked before any processing.
+        ``svd_filt`` is less than 1, if ``border_fwhm`` is negative, if the
+        phase of the first requested frame has no finite values, or if
+        ``phase_in_radians`` is True but the phase spans more than 2*pi. All
+        but the last two are checked before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.
@@ -147,7 +152,7 @@ def medic(
     _validate_acquisition(phase_encoding_direction, total_readout_time)
     _warn_long_readout(total_readout_time)
     _check_echo_times(tes)
-    _check_components(border_filt, svd_filt)
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
 
     # make sure affines/shapes are all correct
     _require_affines((*phase, *mag))
@@ -174,6 +179,7 @@ def medic(
             border_size=border_size,
             border_filt=border_filt,
             svd_filt=svd_filt,
+            border_fwhm=border_fwhm,
             frames=frames,
             n_cpus=n_cpus,
             debug=debug,

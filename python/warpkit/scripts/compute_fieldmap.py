@@ -51,6 +51,7 @@ def compute_fieldmap(
     border_filt: Sequence[int] = (1, 5),
     svd_filt: int = 10,
     n_cpus: int | None = None,
+    border_fwhm: float = 4.0,
 ) -> ComputeFieldmapResult:
     """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
@@ -95,6 +96,10 @@ def compute_fieldmap(
         Number of SVD components for global denoising of the field maps.
     n_cpus : int or None, optional
         Most CPUs to use, for everything (default: 4).
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -111,7 +116,7 @@ def compute_fieldmap(
     ValueError
         If the numbers of echo times, unwrapped images and magnitude images
         differ; if ``border_filt`` does not have exactly two elements; if it
-        or ``svd_filt`` is less than 1; if
+        or ``svd_filt`` is less than 1; if ``border_fwhm`` is negative; if
         ``metadata`` is combined with any of ``tes``, ``total_readout_time``
         or ``phase_encoding_direction``, or neither source is complete; or if
         a sidecar lacks a required key.
@@ -157,6 +162,7 @@ def compute_fieldmap(
         list(tes_ms),
         border_filt=border_filt_tuple,
         svd_filt=svd_filt,
+        border_fwhm=border_fwhm,
         n_cpus=n_cpus,
     )
 
@@ -251,6 +257,7 @@ def main() -> None:
             metadata=args.metadata,
             border_filt=tuple(args.border_filt),
             svd_filt=args.svd_filt,
+            border_fwhm=args.border_fwhm,
             n_cpus=args.n_cpus,
         )
     except ValueError as e:

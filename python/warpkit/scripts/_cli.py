@@ -136,7 +136,9 @@ def add_trt_pe_args(parser: argparse.ArgumentParser) -> None:
 
 
 def add_svd_args(parser: argparse.ArgumentParser) -> None:
-    """Add the ``--border-filt`` and ``--svd-filt`` options to an argument parser.
+    """Add the options of the SVD filters to an argument parser.
+
+    They are ``--border-filt``, ``--border-fwhm`` and ``--svd-filt``.
 
     Parameters
     ----------
@@ -153,6 +155,16 @@ def add_svd_args(parser: argparse.ArgumentParser) -> None:
             "SVD components kept in the two passes of the border filter, which "
             "smooths the field maps around the edge of the brain (default: 1 5). "
             "Runs with fewer frames than the larger number skip it."
+        ),
+    )
+    parser.add_argument(
+        "--border-fwhm",
+        type=float,
+        default=4.0,
+        metavar="MM",
+        help=(
+            "Width (FWHM) in mm of the Gaussian that smooths the field maps for "
+            "the border filter (default: 4). 0 turns the smoothing off."
         ),
     )
     parser.add_argument(
@@ -181,9 +193,9 @@ def name_svd_flags(message: str) -> str:
     str
         The message, worded for the command line.
     """
-    return message.replace("border_filt", "--border-filt").replace(
-        "svd_filt", "--svd-filt"
-    )
+    for name in ("border_filt", "border_fwhm", "svd_filt"):
+        message = message.replace(name, "--" + name.replace("_", "-"))
+    return message
 
 
 def add_debug_args(parser: argparse.ArgumentParser, stages: Sequence[str]) -> None:

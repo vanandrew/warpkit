@@ -59,6 +59,7 @@ def medic(
     phase_in_radians: bool = False,
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
+    border_fwhm: float = 4.0,
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
@@ -111,6 +112,10 @@ def medic(
     svd_filt : int, default 10
         Number of SVD components kept when denoising the field maps over time.
         This runs only when at least ``svd_filt`` frames are processed.
+    border_fwhm : float, default 4.0
+        Width (FWHM) in mm of the Gaussian that smooths the field maps for the
+        border filter. 0 turns the smoothing off. Converted to voxels with the
+        voxel size along the first axis.
 
     Returns
     -------
@@ -128,8 +133,9 @@ def medic(
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
         source is complete; if a sidecar lacks a required key; if
         ``noise_frames`` is negative or incompatible with the image shapes; if
-        ``border_filt`` or ``svd_filt`` is less than 1; or
-        if ``phase_in_radians`` is True but the phase spans more than 2*pi.
+        ``border_filt`` or ``svd_filt`` is less than 1; if ``border_fwhm`` is
+        negative; or if ``phase_in_radians`` is True but the phase spans more
+        than 2*pi.
 
     See Also
     --------
@@ -175,6 +181,7 @@ def medic(
         phase_in_radians=phase_in_radians,
         border_filt=border_filt,
         svd_filt=svd_filt,
+        border_fwhm=border_fwhm,
     )
 
     return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
@@ -246,6 +253,7 @@ def main() -> None:
             phase_in_radians=args.phase_in_radians,
             border_filt=(args.border_filt[0], args.border_filt[1]),
             svd_filt=args.svd_filt,
+            border_fwhm=args.border_fwhm,
         )
     except ValueError as e:
         message = str(e).replace("phase_in_radians", "--phase-in-radians")

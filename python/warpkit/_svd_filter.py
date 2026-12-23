@@ -15,16 +15,21 @@ logger = logging.getLogger(__name__)
 _BLOCK_SIZE = 1 << 22
 
 
-def _check_components(border_filt: Sequence[int], svd_filt: int) -> None:
-    """Raise a :class:`ValueError` if a number of SVD components is below 1.
+def _check_filter_settings(
+    border_filt: Sequence[int], svd_filt: int, border_fwhm: float
+) -> None:
+    """Raise a :class:`ValueError` if a setting of :func:`svd_filtering` is invalid.
 
-    Keeping none would set the field maps to 0, not leave them unfiltered.
+    Keeping no components would set the field maps to 0, not leave them
+    unfiltered.
     """
     if min(border_filt) < 1:
         listed = ", ".join(str(k) for k in border_filt)
         raise ValueError(f"border_filt must be at least 1 in both passes; got {listed}")
     if svd_filt < 1:
         raise ValueError(f"svd_filt must be at least 1; got {svd_filt}")
+    if not (np.isfinite(border_fwhm) and border_fwhm >= 0):
+        raise ValueError(f"border_fwhm must be 0 mm or more; got {border_fwhm}")
 
 
 def _voxel_series(
@@ -143,6 +148,7 @@ def svd_filtering(
     n_frames: int,
     border_filt: tuple[int, int],
     svd_filt: int,
+    border_fwhm: float = 4.0,
 ) -> None:
     """Denoise a 4D field map in place with temporal SVD filtering.
 
@@ -150,7 +156,7 @@ def svd_filtering(
 
     1. Border filtering, run only when ``new_masks`` contains the value 2 and
        ``n_frames >= max(border_filt)``. The field maps are smoothed with a
-       Gaussian of 4 mm FWHM, reconstructed from their first
+       Gaussian of ``border_fwhm``, reconstructed from their first
        ``border_filt[0]`` SVD components, and the result replaces the field
        map at border voxels (mask value 1). The field maps are then
        reconstructed from their first ``border_filt[1]`` SVD components, and
@@ -168,7 +174,7 @@ def svd_filtering(
         0 = outside, 1 = border, 2 = core as returned by
         :func:`unwrap_phases` with ``automask=True``.
     voxel_size : float
-        Voxel size in millimeters, used to convert the 4 mm smoothing kernel
+        Voxel size in millimeters, used to convert the smoothing kernel
         to voxels. The same kernel width is applied along every axis.
     n_frames : int
         Number of frames in ``field_maps``.
@@ -177,13 +183,17 @@ def svd_filtering(
         filtering passes.
     svd_filt : int
         Number of SVD components kept in the global denoising stage.
+    border_fwhm : float, default 4.0
+        Full width at half maximum in mm of the Gaussian used by the border
+        filter. 0 turns the smoothing off.
 
     Raises
     ------
     ValueError
-        If a number of components is less than 1.
+        If a number of components is less than 1, or ``border_fwhm`` is negative
+        or not finite.
     """
-    _check_components(border_filt, svd_filt)
+    _check_filter_settings(border_filt, svd_filt, border_fwhm)
     for name, needed in (("border", max(border_filt)), ("global", svd_filt)):
         if n_frames < needed:
             logger.info(
@@ -201,8 +211,8 @@ def svd_filtering(
 
     if new_masks.max() == 2 and n_frames >= np.max(border_filt):
         logger.debug("Filtering the border voxels")
-        # smooth each frame spatially by a 4 mm kernel
-        sigma = (4 / voxel_size) / 2.355
+        # smooth each frame spatially
+        sigma = (border_fwhm / voxel_size) / 2.355
         smoothed = (
             gaussian_filter(frame, sigma=sigma).astype(np.float32, copy=False)
             for frame in frames()
