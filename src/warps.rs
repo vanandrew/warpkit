@@ -6,8 +6,9 @@
 //! WarpImageFilter with a Lanczos WindowedSincInterpolateImageFunction,
 //! DisplacementFieldJacobianDeterminantFilter, HausdorffDistanceImageFilter).
 //! Each follows the corresponding ITK algorithm step for step, including its
-//! boundary handling, and is checked against outputs recorded from the ITK
-//! build (tests/test_itk_reference.py).
+//! boundary handling, except that the Lanczos interpolation sums the same terms
+//! in another order. All are checked against outputs recorded from the ITK build
+//! (tests/test_itk_reference.py).
 //!
 //! Conventions: every image is a Fortran-ordered buffer whose first three
 //! axes are voxel indices (i, j, k); a vector field has a trailing axis of 3
@@ -577,87 +578,98 @@ fn spline_coefficients(image: &[f64], g: &Grid) -> Vec<f64> {
     coefficients
 }
 
-/// Lanczos window of radius 5 (itk::Function::LanczosWindowFunction<5>).
-#[inline]
-fn lanczos5(x: f64) -> f64 {
-    if x == 0.0 {
-        return 1.0;
-    }
-    const FACTOR: f64 = PI / 5.0;
-    let z = FACTOR * x;
-    z.sin() / z
+const LANCZOS_RADIUS: isize = 5;
+/// Voxels along each axis that a Lanczos-interpolated value depends on.
+const LANCZOS_WINDOW: usize = 2 * LANCZOS_RADIUS as usize;
+
+/// sin and cos of pi/5 * m for m in -5..=5, which [`lanczos_weights`] needs.
+type WindowAngles = [(f64, f64); 11];
+
+fn window_angles() -> WindowAngles {
+    std::array::from_fn(|i| (PI / 5.0 * (i as f64 - 5.0)).sin_cos())
 }
 
-/// Normalised sinc, sin(pi x) / (pi x).
+/// Weights sinc(x) * sinc(x / 5) of the neighbours at offsets -4..=5 from the
+/// voxel below a point, for a point `distance` (in [0, 1)) above that voxel.
+///
+/// With e the distance from the nearest voxel, every x is e plus a whole number
+/// m. Then sin(pi x) is sin(pi e) up to its sign, and sin(pi x / 5) follows from
+/// the angle sum, so three sines and cosines give all ten weights. Measuring
+/// from the nearest voxel keeps sin(pi e) accurate close to either one.
 #[inline]
-fn sinc(x: f64) -> f64 {
-    let px = PI * x;
-    if x == 0.0 { 1.0 } else { px.sin() / px }
+fn lanczos_weights(distance: f64, angles: &WindowAngles) -> [f64; LANCZOS_WINDOW] {
+    let mut weight = [0.0; LANCZOS_WINDOW];
+    // on the voxel, or so close that x * x below would underflow
+    if distance < 1e-150 {
+        weight[LANCZOS_RADIUS as usize - 1] = 1.0;
+        return weight;
+    }
+    let (e, nearest) = if distance > 0.5 {
+        (distance - 1.0, 1)
+    } else {
+        (distance, 0)
+    };
+    let sin_e = (PI * e).sin();
+    let (window_sin, window_cos) = (PI / 5.0 * e).sin_cos();
+    const SCALE: f64 = 5.0 / (PI * PI);
+    for (i, w) in weight.iter_mut().enumerate() {
+        let m = LANCZOS_RADIUS - 1 - i as isize + nearest;
+        let x = e + m as f64;
+        let (sin_m, cos_m) = angles[(m + 5) as usize];
+        let sine = if m & 1 == 0 { sin_e } else { -sin_e };
+        *w = SCALE * sine * (window_sin * cos_m + window_cos * sin_m) / (x * x);
+    }
+    weight
 }
 
 /// Lanczos-windowed sinc interpolation, radius 5, of a scalar image at a
-/// continuous index (itk::WindowedSincInterpolateImageFunction with a
-/// constant zero boundary). Sums the 10 x 10 x 10 neighbourhood in ITK's
-/// order.
-fn interpolate_sinc(image: &[f64], g: &Grid, cindex: &Vec3) -> f64 {
-    const RADIUS: isize = 5;
-    const WINDOW: usize = 2 * RADIUS as usize;
-
-    let mut base: Index3 = [0; 3];
-    let mut distance = [0.0; 3];
+/// continuous index. Voxels outside the image count as 0.
+///
+/// The weights are products of one weight per axis, so the 10 x 10 x 10
+/// neighbourhood is summed over z and y first, for all ten x at once, and over
+/// x last.
+fn interpolate_lanczos(image: &[f64], g: &Grid, cindex: &Vec3, angles: &WindowAngles) -> f64 {
+    let mut first: Index3 = [0; 3];
+    let mut weight = [[0.0; LANCZOS_WINDOW]; 3];
     for dim in 0..3 {
-        base[dim] = floor_index(cindex[dim]);
-        distance[dim] = cindex[dim] - base[dim] as f64;
+        let base = floor_index(cindex[dim]);
+        first[dim] = base - (LANCZOS_RADIUS - 1);
+        weight[dim] = lanczos_weights(cindex[dim] - base as f64, angles);
     }
+    // the part of the window along x that lies in the image
+    let x_begin = (-first[0]).max(0) as usize;
+    let x_end = (g.size[0] - first[0]).min(LANCZOS_WINDOW as isize) as usize;
 
-    // weight[dim][i] is for the neighbour at offset i - (RADIUS - 1)
-    let mut weight = [[0.0; WINDOW]; 3];
-    for dim in 0..3 {
-        let mut x = distance[dim] + RADIUS as f64;
-        if distance[dim] == 0.0 {
-            for (i, w) in weight[dim].iter_mut().enumerate() {
-                *w = if i as isize == RADIUS - 1 { 1.0 } else { 0.0 };
+    let mut columns = [0.0; LANCZOS_WINDOW];
+    for (k, weight_z) in (first[2]..).zip(weight[2]) {
+        if k < 0 || k >= g.size[2] {
+            continue;
+        }
+        let mut plane = [0.0; LANCZOS_WINDOW];
+        for (j, weight_y) in (first[1]..).zip(weight[1]) {
+            if j < 0 || j >= g.size[1] {
+                continue;
             }
-        } else {
-            for w in &mut weight[dim] {
-                x -= 1.0;
-                *w = lanczos5(x) * sinc(x);
+            let start = g.offset(first[0] + x_begin as isize, j, k);
+            let row = &image[start..start + (x_end - x_begin)];
+            // a row of known length is summed with vector instructions
+            if let Ok(row) = <&[f64; LANCZOS_WINDOW]>::try_from(row) {
+                for (sum, value) in plane.iter_mut().zip(row) {
+                    *sum += weight_y * value;
+                }
+            } else {
+                for (sum, value) in plane[x_begin..x_end].iter_mut().zip(row) {
+                    *sum += weight_y * value;
+                }
             }
         }
+        for (sum, value) in columns.iter_mut().zip(&plane) {
+            *sum += weight_z * value;
+        }
     }
-
-    let interior = base[0] - (RADIUS - 1) >= 0
-        && base[0] + RADIUS < g.size[0]
-        && base[1] - (RADIUS - 1) >= 0
-        && base[1] + RADIUS < g.size[1]
-        && base[2] - (RADIUS - 1) >= 0
-        && base[2] + RADIUS < g.size[2];
-
     let mut value = 0.0;
-    for i2 in 0..WINDOW {
-        let k = base[2] + i2 as isize - (RADIUS - 1);
-        for i1 in 0..WINDOW {
-            let j = base[1] + i1 as isize - (RADIUS - 1);
-            for i0 in 0..WINDOW {
-                let i = base[0] + i0 as isize - (RADIUS - 1);
-                let mut sample = if interior
-                    || (i >= 0
-                        && i < g.size[0]
-                        && j >= 0
-                        && j < g.size[1]
-                        && k >= 0
-                        && k < g.size[2])
-                {
-                    image[g.offset(i, j, k)]
-                } else {
-                    0.0
-                };
-                sample *= weight[0][i0];
-                sample *= weight[1][i1];
-                sample *= weight[2][i2];
-                value += sample;
-            }
-        }
+    for (sum, weight_x) in columns.iter().zip(&weight[0]) {
+        value += weight_x * sum;
     }
     value
 }
@@ -944,7 +956,8 @@ pub fn compose_transforms(output_grid: &Grid, transforms: &[Transform]) -> Vec<f
 ///
 /// For each output voxel at x, samples the input at x + u(x), where u is the
 /// displacement field (interpolated linearly when it is not on the output
-/// grid); points more than half a voxel off the input are 0.
+/// grid); points more than half a voxel off the input are 0. Where the input and
+/// output share a grid and u(x) is zero, the input's value is returned as it is.
 pub fn resample(
     image: &[f64],
     input_grid: &Grid,
@@ -955,27 +968,31 @@ pub fn resample(
     // chosen here, once, so each voxel loop is compiled for its interpolator
     let g = input_grid;
     match interpolation {
-        Interpolation::Nearest => resample_with(g, output_grid, field, |cindex| {
+        Interpolation::Nearest => resample_with(image, g, output_grid, field, |cindex| {
             interpolate_nearest(image, g, cindex)
         }),
-        Interpolation::Linear => resample_with(g, output_grid, field, |cindex| {
+        Interpolation::Linear => resample_with(image, g, output_grid, field, |cindex| {
             interpolate_trilinear(image, g, cindex)
         }),
         Interpolation::Cubic => {
             let coefficients = spline_coefficients(image, g);
-            resample_with(g, output_grid, field, |cindex| {
+            resample_with(image, g, output_grid, field, |cindex| {
                 interpolate_cubic(&coefficients, g, cindex)
             })
         }
-        Interpolation::Lanczos => resample_with(g, output_grid, field, |cindex| {
-            interpolate_sinc(image, g, cindex)
-        }),
+        Interpolation::Lanczos => {
+            let angles = window_angles();
+            resample_with(image, g, output_grid, field, |cindex| {
+                interpolate_lanczos(image, g, cindex, &angles)
+            })
+        }
     }
 }
 
 /// The loop behind [`resample`]. `interpolate` gives the input's value at a
 /// continuous index, and is called only for points inside the input grid.
 fn resample_with<F>(
+    image: &[f64],
     input_grid: &Grid,
     output_grid: &Grid,
     field: &VectorField,
@@ -987,6 +1004,8 @@ where
     let field_grid = field.grid;
     // read by index instead of interpolating where possible
     let same_grid = field.covers(output_grid);
+    // an undisplaced voxel then samples exactly itself
+    let onto_itself = input_grid.is_identical(output_grid);
 
     let mut out = vec![0.0; output_grid.num_voxels()];
     {
@@ -1000,6 +1019,11 @@ where
                 } else {
                     displacement_at_point(field, &point)
                 };
+                if onto_itself && displacement == [0.0; 3] {
+                    // SAFETY: voxel v belongs to this chunk only.
+                    unsafe { out.set(v, image[v]) };
+                    continue;
+                }
                 for j in 0..3 {
                     point[j] += displacement[j];
                 }
@@ -1035,6 +1059,33 @@ pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Gr
 #[cfg(test)]
 mod tests {
     use super::fmt_g;
+
+    #[test]
+    fn lanczos_weights_follow_their_definition() {
+        use std::f64::consts::PI;
+        let sinc = |x: f64| {
+            if x == 0.0 {
+                1.0
+            } else {
+                (PI * x).sin() / (PI * x)
+            }
+        };
+        let angles = super::window_angles();
+        let below_one = 1.0 - f64::EPSILON / 2.0;
+        let mut distances: Vec<f64> = (0..1000).map(|i| i as f64 / 1000.0).collect();
+        distances.extend([5e-324, 1e-200, 1e-150, 1e-14, 1.0 - 1e-14, below_one]);
+        for distance in distances {
+            let weights = super::lanczos_weights(distance, &angles);
+            for (i, w) in weights.iter().enumerate() {
+                let x = distance + 4.0 - i as f64;
+                let expected = sinc(x) * sinc(x / 5.0);
+                assert!(
+                    (w - expected).abs() < 1e-15,
+                    "{distance} {i}: {w} {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn inverted_map_holds_one_volume() {

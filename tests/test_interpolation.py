@@ -1,4 +1,5 @@
-"""Image interpolation modes of the resampler, checked against scipy."""
+"""Image interpolation modes of the resampler, checked against scipy and, for
+Lanczos, a plain numpy sum."""
 
 import sys
 from typing import Any
@@ -49,13 +50,26 @@ def _source_index(image_affine, out_affine, field) -> np.ndarray:
     return np.moveaxis(source, -1, 0)
 
 
+def _lanczos(image, source) -> np.ndarray:
+    """Lanczos-windowed sinc, radius 5, at the points `source` (3, n), with zeros
+    around the image."""
+    weights = []
+    for size, x in zip(image.shape, source, strict=True):
+        base = np.floor(x)[:, None]
+        voxel = np.arange(size)
+        distance = x[:, None] - voxel
+        used = (voxel >= base - 4) & (voxel <= base + 5)
+        weights.append(np.where(used, np.sinc(distance) * np.sinc(distance / 5), 0))
+    return np.einsum("ijk,ni,nj,nk->n", image, *weights, optimize=True)
+
+
 def _load(path) -> nib.Nifti1Image:
     return nib.Nifti1Image.from_filename(path)
 
 
-@pytest.mark.parametrize("mode", sorted(SCIPY))
+@pytest.mark.parametrize("mode", INTERPOLATIONS)
 @pytest.mark.parametrize("shape", [SHAPE, (14, 11, 1), (2, 3, 9)])
-def test_matches_scipy_across_grids(mode, shape):
+def test_matches_reference_across_grids(mode, shape):
     """Different input and output grids, both tilted, with points inside, in the
     outer half voxel and outside the input."""
     in_affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0))
@@ -72,8 +86,11 @@ def test_matches_scipy_across_grids(mode, shape):
     inside = ((source >= -0.5) & (source < size - 0.5)).all(axis=0)
     beyond_centers = ((source < 0) | (source > size - 1)).any(axis=0)
     assert inside.any() and (~inside).any() and (inside & beyond_centers).any()
-    expected = map_coordinates(image, source, **SCIPY[mode])
-    assert_allclose(out[inside], expected[inside], atol=1e-9)
+    if mode == "lanczos":
+        expected = _lanczos(image, source[:, inside])
+    else:
+        expected = map_coordinates(image, source[:, inside], **SCIPY[mode])
+    assert_allclose(out[inside], expected, atol=1e-9)
     assert_array_equal(out[~inside], 0)
 
 
@@ -90,15 +107,52 @@ def test_identity_and_whole_voxel_shift_return_the_input(mode):
     assert_array_equal(shifted.get_fdata()[-2:], 0)
 
 
+@pytest.mark.parametrize(
+    "offset", [1e-300, 1e-160, 1e-100, 1e-14, 1e-6, 0.5, 1 - 1e-6, 1 - 1e-14]
+)
+def test_lanczos_next_to_a_voxel(offset):
+    """Points at, or a rounding error away from, a voxel's centre."""
+    image = np.random.default_rng(0).standard_normal(SHAPE)
+    field = np.zeros((*SHAPE, 3))
+    field[..., 1] = offset
+    out = _core.resample(
+        image, np.zeros(3), np.eye(3), np.ones(3), np.array(SHAPE, dtype=float),
+        np.zeros(3), np.eye(3), np.ones(3), field,
+        np.zeros(3), np.eye(3), np.ones(3),
+    )  # fmt: skip
+    source = np.indices(SHAPE).astype(float)
+    source[1] += offset
+    inside = source[1] < SHAPE[1] - 0.5
+    assert_allclose(out[inside], _lanczos(image, source[:, inside]), atol=1e-13)
+    assert_array_equal(out[~inside], 0)
+
+
+@pytest.mark.parametrize("mode", INTERPOLATIONS)
+def test_undisplaced_voxels_keep_their_value(mode):
+    """To the last bit, on a tilted grid too, and whatever is next to them."""
+    affine = _tilted_affine((2.0, 2.5, 3.0), (3.0, -4.0, 5.0))
+    data = np.random.default_rng(0).standard_normal(SHAPE)
+    data[5, 5, 5] = np.nan
+    image = nib.Nifti1Image(data, affine)
+    field = np.zeros((*SHAPE, 3))
+    field[8:, ..., 1] = 1.0
+    out = resample_image(image, image, nib.Nifti1Image(field, affine), mode)
+    assert_array_equal(out.get_fdata()[:8], data[:8])
+
+
 @pytest.mark.parametrize("mode", ["nearest", "linear"])
-def test_nan_reaches_only_points_that_use_it(mode):
+@pytest.mark.parametrize("shift", [0, 1])
+def test_nan_reaches_only_points_that_use_it(mode, shift):
     affine = np.eye(4)
     data = np.ones(SHAPE)
     data[5, 5, 5] = np.nan
     image = nib.Nifti1Image(data, affine)
-    field = nib.Nifti1Image(np.zeros((*SHAPE, 3)), affine)
-    out = resample_image(image, image, field, mode).get_fdata()
-    assert_array_equal(np.isnan(out), np.isnan(data))
+    field = np.zeros((*SHAPE, 3))
+    field[..., 0] = shift
+    out = resample_image(image, image, nib.Nifti1Image(field, affine), mode)
+    expected = np.zeros(SHAPE, bool)
+    expected[5 - shift, 5, 5] = True
+    assert_array_equal(np.isnan(out.get_fdata()), expected)
 
 
 def test_lanczos_is_the_default():

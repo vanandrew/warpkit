@@ -168,6 +168,14 @@ impl Grid {
         true
     }
 
+    /// Whether the two grids have the same voxels, to the last bit.
+    pub fn is_identical(&self, other: &Grid) -> bool {
+        self.size == other.size
+            && self.origin == other.origin
+            && self.spacing == other.spacing
+            && self.direction == other.direction
+    }
+
     pub fn same_geometry(
         &self,
         other: &Grid,
