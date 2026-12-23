@@ -27,8 +27,9 @@ Behavior choices worth knowing, including where results differ from ROMEO.jl:
   (triplet collapses to `0.5` rather than propagating NaN).
 - The bucket priority queue matches Julia's LIFO-within-bin dequeue order so
   tie-breaking across voxels is deterministic.
-- `correct_global` always shifts by whole turns. ROMEO.jl shifts by half a turn
-  when the median number of turns falls between two integers.
+- `correct_global` always shifts by whole turns: it rounds the median number of
+  turns down when that falls between two integers. ROMEO.jl shifts by half a turn
+  there.
 - An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
   leave the mask in the positive direction of an axis.
 - Phase linearity uses the voxels beyond an edge along its own axis only.

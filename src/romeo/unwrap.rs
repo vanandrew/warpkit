@@ -25,8 +25,9 @@ fn median_in_place(xs: &mut [f32]) -> f32 {
 /// voxel: the `correctglobal` branch of `unwrap!` in ROMEO.jl
 /// src/unwrapping.jl.
 ///
-/// A median halfway between two integers is truncated, which ROMEO.jl does
-/// not do: half a turn would shift the volume by π.
+/// A median halfway between two integers is rounded down, which ROMEO.jl does
+/// not do: half a turn would shift the volume by π. Always rounding the same way,
+/// not towards zero, gives volumes that are whole turns apart the same result.
 pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     let mut rounded: Vec<f32> = wrapped
         .iter()
@@ -37,7 +38,7 @@ pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     if rounded.is_empty() {
         return;
     }
-    let shift = TAU * median_in_place(&mut rounded).trunc();
+    let shift = TAU * median_in_place(&mut rounded).floor();
     for w in wrapped.iter_mut() {
         *w -= shift;
     }

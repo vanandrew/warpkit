@@ -210,6 +210,22 @@ def test_correct_global_removes_whole_turns():
     assert halfway > 0, "no case has its median between two integers"
 
 
+@pytest.mark.parametrize("phases", [[-3.5, -2.9], [2.9, 3.5], [-9.7, -9.0, 0.0, 3.5]])
+def test_correct_global_ignores_whole_turns_in_its_input(phases):
+    """Phases a whole number of turns apart give the same result, also where the
+    median number of turns falls between two integers, on either side of zero."""
+    from warpkit._core import romeo_correct_global
+
+    phase = np.array(phases, dtype=np.float32).reshape(-1, 1, 1)
+    assert np.median(np.round(phase / (2 * np.pi))) % 1 == 0.5
+    expected = romeo_correct_global(phase)
+    residual = _rem2pi_nearest(expected - phase)
+    np.testing.assert_allclose(residual, 0.0, atol=1e-5)
+    for turns in range(-3, 4):
+        shifted = romeo_correct_global(phase + np.float32(2 * np.pi * turns))
+        np.testing.assert_allclose(shifted, expected, atol=1e-5, err_msg=f"{turns}")
+
+
 def test_correct_global_is_the_last_step_of_unwrap3d(phase4d, mag4d):
     from warpkit._core import romeo_correct_global, romeo_unwrap3d
 
