@@ -20,6 +20,8 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
+from warpkit.utilities import _store_field_as_float
+
 from ._metadata import ensure_image
 
 
@@ -141,6 +143,7 @@ def bundle_frames_to_field_series(frames: list[nib.Nifti1Image]) -> nib.Nifti1Im
     data = np.stack(arrs, axis=-2).astype(np.float32)
     out = nib.Nifti1Image(data, frames[0].affine, frames[0].header)
     cast(nib.Nifti1Header, out.header).set_intent("vector", (), "")
+    _store_field_as_float(out)
     return out
 
 
@@ -155,7 +158,8 @@ def write_output(
     bundled into one series (see :func:`bundle_frames_to_3d_series` and
     :func:`bundle_frames_to_field_series`). If the number of output paths
     equals the number of frames, frame ``i`` is written to ``out_paths[i]``;
-    per-frame map outputs have their header intent code set to none.
+    per-frame map outputs have their header intent code set to none. Fields are
+    always saved as floating point.
 
     Parameters
     ----------
@@ -191,6 +195,10 @@ def write_output(
                 header = cast(nib.Nifti1Header, img.header.copy())
                 header.set_intent("none", (), "")
                 img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, header)
+            else:
+                # a copy: the frame may be the caller's own image
+                img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
+                _store_field_as_float(img)
             img.to_filename(str(path))
     else:
         raise ValueError(

@@ -4,9 +4,8 @@ on:
   push:
     branches:
       - 'main'
+  # Any base branch, so that stacked pull requests are built too.
   pull_request:
-    branches:
-      - 'main'
     # `closed` is only here to cancel a closed PR's queued/running pipeline:
     # this run joins the same concurrency group (cancel-in-progress) and every
     # job below skips itself on that event.

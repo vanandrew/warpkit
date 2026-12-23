@@ -12,7 +12,10 @@ requires loading the inputs first).
 from __future__ import annotations
 
 import json
+import re
+import shlex
 import sys
+from pathlib import Path
 from typing import cast
 
 import nibabel as nib
@@ -2938,3 +2941,35 @@ def test_apply_warp_with_5d_field_with_unsupported_last_axis_errors(
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "displacement field must be 4D" in err
+
+
+# ---------------------------------------------------------------------------
+# README examples
+# ---------------------------------------------------------------------------
+
+_README = Path(__file__).parents[1] / "README.md"
+_README_COMMANDS = [
+    shlex.split(block.replace("\\\n", " "))
+    for block in re.findall(r"```bash\n(wk-.*?)```", _README.read_text(), re.DOTALL)
+]
+_MAINS = {
+    "wk-medic": medic_main,
+    "wk-apply-warp": apply_warp_main,
+    "wk-convert-warp": convert_warp_main,
+    "wk-compute-jacobian": compute_jacobian_main,
+    "wk-convert-fieldmap": convert_fieldmap_main,
+}
+
+
+def test_readme_has_an_example_of_each_command():
+    assert {command[0] for command in _README_COMMANDS} == set(_MAINS)
+
+
+@pytest.mark.parametrize("command", _README_COMMANDS, ids=lambda c: c[0])
+def test_readme_command_has_valid_arguments(argv, monkeypatch, tmp_path, command):
+    """Each example gets past argument parsing, to opening files that are not
+    there. A missing or unknown option would raise SystemExit instead."""
+    monkeypatch.chdir(tmp_path)
+    argv(command)
+    with pytest.raises(FileNotFoundError):
+        _MAINS[command[0]]()

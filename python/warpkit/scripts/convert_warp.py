@@ -120,7 +120,11 @@ def _invert_frames(
     template = map_frames[0]
     stacked = np.stack([f.get_fdata() for f in map_frames], axis=-1).astype(np.float32)
     stacked_img = nib.Nifti1Image(stacked, template.affine, template.header)
-    inverted_4d = invert_displacement_maps(stacked_img, axis=axis, verbose=verbose)
+    # the maps are along a voxel axis, so invert in the grid's own frame; with the
+    # affine's rotation an oblique grid would be inverted along the wrong direction
+    inverted_4d = invert_displacement_maps(
+        stacked_img, axis=axis, verbose=verbose, ignore_rotation=True
+    )
     inv_data = np.asarray(inverted_4d.dataobj)
     inverted = [
         nib.Nifti1Image(inv_data[..., i], inverted_4d.affine, inverted_4d.header)
