@@ -795,43 +795,104 @@ fn lanczos_weights(distance: f64, angles: &WindowAngles) -> [f64; LANCZOS_WINDOW
     weight
 }
 
+/// How close, in voxels, a point must be to a voxel centre along an axis to count
+/// as on it. Converting a voxel's index to a position in mm and back is off by
+/// up to about 1e-13, so this is only above rounding.
+const ON_VOXEL: f64 = 1e-12;
+
+/// The voxels along one axis that a Lanczos-interpolated value depends on.
+struct LanczosWindow {
+    /// Index of the first voxel, inside the grid.
+    start: isize,
+    /// Weights of the voxels from `start`; the first `len` are used.
+    weight: [f64; LANCZOS_WINDOW],
+    len: usize,
+}
+
+impl LanczosWindow {
+    /// The window around `position`, cut off at the ends of an axis of `size`
+    /// voxels. On a voxel it is that voxel alone, as the others have no weight.
+    /// `position` is inside the grid.
+    #[inline]
+    fn new(position: f64, size: isize, angles: &WindowAngles) -> Self {
+        let nearest = floor_index(position + 0.5).clamp(0, size - 1);
+        if (position - nearest as f64).abs() < ON_VOXEL {
+            let mut weight = [0.0; LANCZOS_WINDOW];
+            weight[0] = 1.0;
+            return LanczosWindow {
+                start: nearest,
+                weight,
+                len: 1,
+            };
+        }
+        let base = floor_index(position);
+        let first = base - (LANCZOS_RADIUS - 1);
+        let mut weight = lanczos_weights(position - base as f64, angles);
+        let start = first.max(0);
+        let end = (first + LANCZOS_WINDOW as isize).min(size);
+        if start > first {
+            weight.copy_within((start - first) as usize.., 0);
+        }
+        LanczosWindow {
+            start,
+            weight,
+            len: (end - start) as usize,
+        }
+    }
+
+    fn weights(&self) -> &[f64] {
+        &self.weight[..self.len]
+    }
+
+    /// Whether the value is that of one voxel, unchanged.
+    fn is_on_voxel(&self) -> bool {
+        self.len == 1 && self.weight[0] == 1.0
+    }
+}
+
 /// Lanczos-windowed sinc interpolation, radius 5, of a scalar image at a
-/// continuous index. Voxels outside the image count as 0.
+/// continuous index inside the grid. Voxels outside the image count as 0.
 ///
 /// The weights are products of one weight per axis, so the 10 x 10 x 10
 /// neighbourhood is summed over z and y first, for all ten x at once, and over
-/// x last.
+/// x last. Along an axis where the point is on a voxel there is nothing to sum: a
+/// point displaced along one voxel axis takes ten voxels, not a thousand.
 fn interpolate_lanczos(image: &[f64], g: &Grid, cindex: &Vec3, angles: &WindowAngles) -> f64 {
-    let mut first: Index3 = [0; 3];
-    let mut weight = [[0.0; LANCZOS_WINDOW]; 3];
-    for dim in 0..3 {
-        let base = floor_index(cindex[dim]);
-        first[dim] = base - (LANCZOS_RADIUS - 1);
-        weight[dim] = lanczos_weights(cindex[dim] - base as f64, angles);
+    let [x, y, z] = std::array::from_fn(|d| LanczosWindow::new(cindex[d], g.size[d], angles));
+    let start = g.offset(x.start, y.start, z.start);
+
+    // The only axis to sum along, if the point is on a voxel along the other two.
+    // One voxel is not enough to tell: beside an axis of one voxel, its weight is
+    // less than 1.
+    let line = match [&x, &y, &z].map(LanczosWindow::is_on_voxel) {
+        [_, true, true] => Some((&x, 1)),
+        [true, _, true] => Some((&y, g.size[0])),
+        [true, true, _] => Some((&z, g.size[0] * g.size[1])),
+        _ => None,
+    };
+    if let Some((window, stride)) = line {
+        let voxels = image[start..].iter().step_by(stride as usize);
+        return window
+            .weights()
+            .iter()
+            .zip(voxels)
+            .map(|(w, v)| w * v)
+            .sum();
     }
-    // the part of the window along x that lies in the image
-    let x_begin = (-first[0]).max(0) as usize;
-    let x_end = (g.size[0] - first[0]).min(LANCZOS_WINDOW as isize) as usize;
 
     let mut columns = [0.0; LANCZOS_WINDOW];
-    for (k, weight_z) in (first[2]..).zip(weight[2]) {
-        if k < 0 || k >= g.size[2] {
-            continue;
-        }
+    for (k, weight_z) in (z.start..).zip(z.weights()) {
         let mut plane = [0.0; LANCZOS_WINDOW];
-        for (j, weight_y) in (first[1]..).zip(weight[1]) {
-            if j < 0 || j >= g.size[1] {
-                continue;
-            }
-            let start = g.offset(first[0] + x_begin as isize, j, k);
-            let row = &image[start..start + (x_end - x_begin)];
+        for (j, weight_y) in (y.start..).zip(y.weights()) {
+            let start = g.offset(x.start, j, k);
+            let row = &image[start..start + x.len];
             // a row of known length is summed with vector instructions
             if let Ok(row) = <&[f64; LANCZOS_WINDOW]>::try_from(row) {
                 for (sum, value) in plane.iter_mut().zip(row) {
                     *sum += weight_y * value;
                 }
             } else {
-                for (sum, value) in plane[x_begin..x_end].iter_mut().zip(row) {
+                for (sum, value) in plane.iter_mut().zip(row) {
                     *sum += weight_y * value;
                 }
             }
@@ -841,7 +902,7 @@ fn interpolate_lanczos(image: &[f64], g: &Grid, cindex: &Vec3, angles: &WindowAn
         }
     }
     let mut value = 0.0;
-    for (sum, weight_x) in columns.iter().zip(&weight[0]) {
+    for (sum, weight_x) in columns.iter().zip(x.weights()) {
         value += weight_x * sum;
     }
     value
@@ -1244,7 +1305,7 @@ pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Gr
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_g;
+    use super::{Grid, fmt_g};
 
     #[test]
     fn lanczos_weights_follow_their_definition() {
@@ -1270,6 +1331,118 @@ mod tests {
                     "{distance} {i}: {w} {expected}"
                 );
             }
+        }
+    }
+
+    /// A grid of 1 mm voxels and an image on it.
+    fn image_on_grid(size: [isize; 3]) -> (Grid, Vec<f64>) {
+        let direction = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let g = Grid::new(size, [0.0; 3], direction, [1.0; 3]).unwrap();
+        let image = (0..g.num_voxels())
+            .map(|v| ((v * 7919) % 1009) as f64)
+            .collect();
+        (g, image)
+    }
+
+    /// Lanczos interpolation as the sum over all three axes, with none skipped.
+    fn lanczos_in_full(image: &[f64], g: &Grid, cindex: &[f64; 3]) -> f64 {
+        let angles = super::window_angles();
+        let base = cindex.map(super::floor_index);
+        let weight: [_; 3] = std::array::from_fn(|d| {
+            super::lanczos_weights((cindex[d] - base[d] as f64).clamp(0.0, 1.0), &angles)
+        });
+        let mut value = 0.0;
+        for v in 0..g.num_voxels() {
+            let index = g.index_of(v);
+            let offset: [isize; 3] = std::array::from_fn(|d| index[d] - base[d] + 4);
+            if offset.iter().all(|o| (0..10).contains(o)) {
+                value += image[v]
+                    * (0..3)
+                        .map(|d| weight[d][offset[d] as usize])
+                        .product::<f64>();
+            }
+        }
+        value
+    }
+
+    #[test]
+    fn lanczos_skips_axes_where_the_point_is_on_a_voxel() {
+        use super::interpolate_lanczos;
+        let angles = super::window_angles();
+        let (g, mut image) = image_on_grid([13, 12, 11]);
+        for axis in 0..3 {
+            let last = (g.size[axis] - 1) as f64;
+            for step in 0..200 {
+                let along = -0.5 + (last + 0.999) * step as f64 / 199.0;
+                for (other, off) in [(0.0, 0.0), (5.0, 1e-13), (5.0, -1e-13), (10.0, 3e-14)] {
+                    let mut cindex = [other + off; 3];
+                    cindex[axis] = along;
+                    let value = interpolate_lanczos(&image, &g, &cindex, &angles);
+                    let expected = lanczos_in_full(&image, &g, &cindex);
+                    assert!(
+                        (value - expected).abs() < 2e-9,
+                        "{cindex:?}: {value} {expected}"
+                    );
+                }
+            }
+        }
+        // a voxel beside the line has no weight, whatever it holds
+        image[g.offset(6, 6, 5)] = f64::NAN;
+        assert!(interpolate_lanczos(&image, &g, &[5.0, 6.4, 5.0], &angles).is_finite());
+        assert!(interpolate_lanczos(&image, &g, &[6.0, 6.4, 5.0], &angles).is_nan());
+    }
+
+    #[test]
+    fn lanczos_off_the_voxels_of_thin_images() {
+        let angles = super::window_angles();
+        for size in [
+            [13, 12, 11],
+            [13, 12, 1],
+            [13, 1, 11],
+            [1, 12, 11],
+            [13, 1, 1],
+            [1, 12, 1],
+            [1, 1, 11],
+            [1, 1, 1],
+            [2, 12, 1],
+        ] {
+            let (g, image) = image_on_grid(size);
+            for step in 0..500 {
+                // fractions of each axis, on a voxel every now and then
+                let cindex: [f64; 3] = std::array::from_fn(|d| {
+                    let part = (step * [37, 61, 83][d] % 101) as f64 / 101.0;
+                    let position = -0.5 + part * size[d] as f64;
+                    if (step + d) % 4 == 0 {
+                        position.round().max(0.0)
+                    } else {
+                        position
+                    }
+                });
+                let value = super::interpolate_lanczos(&image, &g, &cindex, &angles);
+                let expected = lanczos_in_full(&image, &g, &cindex);
+                assert!(
+                    (value - expected).abs() < 1e-10,
+                    "{size:?} {cindex:?}: {value} {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lanczos_beside_one_voxel_does_not_overflow() {
+        // The two voxels alone add up to more than the largest number, so the weights
+        // along the other axes must come first. Along y they do not: it is summed
+        // before x and z.
+        let angles = super::window_angles();
+        for axis in [0, 2] {
+            let mut size = [1; 3];
+            size[axis] = 2;
+            let (g, _) = image_on_grid(size);
+            let mut cindex = [0.49; 3];
+            cindex[axis] = 0.5;
+            let value = super::interpolate_lanczos(&[f64::MAX; 2], &g, &cindex, &angles);
+            let expected = f64::MAX * lanczos_in_full(&[1.0; 2], &g, &cindex);
+            assert!((value / expected - 1.0).abs() < 1e-12, "{value} {expected}");
         }
     }
 

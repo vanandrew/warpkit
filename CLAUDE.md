@@ -49,12 +49,18 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   it once, keep no frame, and let `write_output` write them as they come. Only a
   series of fields (the NIfTI layout cannot be appended to) and `--invert` hold
   whole series, in float32. Call `get_fdata(caching="unchanged")` everywhere, or
-  a float64 copy stays on the image. `wk-apply-warp` reads frames in order on the
-  calling thread (a compressed file cannot be read in any other order), resamples
-  several at a time and writes them in order through `_frame_writer.py`
-  (`run_executor(in_order=True)`, at most two frames per CPU in memory):
-  slice the frame out of `dataobj` before reorienting or calling `get_fdata`,
-  both of which read (and may cache) the whole series. Keep the work per frame in
+  a float64 copy stays on the image. `wk-apply-warp` resamples
+  several frames at a time and writes them in order through `_frame_writer.py`
+  (`run_executor(in_order=True)`, at most two frames per CPU in memory). A call
+  handles frame `i` of every input, with one displacement field for
+  all whose grid and header are exactly the same (`_grid_key`), and also
+  encodes it (`FrameWriter.encode`): compressing a `.nii.gz` takes longer than
+  resampling, so it must not be left to the thread that writes. Read
+  frames through `_dataobj.FrameReader`: threads share it, and it decompresses a
+  `.nii.gz` once from start to end with `gzip`, which takes less than half the
+  time of the `indexed_gzip` that nibabel uses. Slice the frame out of `dataobj`
+  before reorienting or calling `get_fdata`, both of which read (and may cache)
+  the whole series. Keep the work per frame in
   numpy and the kernels. Building nibabel images or working out orientations for
   every frame is many small Python steps, which threads can only take in turn:
   use `_ras_grid` (remembered per grid), `_map_to_vectors` and `_resample_frame`.
@@ -78,6 +84,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   at a time (`_fieldmaps.py`). No `get_fdata()` on a series there: it caches
   a float64 copy. Freed arrays count too: macOS keeps them with the process.
   `tests/test_memory.py` measures the peak per frame.
+- `scipy.ndimage` and `scipy.io` are slow to import. `_masks.py` and `transforms.py`
+  import them inside functions, so that `wk-apply-warp` starts without them.
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving
@@ -136,7 +144,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   matrix with an SVD; we use the exact adjugate). Keep that structure when
   editing them. Two are arranged for speed instead and match to rounding
   (~1e-14 of the image's largest value, ~1e-13 mm): `interpolate_lanczos` sums
-  one axis at a time with weights from three sines and cosines, and
+  one axis at a time with weights from three sines and cosines, and skips the axes
+  along which the point is on a voxel (`ON_VOXEL`; two of three for a MEDIC map), and
   `invert_along_axis` inverts a map line by line when it moves points along one
   voxel axis, as MEDIC's always do. Any other map goes through `invert_field`,
   and tests hold the two inversions together. Where rounding could decide if a

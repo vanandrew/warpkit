@@ -1,16 +1,22 @@
 """``wk-apply-warp`` holds a few frames at a time, never the whole series."""
 
+import bz2
+import gzip
 import tracemalloc
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import nibabel as nib
 import numpy as np
+import numpy.typing as npt
 import pytest
 from nibabel.nifti1 import Nifti1Extension
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit.scripts import apply_warp as apply_warp_module
 from warpkit.scripts._frame_writer import FrameWriter
+from warpkit.scripts._transform_chain import TransformStep
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.utilities import displacement_map_to_field, resample_image
 
@@ -23,7 +29,7 @@ def _load(path) -> nib.Nifti1Image:
     return nib.Nifti1Image.from_filename(path)
 
 
-def _bold(frames, shape=SHAPE, dtype=np.int16) -> nib.Nifti1Image:
+def _bold(frames, shape=SHAPE, dtype: npt.DTypeLike = np.int16) -> nib.Nifti1Image:
     data = np.random.default_rng(0).integers(0, 3000, (*shape, frames)).astype(dtype)
     img = nib.Nifti1Image(data, AFFINE)
     header = img.header
@@ -73,6 +79,47 @@ def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_p
     written, expected = _load(path), _load(tmp_path / f"whole{extension}")
     assert_array_equal(np.asarray(written.dataobj), np.asarray(expected.dataobj))
     assert written.header == expected.header
+
+
+@pytest.mark.parametrize("shape", [(5, 4, 3), (5, 4, 3, 1), (40, 30, 20, 7)])
+def test_gzipped_file_is_one_valid_stream(shape, tmp_path):
+    """Frames compressed on other threads, in any order, are written in order."""
+    data = np.random.default_rng(0).normal(size=shape).astype(np.float32)
+    data[2:4] = 0
+    header = nib.Nifti1Image(data, AFFINE).header
+    frames = [data[..., i] for i in range(shape[3])] if len(shape) > 3 else [data]
+    files = []
+    for name in ("out.nii", "out.nii.gz"):
+        with (
+            FrameWriter(tmp_path / name, shape, AFFINE, header, np.float32) as writer,
+            ThreadPoolExecutor(4) as pool,
+        ):
+            encoded = list(pool.map(writer.encode, frames[::-1]))[::-1]
+            for i, frame in enumerate(encoded):
+                # arrays can be mixed in
+                writer.write(frames[i] if i == 1 else frame)
+        files.append((tmp_path / name).read_bytes())
+    plain, gzipped = files
+    # a decompressor for a single stream checks the checksum and size at its end
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    assert stream.decompress(gzipped) == plain
+    assert stream.eof
+    assert stream.unused_data == b""
+    assert gzip.decompress(gzipped) == plain
+    loaded = _load(tmp_path / "out.nii.gz")
+    for i in reversed(range(len(frames))):
+        index = (..., i) if len(shape) > 3 else ...
+        assert_array_equal(np.asarray(loaded.dataobj[index]), frames[i])
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+def test_compressed_output_holds_the_same_data(n_cpus, tmp_path):
+    outputs = [tmp_path / "out.nii", tmp_path / "out.nii.gz", tmp_path / "out.nii.bz2"]
+    for output in outputs:
+        _apply(_bold(9), [_maps(9)], output, n_cpus=n_cpus)
+    plain, gzipped, bzipped = (path.read_bytes() for path in outputs)
+    assert gzip.decompress(gzipped) == plain
+    assert bz2.decompress(bzipped) == plain
 
 
 def test_writer_keeps_header_extensions(tmp_path):
@@ -224,6 +271,285 @@ def test_repetition_time_is_kept(with_reference, tmp_path):
 def test_series_of_one_frame(tmp_path):
     _apply(_bold(1), [_maps(1)], tmp_path / "out.nii")
     assert _load(tmp_path / "out.nii").shape == (*SHAPE, 1)
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+def test_several_images_are_as_if_resampled_one_by_one(extension, n_cpus, tmp_path):
+    echoes = [_bold(9), _bold(9, dtype=np.float32), _bold(9)]
+    echoes[1] = nib.Nifti1Image(np.asarray(echoes[1].dataobj) * 0.3, AFFINE)
+    paths = [tmp_path / f"echo{e}{extension}" for e in range(3)]
+    for echo, path in zip(echoes, paths, strict=True):
+        echo.to_filename(path)
+    _maps(9).to_filename(tmp_path / f"maps{extension}")
+    maps = [tmp_path / f"maps{extension}"]
+
+    outputs = [tmp_path / f"out{e}.nii" for e in range(3)]
+    result = _apply(paths, maps, outputs, n_cpus=n_cpus)
+    assert result.outputs == tuple(outputs)
+    assert hash(result) == hash(type(result)(tuple(outputs)))
+    assert result.output == outputs[0]
+    for path, output in zip(paths, outputs, strict=True):
+        alone = _apply(path, maps, tmp_path / "alone.nii", n_cpus=n_cpus)
+        assert alone.outputs == (tmp_path / "alone.nii",)
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+def test_command_takes_several_images(tmp_path, monkeypatch):
+    names = ["a.nii", "b.nii", "maps.nii", "out_a.nii", "out_b.nii"]
+    a, b, maps, *outputs = [str(tmp_path / name) for name in names]
+    _bold(3).to_filename(a)
+    _bold(3, dtype=np.float32).to_filename(b)
+    _maps(3).to_filename(maps)
+    command = ["wk-apply-warp", "--input", a, b, "--output", *outputs]
+    command += ["--transform", maps, "--transform-type", "map"]
+    monkeypatch.setattr("sys.argv", [*command, "--phase-encoding-axis", "j"])
+    apply_warp_module.main()
+    for path, output in zip((a, b), outputs, strict=True):
+        alone = _apply(path, [maps], tmp_path / "alone.nii").output
+        assert _load(output).dataobj[:].tobytes() == _load(alone).dataobj[:].tobytes()
+
+
+def test_several_images_go_through_a_chain(tmp_path):
+    steps = [TransformStep("map", _maps(3), axis="j")]
+    echoes = [_bold(3), _bold(3, dtype=np.float32)]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=echoes, steps=steps, output=outputs)
+    for echo, output in zip(echoes, outputs, strict=True):
+        alone = _apply(echo, [_maps(3)], tmp_path / "alone.nii").output
+        assert output.read_bytes() == alone.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("second", "outputs", "message"),
+    [
+        (_bold(4), ["a.nii", "b.nii"], "same grid and number of frames"),
+        (_bold(3, shape=(12, 14, 9)), ["a.nii", "b.nii"], "same grid and number"),
+        (
+            nib.Nifti1Image(np.asarray(_bold(3).dataobj), np.diag([2.0, 2, 3, 1])),
+            ["a.nii", "b.nii"],
+            "same grid and number of frames",
+        ),
+        (_bold(3), ["a.nii"], "one output per input"),
+        (_bold(3), ["a.nii", "a.nii"], "more than once"),
+    ],
+)
+def test_several_images_must_match(second, outputs, message, tmp_path):
+    with pytest.raises(ValueError, match=message):
+        _apply([_bold(3), second], [_maps(3)], [tmp_path / name for name in outputs])
+    assert not list(tmp_path.iterdir())
+
+
+def _with_header(img, change) -> nib.Nifti1Image:
+    """A copy of an image with another qform, voxel size or affine."""
+    copy = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
+    if change == "zooms":
+        copy.header.set_zooms((2.2, 2.0, 3.0, 1.8))
+    elif change == "nearly the same grid":
+        shifted = AFFINE.copy()
+        shifted[:3, 3] += 1e-3
+        copy = nib.Nifti1Image(np.asarray(img.dataobj), shifted, img.header)
+    return copy
+
+
+@pytest.mark.parametrize("change", ["zooms", "nearly the same grid"])
+@pytest.mark.parametrize("fmt", ["fsl", "itk"])
+def test_images_with_different_headers_do_not_share_a_transform(fmt, change, tmp_path):
+    """FSL's coordinates depend on the voxel size in the header."""
+    first = _bold(3)
+    second = _with_header(first, change)
+    field_data = np.random.default_rng(2).normal(size=(*SHAPE, 3)).astype(np.float32)
+    # on another grid, which is when the coordinates of both images matter
+    field_affine = AFFINE.copy()
+    field_affine[:3, 3] += 1
+    steps = [
+        TransformStep("map", _maps(3), axis="j"),
+        TransformStep("field", nib.Nifti1Image(field_data, field_affine), format=fmt),
+    ]
+    options: dict[str, Any] = {"steps": steps, "reference": _bold(1).slicer[..., 0]}
+    if fmt == "fsl":
+        # only the field, which starts from the grid of the image itself
+        del steps[0]
+
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=[first, second], output=outputs, **options)
+    for img, output in zip([first, second], outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", **options).output
+        assert output.read_bytes() == alone.read_bytes()
+    if fmt == "fsl" and change == "zooms":
+        assert outputs[0].read_bytes() != outputs[1].read_bytes()
+
+
+@pytest.mark.parametrize("transform_type", ["map", "field"])
+def test_a_single_transform_is_read_once_for_all_images(
+    transform_type, monkeypatch, tmp_path
+):
+    """Maps and ITK fields do not depend on the headers of the images."""
+    first = _bold(3)
+    images = [
+        first,
+        *(_with_header(first, c) for c in ("zooms", "nearly the same grid")),
+    ]
+    if transform_type == "map":
+        transform = _maps(3)
+    else:
+        vectors = np.random.default_rng(3).normal(size=(*SHAPE, 3, 3))
+        transform = nib.Nifti1Image(vectors.astype(np.float32), AFFINE)
+    calls = []
+    get_transforms = apply_warp_module.build_transform_getter
+
+    def count(*args, **kwargs):
+        calls.append(None)
+        return get_transforms(*args, **kwargs)
+
+    outputs = [tmp_path / f"{i}.nii" for i in range(3)]
+    options: dict[str, Any] = {
+        "transform": [transform],
+        "transform_type": transform_type,
+        "phase_encoding_axis": "j" if transform_type == "map" else None,
+    }
+    with monkeypatch.context() as patch:
+        patch.setattr(apply_warp_module, "build_transform_getter", count)
+        apply_warp(input=images, output=outputs, **options)
+    assert len(calls) == 1
+    for img, output in zip(images, outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", **options)
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+def test_a_3d_image_and_a_series_of_one_frame(tmp_path):
+    series = _bold(1)
+    images = [series.slicer[..., 0], series]
+    outputs = [tmp_path / "3d.nii", tmp_path / "4d.nii"]
+    for inputs, paths in ((images, outputs), (images[::-1], outputs[::-1])):
+        _apply(inputs, [_maps(1)], paths)
+        assert _load(outputs[0]).shape == SHAPE
+        assert _load(outputs[1]).shape == (*SHAPE, 1)
+        for img, output in zip(images, outputs, strict=True):
+            alone = _apply(img, [_maps(1)], tmp_path / "alone.nii").output
+            assert output.read_bytes() == alone.read_bytes()
+
+
+def test_an_invalid_orientation_that_is_not_used(tmp_path):
+    """The affine comes from the sform, so the qform does not matter."""
+    good = _bold(2)
+    good.set_sform(AFFINE, 1)
+    bad = nib.Nifti1Image(np.asarray(good.dataobj), AFFINE, good.header)
+    bad.header["qform_code"] = 1
+    bad.header["quatern_b"] = bad.header["quatern_c"] = 0.9
+    with pytest.raises(ValueError, match="w2"):
+        bad.header.get_qform()
+    bad.to_filename(tmp_path / "bad.nii")
+    steps = [TransformStep("map", _maps(2), axis=axis) for axis in "ij"]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    reference = nib.Nifti1Image(np.ones(SHAPE, np.float32), AFFINE)
+    apply_warp(
+        input=[good, tmp_path / "bad.nii"],
+        output=outputs,
+        steps=steps,
+        reference=reference,
+    )
+    assert outputs[0].read_bytes() == outputs[1].read_bytes()
+
+
+def test_default_output_grid_is_that_of_each_image(tmp_path):
+    first = _bold(3)
+    second = _with_header(first, "nearly the same grid")
+    # two steps, as one is not combined on the output grid
+    steps = [TransformStep("map", _maps(3), axis=axis) for axis in "ij"]
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    apply_warp(input=[first, second], output=outputs, steps=steps)
+    for img, output in zip([first, second], outputs, strict=True):
+        alone = apply_warp(input=img, output=tmp_path / "alone.nii", steps=steps)
+        assert output.read_bytes() == alone.output.read_bytes()
+
+
+@pytest.mark.parametrize("names", [("out", "out.nii"), ("out.nii", "./out")])
+def test_outputs_that_become_the_same_file_are_refused(names, tmp_path):
+    with pytest.raises(ValueError, match="more than once"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], [tmp_path / name for name in names])
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("names", [("echo.nii", "Echo.nii"), ("a/e.nii", "A/e.nii")])
+def test_outputs_that_differ_in_case(names, tmp_path):
+    """They are one file or two, depending on the file system."""
+    outputs = [tmp_path / name for name in names]
+    for output in outputs:
+        output.parent.mkdir(exist_ok=True)
+    (tmp_path / "probe").touch()
+    if (tmp_path / "PROBE").exists():
+        with pytest.raises(ValueError, match="same file"):
+            _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+        assert not list(tmp_path.rglob("*.nii"))
+    else:
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+        assert len(list(tmp_path.rglob("*.nii"))) == 2
+
+
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("failing", [0, 1])
+def test_no_output_is_replaced_if_one_cannot_be_completed(
+    failing, extension, monkeypatch, tmp_path
+):
+    outputs = [tmp_path / f"{name}{extension}" for name in "ab"]
+    for output in outputs:
+        output.write_bytes(b"previous result")
+    finish = FrameWriter._finish
+
+    def disk_full(writer):
+        if writer.path == outputs[failing]:
+            raise OSError("no space left")
+        finish(writer)
+
+    monkeypatch.setattr(FrameWriter, "_finish", disk_full)
+    with pytest.raises(OSError, match="no space left"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+    assert [output.read_bytes() for output in outputs] == [b"previous result"] * 2
+    assert sorted(tmp_path.iterdir()) == outputs
+
+
+@pytest.mark.parametrize("folder", [0, 1])
+def test_a_folder_as_output_leaves_the_others_alone(folder, tmp_path):
+    outputs = [tmp_path / "a.nii", tmp_path / "b.nii"]
+    outputs[folder].mkdir()
+    outputs[1 - folder].write_bytes(b"previous result")
+    with pytest.raises(ValueError, match="folder"):
+        _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
+    assert outputs[1 - folder].read_bytes() == b"previous result"
+    assert len(list(tmp_path.iterdir())) == 2
+
+
+@pytest.mark.parametrize("n_cpus", [1, 4])
+def test_input_files_are_closed_after_a_failure(n_cpus, monkeypatch, tmp_path):
+    _bold(9).to_filename(tmp_path / "bold.nii.gz")
+    _maps(9).to_filename(tmp_path / "maps.nii.gz")
+    files = []
+
+    class Recorded(gzip.GzipFile):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            files.append(self)
+
+    def fail(*_args):
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("warpkit._dataobj.gzip.GzipFile", Recorded)
+    monkeypatch.setattr(apply_warp_module, "_resample_frame", fail)
+    with pytest.raises(RuntimeError, match="stop"):
+        _apply(
+            tmp_path / "bold.nii.gz",
+            [tmp_path / "maps.nii.gz"],
+            tmp_path / "out.nii",
+            n_cpus=n_cpus,
+        )
+    assert len(files) == 2
+    assert all(file.closed for file in files)
+
+
+def test_no_image_is_an_error():
+    with pytest.raises(ValueError, match="no input image"):
+        _apply([], [_maps(3)], [])
 
 
 @pytest.mark.parametrize("extension", [".nii", ".nii.gz"])

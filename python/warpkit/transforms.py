@@ -25,7 +25,6 @@ from typing import Any
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from scipy.io import loadmat, savemat, whosmat
 
 from ._warp_formats import _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
@@ -608,6 +607,9 @@ def _parse_itk_matlab(
     path: Path,
 ) -> tuple[str, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """``(type, parameters, fixed parameters)`` of a binary ``.mat`` transform."""
+    # imported here because it is slow and few commands need it
+    from scipy.io import loadmat, whosmat
+
     try:
         # lists every variable, where loadmat keeps the last of any that share a name
         names = [name for name, _, _ in whosmat(str(path))]
@@ -633,6 +635,8 @@ def _write_itk(path: Path, matrices: npt.NDArray[np.float64]) -> None:
     name = "AffineTransform_double_3_3"
     parameters = [np.concatenate([m[:3, :3].ravel(), m[:3, 3]]) for m in matrices]
     if path.suffix == ".mat":
+        from scipy.io import savemat
+
         # version 4 and this order are what ITK reads
         variables = {name: parameters[0][:, None], "fixed": np.zeros((3, 1))}
         savemat(str(path), variables, format="4")

@@ -206,6 +206,9 @@ wk-apply-warp \
   --output bold_corrected.nii.gz
 ```
 
+Give all echoes to `--input`, and as many `--output` paths, to resample them
+through the same maps in one command. That is faster than one command per echo.
+
 The default interpolation is `lanczos`. `--interpolation linear` or `cubic` is
 faster and keeps less detail; use `--interpolation nearest` for label images and
 masks.

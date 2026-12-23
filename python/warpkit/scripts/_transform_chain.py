@@ -9,6 +9,7 @@ frame, read when that frame is resampled, on any of several threads.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -18,7 +19,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _read_slice
+from warpkit._dataobj import FrameReader, _read_slice
 from warpkit._warp_formats import _map_to_vectors
 from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
@@ -187,6 +188,8 @@ class TransformChain:
         The image the chain is applied to.
     n_input : int
         Its number of frames. Every step has one transform, or this many.
+    resources : contextlib.ExitStack or None, optional
+        As in :func:`build_transform_getter`.
 
     Attributes
     ----------
@@ -203,7 +206,11 @@ class TransformChain:
     """
 
     def __init__(
-        self, steps: Sequence[TransformStep], input_img: nib.Nifti1Image, n_input: int
+        self,
+        steps: Sequence[TransformStep],
+        input_img: nib.Nifti1Image,
+        n_input: int,
+        resources: ExitStack | None = None,
     ) -> None:
         if not steps:
             raise ValueError("no steps given")
@@ -211,7 +218,7 @@ class TransformChain:
         self.grid: nib.Nifti1Image | None = input_img
         for number, step in enumerate(steps, start=1):
             try:
-                link, self.grid = _resolve(step, self.grid)
+                link, self.grid = _resolve(step, self.grid, resources)
                 if link.n_frames not in (1, n_input):
                     raise ValueError(
                         f"has {link.n_frames} transforms but the input has {n_input} "
@@ -272,7 +279,9 @@ class TransformChain:
 
 
 def _resolve(
-    step: TransformStep, moving: nib.Nifti1Image | None
+    step: TransformStep,
+    moving: nib.Nifti1Image | None,
+    resources: ExitStack | None,
 ) -> tuple[_Link, nib.Nifti1Image | None]:
     """Read a step that starts from the grid of ``moving``.
 
@@ -297,6 +306,7 @@ def _resolve(
         in_format=step.format or "itk",
         # not used where it is unknown: checked above
         moving=first if moving is None else moving,
+        resources=resources,
     )
     how = f"axis {step.axis}" if step.kind == "map" else step.format
     return _FieldLink(n_frames, get, f"{step.kind} {name} ({how})"), first
@@ -366,6 +376,7 @@ def build_transform_getter(
     phase_encoding_axis: str | None,
     in_format: str,
     moving: nib.Nifti1Image,
+    resources: ExitStack | None = None,
 ) -> tuple[int, str, Callable[[int], nib.Nifti1Image]]:
     """Validate the transforms and return a per-frame accessor for them.
 
@@ -387,6 +398,9 @@ def build_transform_getter(
     moving : nib.Nifti1Image
         Image the transform is applied to. FSL and AFNI fields depend on its grid
         as well as their own.
+    resources : contextlib.ExitStack or None, optional
+        Closes the files that the accessor reads from when it exits. By default they
+        are closed once every frame is read.
 
     Returns
     -------
@@ -454,9 +468,13 @@ def build_transform_getter(
                 cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
                 return 1, "map", lambda _i: cached
 
+            frames = FrameReader(t.dataobj)
+            if resources is not None:
+                resources.enter_context(frames)
+
             def get_map_frame(i: int) -> nib.Nifti1Image:
                 # displacement_map_to_field without the work on the header
-                data = np.asarray(_read_slice(t.dataobj, (..., i)))
+                data = frames.read(i)
                 return nib.Nifti1Image(_map_to_vectors(data, t, axis, "itk"), t.affine)
 
             return n, "map", get_map_frame
