@@ -2,6 +2,7 @@
 //! src/weights.jl (flags 1-4; flags 5-6, `magweight` and `magweight2`, are
 //! not ported).
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
 
 use super::Dims;
@@ -26,13 +27,11 @@ pub struct WeightInputs<'a> {
 #[inline]
 fn rescale_weight(w: f32) -> u8 {
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
-    if !(w >= 0.0) || !(w <= 1.0) {
-        return 0;
-    }
+    let invalid = !(w >= 0.0) | !(w <= 1.0);
     let raw = (1.0 - w) * (NBINS - 1) as f32;
     // C lround: half away from zero, as f32::round
-    let bin = raw.round() as i32;
-    bin.max(1) as u8
+    let bin = (raw.round() as i32).max(1) as u8;
+    if invalid { 0 } else { bin }
 }
 
 #[inline]
@@ -65,41 +64,50 @@ fn phase_linearity_triplet(pi: f32, pj: f32, pk: f32) -> f32 {
     let s = pi - 2.0 * pj + pk;
     let r = rem2pi_nearest(s);
     let val = 1.0 - (r / 2.0).abs();
-    if val.is_nan() {
-        return 0.5;
+    if val.is_nan() { 0.5 } else { max0(val) }
+}
+
+/// Phase linearity centred on every voxel along the axis with linear step
+/// `stride`, into `out`. Voxels without both neighbours keep their value;
+/// [`calculate_weights_impl`] does not read them.
+///
+/// An edge's linearity is the product of the values at its two voxels, so
+/// each value serves two edges.
+fn phase_linearity(phase: &[f32], stride: usize, out: &mut [f32]) {
+    let n = phase.len();
+    if n <= 2 * stride {
+        return;
     }
-    max0(val)
+    let before = &phase[..n - 2 * stride];
+    let centre = &phase[stride..n - stride];
+    let after = &phase[2 * stride..];
+    let out = &mut out[stride..n - stride];
+    for (((o, &h), &i), &j) in out.iter_mut().zip(before).zip(centre).zip(after) {
+        *o = phase_linearity_triplet(h, i, j);
+    }
 }
 
-/// Read `values[i]` without a bounds check.
-///
-/// The weight loop only forms an edge (i, j) when j's voxel is inside the
-/// volume (`i + 1 < nx` and so on, so j < n), phase linearity tests its two
-/// outer voxels explicitly, and `calculate_weights_impl` checks once that
-/// every input has n voxels. The per-read checks this skips cost about a
-/// third of the loop's time.
-#[inline(always)]
-fn at<T: Copy>(values: &[T], i: usize) -> T {
-    debug_assert!(i < values.len());
-    // SAFETY: in range, as above.
-    unsafe { *values.get_unchecked(i) }
-}
-
-/// Two-point phase linearity: Julia's `phaselinearity(P, i, j)`. If the
-/// voxels beyond both ends of the edge exist, the product of the two
-/// triplets; otherwise the border value 0.9.
-///
-/// `stride` is the linear step from `i` to `j` (+1, +nx or +nx*ny), so the
-/// voxels beyond the ends are `i - stride` and `j + stride`.
+/// The two ends of the edges that start in a row: the row's values in
+/// `volume` and those `stride` further on.
 #[inline]
-fn phase_linearity(phase: &[f32], i: usize, j: usize, stride: usize) -> f32 {
-    if i < stride || j + stride >= phase.len() {
-        return 0.9;
+fn row_ends(
+    volume: &[f32],
+    row: usize,
+    len: usize,
+    stride: usize,
+) -> impl Iterator<Item = (f32, f32)> {
+    let starts = &volume[row..row + len];
+    let ends = &volume[row + stride..row + stride + len];
+    starts.iter().copied().zip(ends.iter().copied())
+}
+
+/// Multiply each weight by a term's score, rescaled so that no term alone can
+/// bring a weight to 0.
+#[inline]
+fn apply_term(weights: &mut [f32], scores: impl Iterator<Item = f32>) {
+    for (w, score) in weights.iter_mut().zip(scores) {
+        *w *= 0.1 + 0.9 * score;
     }
-    let h = i - stride;
-    let k = j + stride;
-    let (ph, pi, pj, pk) = (at(phase, h), at(phase, i), at(phase, j), at(phase, k));
-    phase_linearity_triplet(ph, pi, pj) * phase_linearity_triplet(pi, pj, pk)
 }
 
 /// The weight loop shared by the binned (unwrap) and raw (voxel quality)
@@ -107,7 +115,9 @@ fn phase_linearity(phase: &[f32], i: usize, j: usize, stride: usize) -> f32 {
 /// and masked edges are left at `T::default()` (0).
 ///
 /// Mirrors `calculateweights_romeo(wrapped, flags)` plus the edge-zeroing
-/// tail of `calculateweights` in ROMEO.jl.
+/// tail of `calculateweights` in ROMEO.jl. It works on a row of edges at a
+/// time, one term after the other, so that every loop is simple enough for
+/// the compiler to vectorize. The terms multiply each weight in ROMEO's order.
 fn calculate_weights_impl<T: Copy + Default>(
     phase: &[f32],
     dims: Dims,
@@ -116,16 +126,14 @@ fn calculate_weights_impl<T: Copy + Default>(
 ) -> Vec<T> {
     let Dims { nx, ny, nz } = dims;
     let n = dims.len();
-    let (sx, sy, sz) = (1, nx, nx * ny);
     let mask = inputs.mask;
-    // Every input covers the volume; the unchecked reads below rely on it.
     assert_eq!(phase.len(), n, "phase does not match the volume");
     assert!(
         inputs.mag.is_none_or(|m| m.len() == n),
         "mag does not match the volume"
     );
     assert!(
-        inputs.mask.is_none_or(|m| m.len() == n),
+        mask.is_none_or(|m| m.len() == n),
         "mask does not match the volume"
     );
     assert!(
@@ -133,64 +141,84 @@ fn calculate_weights_impl<T: Copy + Default>(
         "phase2 does not match the volume"
     );
     let mut weights = vec![T::default(); 3 * n];
+    if n == 0 {
+        return weights;
+    }
 
-    // ROMEO's `mag .* mask` pre-pass, without the copy: a masked-out voxel
-    // reads as 0 magnitude.
-    let mag_at = |mag: &[f32], i: usize| -> f32 {
-        if mask.is_some_and(|m| !at(m, i)) {
-            0.0
-        } else {
-            at(mag, i)
-        }
-    };
+    // ROMEO's `mag .* mask` pre-pass: a masked-out voxel has magnitude 0
+    let mag: Option<Cow<[f32]>> = inputs.mag.map(|mag| match mask {
+        Some(mask) => mag
+            .iter()
+            .zip(mask)
+            .map(|(&m, &inside)| if inside { m } else { 0.0 })
+            .collect(),
+        None => Cow::Borrowed(mag),
+    });
 
-    let edge_weight = |i: usize, j: usize, stride: usize| -> f32 {
-        let mut w = 1.0f32;
-        // phase coherence
-        let (pi, pj) = (at(phase, i), at(phase, j));
-        w *= 0.1 + 0.9 * phase_coherence(pi, pj);
-        if let Some((phase2, tes)) = inputs.phase2 {
-            w *= 0.1
-                + 0.9
-                    * phase_gradient_coherence(
-                        pi,
-                        pj,
-                        at(phase2, i),
-                        at(phase2, j),
-                        tes[0],
-                        tes[1],
+    let mut linearity = vec![0.0f32; n];
+    let mut row_weights = vec![0.0f32; nx];
+    for (dim, stride) in [1, nx, nx * ny].into_iter().enumerate() {
+        phase_linearity(phase, stride, &mut linearity);
+        // edges per row, and rows, that have a next voxel along `dim`
+        let len = if dim == 0 { nx.saturating_sub(1) } else { nx };
+        let rows_y = if dim == 1 { ny.saturating_sub(1) } else { ny };
+        let rows_z = if dim == 2 { nz.saturating_sub(1) } else { nz };
+        for k in 0..rows_z {
+            for j in 0..rows_y {
+                let row = nx * (j + ny * k);
+                let w = &mut row_weights[..len];
+                w.fill(1.0);
+
+                apply_term(
+                    w,
+                    row_ends(phase, row, len, stride).map(|(a, b)| phase_coherence(a, b)),
+                );
+                if let Some((phase2, tes)) = inputs.phase2 {
+                    apply_term(
+                        w,
+                        row_ends(phase, row, len, stride)
+                            .zip(row_ends(phase2, row, len, stride))
+                            .map(|((a, b), (a2, b2))| {
+                                phase_gradient_coherence(a, b, a2, b2, tes[0], tes[1])
+                            }),
                     );
-        }
-        // phase linearity
-        w *= 0.1 + 0.9 * phase_linearity(phase, i, j, stride);
-        if let Some(mag) = inputs.mag {
-            let mi = mag_at(mag, i);
-            let mj = mag_at(mag, j);
-            // std::min / std::max argument order, for NaN
-            let small = if mj < mi { mj } else { mi };
-            let big = if mi < mj { mj } else { mi };
-            w *= 0.1 + 0.9 * mag_coherence(small, big);
-        }
-        w
-    };
+                }
+                // an edge without voxels beyond both its ends gets the border
+                // value 0.9
+                apply_term(
+                    w,
+                    row_ends(&linearity, row, len, stride)
+                        .enumerate()
+                        .map(|(i, (a, b))| {
+                            let start = row + i;
+                            let inner = (start >= stride) & (start + 2 * stride < n);
+                            if inner { a * b } else { 0.9 }
+                        }),
+                );
+                if let Some(mag) = &mag {
+                    apply_term(
+                        w,
+                        row_ends(mag, row, len, stride).map(|(a, b)| {
+                            // std::min / std::max argument order, for NaN
+                            let small = if b < a { b } else { a };
+                            let big = if a < b { b } else { a };
+                            mag_coherence(small, big)
+                        }),
+                    );
+                }
 
-    // One pass in (k, j, i) order. Edges off the end of the volume are
-    // skipped by the bounds tests, so they keep their 0.
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let idx = i + nx * (j + ny * k);
-                if mask.is_some_and(|m| !m[idx]) {
-                    continue;
-                }
-                if i + 1 < nx {
-                    weights[3 * idx] = rescale(edge_weight(idx, idx + sx, sx));
-                }
-                if j + 1 < ny {
-                    weights[1 + 3 * idx] = rescale(edge_weight(idx, idx + sy, sy));
-                }
-                if k + 1 < nz {
-                    weights[2 + 3 * idx] = rescale(edge_weight(idx, idx + sz, sz));
+                let edges = weights[3 * row..3 * (row + len)].chunks_exact_mut(3);
+                match mask {
+                    None => {
+                        for (edge, &w) in edges.zip(&*w) {
+                            edge[dim] = rescale(w);
+                        }
+                    }
+                    Some(mask) => {
+                        for ((edge, &w), &inside) in edges.zip(&*w).zip(&mask[row..row + len]) {
+                            edge[dim] = if inside { rescale(w) } else { T::default() };
+                        }
+                    }
                 }
             }
         }

@@ -304,7 +304,6 @@ pub fn romeo_unwrap3d<'py>(
                 mask: mask_data,
                 correct_global,
                 maxseeds,
-                wrap_addition: 0.0,
                 phase2: None,
             },
         )
