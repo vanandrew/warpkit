@@ -20,7 +20,7 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
-from warpkit.utilities import _store_as_float
+from warpkit._warp_formats import _store_as_float
 
 from ._metadata import ensure_image
 

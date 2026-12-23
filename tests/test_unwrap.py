@@ -7,11 +7,10 @@ import pytest
 from nibabel.arrayproxy import ArrayProxy
 from numpy.testing import assert_allclose
 
-from warpkit import unwrap as unwrap_mod
+from warpkit import _phase_offset
 from warpkit._core import wrap_phase
+from warpkit._phase_offset import _branch_intercept_step, _select_branch
 from warpkit.unwrap import (
-    _branch_intercept_step,
-    _select_branch,
     compute_field_maps,
     compute_offset,
     svd_filtering,
@@ -194,7 +193,7 @@ def _patch_scores(monkeypatch, scores, fields=None):
         fmap = np.full((2, 2, 2), fields[n_wraps], dtype=np.float32)
         return scores[n_wraps], None, fmap, None
 
-    monkeypatch.setattr(unwrap_mod, "_evaluate_branch", fake)
+    monkeypatch.setattr(_phase_offset, "_evaluate_branch", fake)
 
 
 def _sel(te0: float = 12.0, te1: float = 28.97):
@@ -483,7 +482,7 @@ def test_branch_flip_frame_is_a_genuine_tie(branch_flip_data):
     args = _branch_flip_frame(branch_flip_data, 1)
     te0, te1 = args[5], args[6]
     step = _branch_intercept_step(te0, te1)
-    scores = {n: unwrap_mod._evaluate_branch(n, *args)[0] for n in (-1, 0, 1)}
+    scores = {n: _phase_offset._evaluate_branch(n, *args)[0] for n in (-1, 0, 1)}
     cutoff = min(max(scores.values()), step) / 2
     fits = sorted(n for n, s in scores.items() if s < cutoff)
     assert fits == [0, 1], f"expected a 0/+1 tie, got {fits} from {scores}"
@@ -506,7 +505,7 @@ def test_mcpc_3d_s_reuses_selected_branch_unwrap(branch_flip_data, index):
     branch's unwrap, exactly what romeo_unwrap4d gives on the first two echoes
     with the offset removed."""
     from warpkit._core import romeo_unwrap4d
-    from warpkit.unwrap import _mcpc_3d_s
+    from warpkit._phase_offset import _mcpc_3d_s
 
     _, phase0, phase1, mag0, mag1, te0, te1, mask, score_mask = _branch_flip_frame(
         branch_flip_data, index
@@ -769,7 +768,7 @@ def test_temporal_consistency_rejects_bad_arguments():
 
 
 def test_rank_k_reconstruction_matches_svd():
-    from warpkit.unwrap import _rank_k_reconstruction
+    from warpkit._svd_filter import _rank_k_reconstruction
 
     rng = np.random.default_rng(5)
     x = rng.normal(0.0, 1.0, (500, 3)) @ rng.normal(0.0, 1.0, (3, 20))
@@ -843,7 +842,7 @@ def _file_like(img: nib.Nifti1Image) -> str:
 
 
 def test_decompressed_inputs_read_the_same_data(tmp_path):
-    from warpkit.unwrap import _decompressed_inputs
+    from warpkit._inputs import _decompressed_inputs
 
     rng = np.random.default_rng(0)
     data = rng.integers(0, 4000, (5, 4, 3, 6)).astype(np.int16)
@@ -875,7 +874,7 @@ def test_decompressed_inputs_skips_when_space_is_short(tmp_path, monkeypatch):
     import shutil
     from types import SimpleNamespace
 
-    from warpkit.unwrap import _decompressed_inputs
+    from warpkit._inputs import _decompressed_inputs
 
     nib.save(
         nib.Nifti1Image(np.zeros((4, 4, 4, 2), np.float32), np.eye(4)),
@@ -888,7 +887,7 @@ def test_decompressed_inputs_skips_when_space_is_short(tmp_path, monkeypatch):
 
 
 def test_decompressed_inputs_passes_through_plain_inputs():
-    from warpkit.unwrap import _decompressed_inputs
+    from warpkit._inputs import _decompressed_inputs
 
     imgs = [nib.Nifti1Image(np.zeros((2, 2, 2), np.float32), np.eye(4))]
     with _decompressed_inputs(imgs, 1) as out:

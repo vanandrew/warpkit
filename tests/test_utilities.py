@@ -614,7 +614,7 @@ def test_same_sign_matches_reference(seed, tmp_path):
     """The frame-by-frame statistics give the same answer as computing the
     correlation on full float64 copies, including the fallback paths, and
     work on a file-backed (lazily loaded) series."""
-    from warpkit.utilities import _same_sign
+    from warpkit._fieldmaps import _same_sign
 
     rng = np.random.default_rng(seed)
     shape = (5, 4, 3, 4)
@@ -1008,7 +1008,7 @@ def _random_masks(seed, count=150):
 def test_binary_erosion_and_dilation_match_scipy(connectivity):
     from scipy.ndimage import binary_dilation, binary_erosion
 
-    from warpkit.utilities import _binary_dilation, _binary_erosion
+    from warpkit._masks import _binary_dilation, _binary_erosion
 
     structure = generate_binary_structure(3, connectivity)
     for mask in _random_masks(connectivity):
@@ -1074,7 +1074,7 @@ def test_morphology_handles_zero_size_axes(shape):
     than panicking."""
     from scipy.ndimage import binary_dilation, binary_erosion
 
-    from warpkit.utilities import _binary_dilation, _binary_erosion
+    from warpkit._masks import _binary_dilation, _binary_erosion
 
     mask = np.zeros(shape, dtype=bool)
     structure = generate_binary_structure(3, 1)
@@ -1102,7 +1102,7 @@ def test_morphology_falls_back_to_scipy():
     """Masks that are not 3D, other structures and iterations < 1 go to scipy."""
     from scipy.ndimage import binary_dilation, binary_erosion
 
-    from warpkit.utilities import _binary_dilation, _binary_erosion
+    from warpkit._masks import _binary_dilation, _binary_erosion
 
     rng = np.random.default_rng(0)
     mask2d = rng.random((9, 8)) < 0.6

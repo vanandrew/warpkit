@@ -9,12 +9,10 @@ from typing import cast
 import nibabel as nib
 import numpy as np
 
+from warpkit._fieldmaps import _validate_acquisition
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_and_compute_field_maps
-from warpkit.utilities import (
-    _validate_acquisition,
-    reconstruct_displacement_and_field_maps,
-)
+from warpkit.utilities import reconstruct_displacement_and_field_maps
 
 
 def medic(
