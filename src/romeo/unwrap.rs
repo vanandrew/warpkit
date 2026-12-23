@@ -27,7 +27,7 @@ fn median_in_place(xs: &mut [f32]) -> f32 {
 ///
 /// A median halfway between two integers is truncated, which ROMEO.jl does
 /// not do: half a turn would shift the volume by π.
-fn apply_correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
+pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
     let mut rounded: Vec<f32> = wrapped
         .iter()
         .enumerate()
@@ -87,7 +87,7 @@ pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Resu
     .run(opts.maxseeds);
 
     if opts.correct_global {
-        apply_correct_global(wrapped, opts.mask);
+        correct_global(wrapped, opts.mask);
     }
     Ok(())
 }

@@ -210,6 +210,34 @@ def test_correct_global_removes_whole_turns():
     assert halfway > 0, "no case has its median between two integers"
 
 
+def test_correct_global_is_the_last_step_of_unwrap3d(phase4d, mag4d):
+    from warpkit._core import romeo_correct_global, romeo_unwrap3d
+
+    phase, mag = phase4d[..., 2], mag4d[..., 2]
+    mask = mag > np.median(mag)
+    expected = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=True)
+    grown = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=False)
+    assert np.array_equal(romeo_correct_global(grown, mask), expected)
+    # whole turns added beforehand do not matter
+    shifted = romeo_correct_global(grown + np.float32(6 * np.pi), mask)
+    np.testing.assert_allclose(shifted, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("phase_shape", "mask_shape", "message"),
+    [
+        ((4, 4), None, "phase must be 3D"),
+        ((4, 4, 4), (4, 4, 3), "mask shape mismatch"),
+    ],
+)
+def test_correct_global_rejects_bad_arguments(phase_shape, mask_shape, message):
+    from warpkit._core import romeo_correct_global
+
+    mask = None if mask_shape is None else np.ones(mask_shape, dtype=bool)
+    with pytest.raises(ValueError, match=message):
+        romeo_correct_global(np.zeros(phase_shape, dtype=np.float32), mask)
+
+
 def test_unwrap4d_property(phase4d, mag4d):
     """Same 2π-modulo invariant across every echo of the 4D multi-echo unwrap."""
     from warpkit._core import romeo_unwrap4d

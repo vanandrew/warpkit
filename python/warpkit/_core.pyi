@@ -33,6 +33,7 @@ __all__: list[str] = [
     "largest_connected_component",
     "phase_slopes",
     "resample",
+    "romeo_correct_global",
     "romeo_unwrap3d",
     "romeo_unwrap4d",
     "romeo_unwrap_echoes",
@@ -601,6 +602,39 @@ def resample(
     See Also
     --------
     warpkit.utilities.resample_image : NIfTI-aware wrapper.
+    """
+
+def romeo_correct_global(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None = None,
+) -> numpy.typing.NDArray[numpy.float32]:
+    """
+    Remove the global 2π offset from unwrapped phase.
+
+    This is the last step of :func:`romeo_unwrap3d` with `correct_global` on its
+    own: the median multiple of 2π over the (masked) volume is subtracted from
+    every voxel, so the result is centered near 0.
+
+    Parameters
+    ----------
+    phase : array_like of float32, shape (nx, ny, nz)
+        Unwrapped phase in radians.
+    mask : array_like of bool, shape (nx, ny, nz), optional
+        Voxels the median is taken over. Pass an empty array to use every voxel.
+
+    Returns
+    -------
+    numpy.ndarray of float32, shape (nx, ny, nz)
+        Phase in radians, shifted by a whole number of turns.
+
+    Raises
+    ------
+    ValueError
+        If `phase` is not 3D, or if a non-empty `mask` does not match `phase`.
+
+    See Also
+    --------
+    romeo_unwrap3d : Unwraps a volume, then runs this step.
     """
 
 def romeo_unwrap3d(

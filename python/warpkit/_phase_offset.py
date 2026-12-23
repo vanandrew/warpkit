@@ -11,7 +11,13 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from ._core import romeo_unwrap3d, romeo_unwrap4d, wrap_phase
+from ._core import (
+    romeo_correct_global,
+    romeo_unwrap3d,
+    romeo_unwrap4d,
+    romeo_unwrap_echoes,
+    wrap_phase,
+)
 from ._masks import _brain_mask_base, _finish_brain_mask
 
 logger = logging.getLogger(__name__)
@@ -32,54 +38,73 @@ type _Branch = tuple[
 ]
 
 
-def get_dual_echo_fieldmap(
-    phases: npt.NDArray[np.float32],
-    tes: npt.NDArray[np.float32],
-    mags: npt.NDArray[np.float32],
-    mask: npt.NDArray[np.bool_],
-) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
-    """Unwrap multi-echo phase and compute a field map from the first two echoes.
+def _implied_offset(
+    n_wraps: int,
+    unwrapped_diff: npt.NDArray[np.float32],
+    phase0: npt.NDArray[np.float32],
+    te0: np.float32 | float,
+    te1: np.float32 | float,
+) -> npt.NDArray[np.float32]:
+    """Phase offset implied by the phase difference shifted by some wraps.
 
-    All echoes are unwrapped jointly with ``romeo_unwrap4d`` (ROMEO weights,
-    global correction on, a single seed, no region merging or correction).
-    The field map is the difference between the unwrapped phase of echo 1
-    and echo 0 divided by their echo-time difference.
+    The first-echo phase extrapolated back to TE = 0 with
+    ``unwrapped_diff + 2*pi*n_wraps``, wrapped to ``[-pi, pi]``.
+    """
+    shifted = unwrapped_diff + 2 * np.pi * n_wraps
+    return wrap_phase(phase0 - ((te0 * shifted) / (te1 - te0)))
+
+
+def _unwrap_first_echo(
+    unwrapped_diff: npt.NDArray[np.float32],
+    phase0: npt.NDArray[np.float32],
+    phase1: npt.NDArray[np.float32],
+    mag0: npt.NDArray[np.float32],
+    te0: np.float32 | float,
+    te1: np.float32 | float,
+    mask: npt.NDArray[np.bool_],
+) -> npt.NDArray[np.float32]:
+    """Unwrap the first echo with the phase offset of branch 0 removed.
 
     Parameters
     ----------
-    phases : numpy.ndarray
-        Wrapped phase in radians, shape ``(x, y, z, echo)``, float32.
-    tes : numpy.ndarray
-        Echo times in milliseconds, one per echo, float32.
-    mags : numpy.ndarray
-        Magnitude images, shape ``(x, y, z, echo)``, float32. Used as ROMEO
+    unwrapped_diff : numpy.ndarray
+        Unwrapped phase difference ``phase1 - phase0`` in radians, shape
+        ``(x, y, z)``.
+    phase0 : numpy.ndarray
+        Wrapped phase of the first echo in radians, shape ``(x, y, z)``.
+    phase1 : numpy.ndarray
+        Wrapped phase of the second echo in radians, shape ``(x, y, z)``. Used
+        for ROMEO's weights.
+    mag0 : numpy.ndarray
+        Magnitude of the first echo, shape ``(x, y, z)``. Used for ROMEO's
         weights.
+    te0 : numpy.float32 or float
+        Echo time of the first echo in milliseconds.
+    te1 : numpy.float32 or float
+        Echo time of the second echo in milliseconds.
     mask : numpy.ndarray
         Boolean mask of voxels to unwrap, shape ``(x, y, z)``.
 
     Returns
     -------
-    fieldmap : numpy.ndarray
-        Field map in Hz, shape ``(x, y, z)``.
-    unwrapped_phases : numpy.ndarray
-        Unwrapped phase in radians, shape ``(x, y, z, echo)``.
+    numpy.ndarray
+        Unwrapped phase of the first echo in radians, shape ``(x, y, z)``.
     """
-    # unwrap the phases
-    unwrapped_phases = romeo_unwrap4d(
+    offset = _implied_offset(0, unwrapped_diff, phase0, te0, te1)
+    # ROMEO's weights allow for one wrap between neighbours, so they need
+    # phases in [-pi, pi]
+    phases = wrap_phase(np.stack([phase0 - offset, phase1 - offset], axis=-1))
+    unwrapped = romeo_unwrap4d(
         phase=phases,
-        tes=tes,
+        tes=np.array([te0, te1], dtype=np.float32),
         weights="romeo",
-        mag=mags,
+        # one magnitude per echo, of which only the first is used
+        mag=np.stack([mag0, mag0], axis=-1),
         mask=mask,
         correct_global=True,
         maxseeds=1,
-        merge_regions=False,
-        correct_regions=False,
     )
-
-    phase_diff = unwrapped_phases[..., 1] - unwrapped_phases[..., 0]
-    fieldmap = (1000 / (2 * np.pi)) * phase_diff / (tes[1] - tes[0])
-    return fieldmap, unwrapped_phases
+    return unwrapped[..., 0]
 
 
 def _evaluate_branch(
@@ -88,21 +113,24 @@ def _evaluate_branch(
     phase0: npt.NDArray[np.float32],
     phase1: npt.NDArray[np.float32],
     mag0: npt.NDArray[np.float32],
-    mag1: npt.NDArray[np.float32],
     te0: np.float32 | float,
     te1: np.float32 | float,
     mask: npt.NDArray[np.bool_],
     score_mask: npt.NDArray[np.bool_],
-    mags: npt.NDArray[np.float32] | None = None,
+    first_echo: npt.NDArray[np.float32] | None = None,
 ) -> _Branch:
     """Evaluate one candidate global 2*pi branch of the phase difference.
 
     The unwrapped phase difference is shifted by ``2*pi*n_wraps``, the
     MCPC-3D-S phase offset implied by the shifted difference is removed from
-    both echoes, the two echoes are re-unwrapped with
-    :func:`get_dual_echo_fieldmap`, and a line through the two unwrapped
-    echoes is extrapolated to TE = 0 in every voxel of ``score_mask``. The
-    score is the absolute value of the median of those intercepts.
+    both echoes, the two echoes are unwrapped, and a line through them is
+    extrapolated to TE = 0 in every voxel of ``score_mask``. The score is the
+    absolute value of the median of those intercepts.
+
+    Removing the offset of another branch changes the first echo by a constant,
+    up to whole turns in each voxel, so one spatial unwrap (``first_echo``)
+    serves every branch. The second echo is unwrapped against the first, voxel
+    by voxel.
 
     Parameters
     ----------
@@ -117,8 +145,6 @@ def _evaluate_branch(
         Wrapped phase of the second echo in radians, shape ``(x, y, z)``.
     mag0 : numpy.ndarray
         Magnitude of the first echo, shape ``(x, y, z)``.
-    mag1 : numpy.ndarray
-        Magnitude of the second echo, shape ``(x, y, z)``.
     te0 : numpy.float32 or float
         Echo time of the first echo in milliseconds.
     te1 : numpy.float32 or float
@@ -128,10 +154,10 @@ def _evaluate_branch(
     score_mask : numpy.ndarray
         Boolean mask of voxels used to compute the intercept score, shape
         ``(x, y, z)``.
-    mags : numpy.ndarray or None, default None
-        ``mag0`` and ``mag1`` stacked along a last axis as float32, shape
-        ``(x, y, z, 2)``. Every candidate uses the same stack, so
-        :func:`_select_branch` builds it once; if None it is built here.
+    first_echo : numpy.ndarray or None, default None
+        Result of :func:`_unwrap_first_echo`, shape ``(x, y, z)``. Every
+        candidate uses the same one, so :func:`_select_branch` computes it once;
+        if None it is computed here.
 
     Returns
     -------
@@ -156,16 +182,20 @@ def _evaluate_branch(
     # whether offset and field match, not whether the branch is right. The median
     # over score_mask is used because the error is a single global constant, not
     # a per-voxel effect.
-    shifted = unwrapped_diff + 2 * np.pi * n_wraps
-    offset = wrap_phase(phase0 - ((te0 * shifted) / (te1 - te0)))
-    proposed_phases = (
-        np.stack([phase0, phase1], axis=-1) - offset[..., np.newaxis]
-    ).astype(np.float32)
-    if mags is None:
-        mags = np.stack([mag0, mag1], axis=-1).astype(np.float32)
-    fieldmap, unwrapped_phases = get_dual_echo_fieldmap(
-        proposed_phases, np.array([te0, te1], dtype=np.float32), mags, mask
+    offset = _implied_offset(n_wraps, unwrapped_diff, phase0, te0, te1)
+    if first_echo is None:
+        first_echo = _unwrap_first_echo(
+            unwrapped_diff, phase0, phase1, mag0, te0, te1, mask
+        )
+    # what the offset of this branch adds to the first echo, less whole turns
+    shift = float(np.remainder(n_wraps * te0 / (te1 - te0), 1)) * 2 * np.pi
+    unwrapped0 = romeo_correct_global(first_echo + np.float32(shift), mask)
+    unwrapped_phases = romeo_unwrap_echoes(
+        np.stack([unwrapped0, phase1 - offset], axis=-1),
+        np.array([te0, te1], dtype=np.float32),
     )
+    phase_diff = unwrapped_phases[..., 1] - unwrapped_phases[..., 0]
+    fieldmap = (1000 / (2 * np.pi)) * phase_diff / (te1 - te0)
     y0 = unwrapped_phases[score_mask, 0].astype(np.float64)
     y1 = unwrapped_phases[score_mask, 1].astype(np.float64)
     if y0.size == 0:
@@ -322,7 +352,9 @@ def _select_branch(
     # weighting on mag0 lets fast-T2* voxels (air-tissue interfaces) carry full
     # weight. Over 29 runs the estimator's between-subject offset spread is
     # 0.43 Hz under mag1**2 vs 0.99 Hz under mag0**2.
-    mags = np.stack([mag0, mag1], axis=-1).astype(np.float32)
+    first_echo = _unwrap_first_echo(
+        unwrapped_diff, phase0, phase1, mag0, te0, te1, mask
+    )
     evaluated = {
         n: _evaluate_branch(
             n,
@@ -330,12 +362,11 @@ def _select_branch(
             phase0,
             phase1,
             mag0,
-            mag1,
             te0,
             te1,
             mask,
             score_mask,
-            mags=mags,
+            first_echo=first_echo,
         )
         for n in BRANCH_CANDIDATES
     }
@@ -427,10 +458,8 @@ def _mcpc_3d_s(
         Unwrapped phase difference ``phase1 - phase0`` in radians after branch
         selection, shape ``(x, y, z)``.
     unwrapped_pair : numpy.ndarray
-        ``romeo_unwrap4d`` of ``phase0`` and ``phase1`` with ``phase_offset``
-        removed (mask ``mask``, magnitude ``mag0``), shape ``(x, y, z, 2)``.
-        Branch selection computed it for every candidate; it is what
-        unwrapping the first two offset-corrected echoes would give.
+        Unwrapped ``phase0`` and ``phase1`` with ``phase_offset`` removed,
+        shape ``(x, y, z, 2)``, from branch selection.
     """
     # the phase and magnitude of mag0 * mag1 * exp(1j * (phase1 - phase0)),
     # without complex numbers: numpy's complex exp and angle come from the
@@ -469,8 +498,8 @@ def _mcpc_3d_s(
     )
 
     # _evaluate_branch computed the selected branch's phase offset (from
-    # unwrapped_diff + 2*pi*n_wraps, the same expression as below) and its
-    # dual-echo unwrap; reuse both
+    # unwrapped_diff + 2*pi*n_wraps, the same expression as below) and unwrapped
+    # both echoes; reuse both
     _, phase_offset, _, unwrapped_pair = evaluated[n_wraps]
     unwrapped_diff = unwrapped_diff + 2 * np.pi * n_wraps
     return phase_offset, unwrapped_diff, unwrapped_pair
