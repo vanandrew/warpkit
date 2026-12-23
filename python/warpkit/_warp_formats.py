@@ -440,7 +440,10 @@ def _map_to_vectors(
     for component in range(3):
         # skipping zeros keeps a NaN or inf out of the other components
         if direction[component] != 0:
-            vectors[..., component] += direction[component] * values
+            # in float64: NumPy 1 would keep the product with a scalar in float32
+            vectors[..., component] += np.multiply(
+                values, direction[component], dtype=np.float64
+            )
     return vectors
 
 
