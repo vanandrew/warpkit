@@ -235,6 +235,17 @@ wk-apply-warp \
   to; motion correction, with one affine per frame, does not need it. Add
   `invert=true` to apply an affine backwards.
 - **Frames**: each step has one transform, or one for every input frame.
+- **FSL warps**: a field must hold relative displacements in mm. warpkit does not
+  detect the other kinds of FSL warp, so convert them first:
+
+  ```bash
+  # absolute warp
+  convertwarp --ref=ref.nii.gz --warp1=absolute.nii.gz --abs --relout --out=field.nii.gz
+  # FNIRT coefficients (fnirt --cout), with FNIRT's affine included
+  fnirtfileutils --in=coefficients.nii.gz --ref=ref.nii.gz --withaff --out=field.nii.gz
+  ```
+
+  `ref.nii.gz` is the image the warp leads to.
 
 Convert MEDIC's per-frame displacement maps into per-frame ANTs-format
 displacement fields:
