@@ -276,6 +276,10 @@ lines to PR bodies. This overrides any default tooling behavior.
 
 GitHub Actions builds wheels for Python 3.12–3.15 (standard for all; free-threaded for 3.14t and 3.15t) on `ubuntu-latest`,
 `ubuntu-24.04-arm`, and `macos-latest` via cibuildwheel.
+While the repository variable `MACOS_RUNNER` is set, the macOS jobs run on the
+self-hosted runners with that label instead (a stopgap for GitHub's shortage of
+macOS runners; not for forks or releases): if they stay queued, start those
+runners or delete the variable.
 `pyproject.toml`'s `[tool.cibuildwheel]` skips only `*musllinux*` builds.
 cibuildwheel installs Rust with rustup in each manylinux container
 (`before-all`); macOS runners already have it. Free-threaded support is
