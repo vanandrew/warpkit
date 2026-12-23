@@ -1,5 +1,7 @@
 """Typed access to image data, which nibabel leaves partly unannotated."""
 
+from __future__ import annotations
+
 import gzip
 from pathlib import Path
 from threading import Lock
@@ -99,7 +101,8 @@ class FrameReader:
     to end, and sets aside frames that it passes on the way to the one asked for.
 
     Any thread may read. While one decompresses, others that need the same file
-    wait.
+    wait. Use it as a context manager, or call :meth:`close`, to close the file if
+    not every frame may be read.
 
     Parameters
     ----------
@@ -123,6 +126,12 @@ class FrameReader:
 
         Asking for a frame again works, but decompresses the file up to there once
         more.
+
+        Raises
+        ------
+        EOFError or OSError
+            If a gzipped file is cut short or damaged. Its checksum is compared
+            when the last frame is read.
         """
         if self._source is None:
             return self._frame(self._dataobj, i)
@@ -139,9 +148,29 @@ class FrameReader:
             frame = self._frame(self._dataobj, i)
             self._next = max(self._next, i + 1)
             if self._next == self._n_frames:
-                self._file.close()
-                self._file = None
+                # the checksum is only compared at the end of the file
+                while self._file.read(1 << 20):
+                    pass
+                self._close_file()
             return frame
+
+    def close(self) -> None:
+        """Close the file and forget frames that were set aside."""
+        with self._lock:
+            self._close_file()
+            self._passed.clear()
+            self._next = 0
+
+    def _close_file(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __enter__(self) -> FrameReader:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def _frame(self, dataobj: _Sliceable, i: int) -> npt.NDArray[Any]:
         return np.asarray(_read_slice(dataobj, (..., i) if self._is_series else ...))

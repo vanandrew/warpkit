@@ -80,6 +80,36 @@ def test_3d_image_is_one_frame(tmp_path, opened):
     assert [file.closed for file in opened] == [True]
 
 
+@pytest.mark.parametrize("fault", ["no checksum", "wrong checksum"])
+def test_damaged_end_is_an_error(fault, tmp_path):
+    """Every voxel can be read, and only the end of the file tells."""
+    path = tmp_path / "a.nii.gz"
+    img = _save(path)
+    data = bytearray(path.read_bytes())
+    if fault == "no checksum":
+        del data[-8:]
+    else:
+        data[-6] ^= 1
+    path.write_bytes(data)
+    reader = FrameReader(img.dataobj)
+    for i in range(N_FRAMES - 1):
+        reader.read(i)
+    with pytest.raises((EOFError, OSError)):
+        reader.read(N_FRAMES - 1)
+
+
+def test_file_is_closed_before_the_last_frame(tmp_path, opened):
+    img = _save(tmp_path / "a.nii.gz")
+    with FrameReader(img.dataobj) as reader:
+        reader.read(2)
+        assert [file.closed for file in opened] == [False]
+    assert [file.closed for file in opened] == [True]
+    assert not reader._passed
+    # and can be opened again
+    assert_array_equal(reader.read(4), np.asarray(img.dataobj[..., 4]))
+    reader.close()
+
+
 def test_loaded_image():
     data = np.random.default_rng(0).normal(size=(4, 3, 2, 5))
     reader = FrameReader(nib.Nifti1Image(data, np.eye(4)).dataobj)
