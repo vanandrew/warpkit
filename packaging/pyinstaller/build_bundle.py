@@ -121,6 +121,7 @@ def write_licenses(bundle: Path) -> None:
         repo_root / "src" / "romeo" / "LICENSE",
         licenses_dir / "ROMEO.LICENSE",
     )
+    shutil.copy2(repo_root / "THIRD_PARTY_LICENSES.txt", licenses_dir)
     python_license = Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
     if python_license.is_file():
         shutil.copy2(python_license, licenses_dir / "Python.LICENSE")

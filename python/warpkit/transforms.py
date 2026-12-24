@@ -165,7 +165,10 @@ def write_affines(
         If the format is unknown, an image it needs is missing or has a
         contradictory header, a matrix is not an affine that can be inverted, the
         number of paths is wrong, a path is given twice, a name does not suit the
-        format, or a folder has matrices of a longer series in it. Nothing is written then.
+        format, or a folder has matrices of a longer series in it. Nothing is
+        written then.
+    FileNotFoundError
+        If a folder to write in does not exist. Nothing is written then either.
 
     Notes
     -----
@@ -226,6 +229,9 @@ def write_affines(
             f"{paths[0]}: an ITK .mat file holds one transform; save "
             f"{len(matrices)} as .txt, or give a path for each"
         )
+    for p in paths:
+        if not p.parent.is_dir():
+            raise FileNotFoundError(f"the output folder does not exist: {p.parent}")
     for p, group in zip(paths, groups, strict=True):
         write(p, group)
     return paths

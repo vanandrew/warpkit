@@ -40,11 +40,11 @@ _GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
 _GZIP_LAST_BLOCK = b"\x03\x00"
 
 
-def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
+def complete_path(path: PathLike[str] | str) -> Path:
     """Return the path that nibabel saves an image to when given ``path``.
 
-    ``.nii`` is added if there is no extension. ``replace`` says that an existing file
-    is replaced by a new one, as :class:`FrameWriter` does, rather than written to.
+    ``.nii`` is added if there is no extension. An existing file is replaced by a new
+    one, not written to, so the user must be able to write in its folder.
 
     Raises
     ------
@@ -54,25 +54,58 @@ def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
     """
     try:
         file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
+        filename = file_map["image"].filename
+        assert filename is not None  # made from a path
+        completed = Path(filename)
+        if completed.suffix.lower() == ".zst":
+            raise ImageFileError("needs a package that may not be installed")
     except ImageFileError:
         raise ValueError(
             f"cannot write output {path}: the name must end in .nii or .nii.gz"
         ) from None
-    filename = file_map["image"].filename
-    assert filename is not None  # made from a path
-    completed = Path(filename)
     if completed.is_dir():
         raise ValueError(f"cannot write output {completed}: it is a folder")
     if not completed.parent.is_dir():
         raise ValueError(f"the output folder does not exist: {completed.parent}")
-    exists = completed.exists()
     # replacing a file takes no permission for the file itself, but one that is
     # write-protected is not to be lost
-    if (exists and not os.access(completed, os.W_OK)) or (
-        (replace or not exists) and not os.access(completed.parent, os.W_OK)
+    if (completed.exists() and not os.access(completed, os.W_OK)) or not os.access(
+        completed.parent, os.W_OK
     ):
         raise ValueError(f"no permission to write output {completed}")
     return completed
+
+
+def _create_temporary(path: Path) -> Path:
+    """Create an empty file next to ``path``, to replace it when complete."""
+    # the name must keep its extension, which selects the compression
+    temporary = path.with_name(f".tmp-{secrets.token_hex(8)}-{path.name}")
+    # O_EXCL makes this a new file: never another writer's, nor a link to
+    # somewhere else. Unlike tempfile's, it gets the usual permissions.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    os.close(os.open(temporary, flags, 0o666))
+    return temporary
+
+
+def save_image(img: nib.Nifti1Image, path: Path) -> None:
+    """Save an image that is in memory, as :class:`FrameWriter` does.
+
+    An existing file is replaced once the new one is complete, and left as it was if
+    that fails.
+
+    Parameters
+    ----------
+    img : nibabel.Nifti1Image
+        Image to save.
+    path : pathlib.Path
+        Output path, from :func:`complete_path`.
+    """
+    temporary = _create_temporary(path)
+    try:
+        img.to_filename(str(temporary))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +211,7 @@ class FrameWriter:
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
-        self.path = complete_path(path, replace=True)
+        self.path = complete_path(path)
         # nibabel gives the shapes of some formats as int32, which sizes overflow
         shape = tuple(int(n) for n in shape)
         self._frame_shape = shape[:3]
@@ -201,20 +234,13 @@ class FrameWriter:
         start = io.BytesIO()
         self._header.write_to(start)
         start.write(bytes(self._header.get_data_offset() - start.tell()))
-        # the name must keep its extension, which selects the compression
-        self._temporary = self.path.with_name(
-            f".tmp-{secrets.token_hex(8)}-{self.path.name}"
-        )
-        # O_EXCL makes this a new file: never another writer's, nor a link to
-        # somewhere else. Unlike tempfile's, it gets the usual permissions.
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        os.close(os.open(self._temporary, flags, 0o666))
-        self._file: _GzipFile | ImageOpener
-        if self._is_gzip:
-            self._file = _GzipFile(open(self._temporary, "wb"))
-        else:
-            self._file = ImageOpener(str(self._temporary), "wb")
+        self._file: _GzipFile | ImageOpener | None = None
+        self._temporary = _create_temporary(self.path)
         try:
+            if self._is_gzip:
+                self._file = _GzipFile(open(self._temporary, "wb"))
+            else:
+                self._file = ImageOpener(str(self._temporary), "wb")
             self._append(self._encode(start.getvalue()), len(start.getvalue()))
         except BaseException:
             self._discard()
@@ -276,6 +302,7 @@ class FrameWriter:
         if isinstance(self._file, _GzipFile):
             self._file.append(piece, size)
         else:
+            assert self._file is not None  # opened by __enter__
             self._file.write(piece.data)
 
     def __exit__(
@@ -295,6 +322,7 @@ class FrameWriter:
         """Complete the temporary file."""
         if self._frames_left:
             raise ValueError(f"{self._frames_left} frame(s) were not written")
+        assert self._file is not None  # opened by __enter__
         self._file.close()
 
     def _publish(self) -> None:
@@ -304,7 +332,8 @@ class FrameWriter:
     def _discard(self) -> None:
         """Close and remove the temporary file, if it is still there."""
         try:
-            self._file.close()
+            if self._file is not None:
+                self._file.close()
         finally:
             self._temporary.unlink(missing_ok=True)
 

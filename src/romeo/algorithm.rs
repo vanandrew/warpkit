@@ -81,12 +81,13 @@ impl GrowRegion<'_> {
             .sum()
     }
 
-    /// The first seed: the last of the voxels with the best rank, as it would
-    /// leave [`Self::seed_queue`] first.
+    /// The first seed: of the voxels with an edge, the last with the best rank, as it
+    /// would leave [`Self::seed_queue`] first.
     fn best_seed(&self) -> Option<usize> {
         // `rev` because `min_by_key` returns the first of equal elements
         (0..self.visited.len())
             .rev()
+            .filter(|&vox| self.has_edge(vox))
             .min_by_key(|&vox| self.seed_rank(vox))
     }
 

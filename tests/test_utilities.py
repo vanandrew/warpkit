@@ -1,3 +1,4 @@
+import itertools
 import logging
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from scipy.ndimage import (
 from warpkit import _core as wk
 from warpkit._masks import _otsu_threshold
 from warpkit._warp_formats import _reorient, _split_affine
+from warpkit.transforms import write_affines
 from warpkit.utilities import (
     AXIS_MAP,
     WARP_ITK_FLIPS,
@@ -1494,3 +1496,35 @@ def test_a_batch_beyond_the_last_frame_is_an_error():
     for first in (3, 2**64 - 1):
         with pytest.raises(ValueError, match="past the last frame"):
             wk.correlated_frames(frames, first, np.ones((2, 2, 2, 1), bool))
+
+
+@pytest.mark.parametrize("signs", list(itertools.product([1, -1], repeat=3)))
+def test_hausdorff_distance_does_not_depend_on_the_sign_of_a_voxel_size(signs):
+    rng = np.random.default_rng(3)
+    a, b = (np.asfortranarray(rng.random((9, 8, 7)) > 0.95, float) for _ in "ab")
+    size = np.array([1.0, 2.0, 3.5])
+
+    def distance(spacing):
+        geometry = (np.zeros(3), np.eye(3), spacing)
+        return wk.compute_hausdorff_distance(a, *geometry, b, *geometry)
+
+    points_a, points_b = (np.argwhere(mask) * size for mask in (a, b))
+    apart = np.linalg.norm(points_a[:, None] - points_b, axis=-1)
+    expected = (apart.min(axis=1).mean() + apart.min(axis=0).mean()) / 2
+    assert distance(size * signs) == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize("spread", [0, 1, 20])
+def test_a_brain_mask_of_an_almost_constant_image(spread):
+    """Its values are too close together for the bins of a histogram."""
+    data = np.full((8, 8, 8), 100, np.float32)
+    for i in range(spread):
+        data[i % 8, i // 8, 0] += (i + 1) * np.spacing(np.float32(100))
+    assert create_brain_mask(data).all()
+
+
+def test_affines_are_not_written_if_a_folder_is_missing(tmp_path):
+    paths = [tmp_path / "a.txt", tmp_path / "missing" / "b.txt"]
+    with pytest.raises(FileNotFoundError, match="folder does not exist"):
+        write_affines(paths, np.stack([np.eye(4)] * 2), "ants")
+    assert list(tmp_path.iterdir()) == []

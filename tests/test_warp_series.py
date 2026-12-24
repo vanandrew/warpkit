@@ -337,10 +337,7 @@ def test_field_maps_keep_the_rounding_of_the_header_voxel_size():
 @pytest.mark.parametrize("to_type", ["map", "field"])
 @pytest.mark.parametrize("locked", ["file", "folder"])
 def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
-    """A series of maps replaces a file, and one of fields is written into it.
-
-    A write-protected file is left alone either way.
-    """
+    """An old file is replaced, but not if it is write-protected."""
     path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
     folder = tmp_path / "out"
     folder.mkdir()
@@ -356,14 +353,12 @@ def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
     before = target.stat().st_mode
     target.chmod(mode)
     try:
-        if to_type == "field" and locked == "folder":
+        with pytest.raises(ValueError, match="no permission to write"):
             convert()
-            assert output.stat().st_size > 352
-        else:
-            with pytest.raises(ValueError, match="no permission to write"):
-                convert()
     finally:
         target.chmod(before)
+    convert()
+    assert output.stat().st_size > 352
 
 
 def test_jacobian_of_an_fsl_field_between_two_orientations(tmp_path):

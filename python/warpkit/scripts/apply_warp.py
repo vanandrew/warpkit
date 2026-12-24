@@ -231,7 +231,7 @@ def apply_warp(
     transform_type: str | None = None,
     reference: PathLike[str] | str | nib.Nifti1Image | None = None,
     phase_encoding_axis: str | None = None,
-    format: str = "itk",
+    format: str | None = None,
     interpolation: str = "lanczos",
     steps: Sequence[TransformStep] | None = None,
     n_cpus: int | None = None,
@@ -279,9 +279,10 @@ def apply_warp(
         Axis the displacement maps are along: one of ``i``, ``j``, ``k``,
         ``x``, ``y``, ``z``, optionally followed by ``-``. Required when
         ``transform_type`` is ``"map"``.
-    format : str, default "itk"
-        Convention of 3-channel displacement fields: ``"itk"``, ``"fsl"``,
-        ``"ants"`` or ``"afni"``. Not used for displacement maps. FSL and AFNI
+    format : str or None, optional
+        Convention of 3-channel displacement fields: ``"itk"`` (the default),
+        ``"fsl"``, ``"ants"`` or ``"afni"``. Not used for displacement maps, and not
+        to be given with ``steps``. FSL and AFNI
         fields are taken to lead to the grid of ``input``. FSL fields must hold
         relative displacements in mm, not absolute ones or FNIRT coefficients.
     interpolation : str, default "lanczos"
@@ -315,11 +316,13 @@ def apply_warp(
     """
     if (transform is None) == (steps is None):
         raise ValueError("give either transform or steps, and not both")
-    if steps is not None and (transform_type or phase_encoding_axis):
+    if steps is not None and (transform_type or phase_encoding_axis or format):
         raise ValueError(
-            "transform_type and phase_encoding_axis do not apply to steps, which "
-            "each have their own"
+            "transform_type, phase_encoding_axis and format do not apply to steps, "
+            "which each have their own"
         )
+    if format is None:
+        format = "itk"
     if transform is not None and transform_type is None:
         raise ValueError("transform_type is required: 'map' or 'field'")
     if transform is not None and transform_type not in ("map", "field"):
@@ -461,6 +464,7 @@ def _name_flags(message: str) -> str:
         {
             "transform_type": "--transform-type",
             "phase_encoding_axis": "--phase-encoding-axis",
+            "and format do": "and --format do",
         },
     )
 
@@ -540,10 +544,8 @@ def main() -> None:
     parser.add_argument(
         "--format",
         choices=list(WARP_ITK_FLIPS),
-        default="itk",
         help=(
-            "Format of the input transform when it is a 3-channel field (default: "
-            "itk). FSL fields must hold relative displacements in mm, not absolute "
+            "Format of a --transform that is a 3-channel field (default: itk). FSL fields must hold relative displacements in mm, not absolute "
             "ones or FNIRT coefficients."
         ),
     )

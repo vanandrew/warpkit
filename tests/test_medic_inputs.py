@@ -992,11 +992,11 @@ def test_a_folder_without_write_permission_is_found_before_processing(tmp_path):
         (folder / name).touch()
     folder.chmod(0o555)
     try:
-        for name, compress in (("a", False), ("a", True), ("old", True)):
-            with pytest.raises(ValueError, match="no permission to write"):
-                check_series_outputs([str(folder / name)], compress, [])
-        # the file is written to; a compressed one is replaced
-        check_series_outputs([str(folder / "old")], False, [])
+        # an old file would be replaced, which takes permission for the folder
+        for name in ("a", "old"):
+            for compress in (False, True):
+                with pytest.raises(ValueError, match="no permission to write"):
+                    check_series_outputs([str(folder / name)], compress, [])
     finally:
         folder.chmod(0o755)
     for name, compress in (("old.nii", False), ("old.nii.gz", True)):

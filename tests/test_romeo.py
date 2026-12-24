@@ -403,3 +403,22 @@ def test_extra_seeds_stay_inside_the_mask():
             phase, [14.0, 38.0], "romeo", None, mask, correct_global=False, maxseeds=5
         )
         np.testing.assert_array_equal(unwrapped[~mask][:, 0], phase[~mask][:, 0])
+
+
+def test_the_first_seed_is_inside_the_mask():
+    """Also if every edge is as bad as a missing one."""
+    from warpkit import romeo_unwrap4d
+
+    rng = np.random.default_rng(0)
+    mask = np.zeros((4, 4, 4), dtype=bool)
+    mask[1:3, 1, 1] = True
+    mag = np.ones((*mask.shape, 2), dtype=np.float32)
+    mag[1, 1, 1] = 0.01
+    for _ in range(50):
+        phase = rng.uniform(-np.pi, np.pi, mag.shape).astype(np.float32)
+        # the last voxel: correcting the phase of a seed would take a turn off it
+        phase[3, 3, 3, 0] = 4
+        unwrapped = romeo_unwrap4d(
+            phase, [14.0, 38.0], "romeo", mag, mask, correct_global=False, maxseeds=1
+        )
+        np.testing.assert_array_equal(unwrapped[~mask][:, 0], phase[~mask][:, 0])

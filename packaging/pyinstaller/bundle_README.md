@@ -55,5 +55,6 @@ Run any of them with `--help` for usage.
 
 `LICENSES/warpkit.LICENSE` is the warpkit license. `LICENSES/ROMEO.LICENSE` is
 the upstream MIT notice for the ROMEO phase-unwrapping algorithms compiled
-into these binaries. The other folders hold the licenses of the Python packages in
+into these binaries, and `LICENSES/THIRD_PARTY_LICENSES.txt` has the notices of the Rust
+libraries in them. The other folders hold the licenses of the Python packages in
 `_internal/`.

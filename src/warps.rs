@@ -991,7 +991,8 @@ fn distance_map(image: &[f64], g: &Grid) -> Vec<f64> {
                     // along one axis are disjoint.
                     line[q] = unsafe { d2s.get(start + q * stride[axis]) };
                 }
-                distance_transform_1d(&line, g.spacing[axis], &mut result, &mut v, &mut z);
+                let spacing = g.spacing[axis].abs();
+                distance_transform_1d(&line, spacing, &mut result, &mut v, &mut z);
                 for q in 0..len {
                     unsafe { d2s.set(start + q * stride[axis], result[q]) };
                 }
@@ -1302,7 +1303,8 @@ where
 /// Average Hausdorff distance between the nonzero voxels of two images on the
 /// same grid: the mean of the two directed average distances, in mm.
 pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Grid) -> Result<f64> {
-    if grid1.size != grid2.size || !grid1.same_geometry(grid2, 1e-6 * grid1.spacing[0], 1e-6) {
+    if grid1.size != grid2.size || !grid1.same_geometry(grid2, 1e-6 * grid1.spacing[0].abs(), 1e-6)
+    {
         return Err(Error::Runtime(
             "Inputs do not occupy the same physical space!".into(),
         ));

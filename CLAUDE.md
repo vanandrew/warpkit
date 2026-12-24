@@ -102,9 +102,16 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   depends on the batch, so the batches for the comparison are fixed; those for the
   averages, which do not depend on it, follow the number of CPUs.
 - `python/warpkit/scripts/_outputs.py` — `save_series` writes the images of
-  `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`. With `--compress` it
-  goes through `FrameWriter`; the file must decompress to the same bytes as the
-  `.nii`.
+  `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap` through `FrameWriter`,
+  and replaces older ones when all are complete. With `--compress`, a file must
+  decompress to the same bytes as the `.nii`. No command writes to an output under
+  its final name: use `FrameWriter`, or `save_image` for an image in memory.
+- Damaged gzipped inputs must be an error, but nibabel stops reading before the
+  checksum. `FrameReader` compares it; before reading in any other way, a command
+  calls `_dataobj._check_gzip`.
+- `THIRD_PARTY_LICENSES.txt` — notices of the Rust crates linked into `_core`, made
+  by `scripts/collect-crate-licenses.py`. Run it when a crate is added or removed
+  (`tests/test_licenses.py` finds missing ones).
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving

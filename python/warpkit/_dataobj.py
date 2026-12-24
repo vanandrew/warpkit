@@ -189,6 +189,24 @@ def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:
     return file_like, dataobj
 
 
+def _check_gzip(dataobj: object) -> None:
+    """Read a gzipped file that ``img.dataobj`` reads to its end, to compare its checksum.
+
+    nibabel stops at the last voxel, which is before the checksum. Does nothing for
+    other data. :class:`FrameReader` compares it by itself.
+
+    Raises
+    ------
+    gzip.BadGzipFile
+        If the file is damaged or cut short.
+    """
+    if (source := _gzipped_source(dataobj)) is None:
+        return
+    with _naming_damaged_gzip(source[0]), gzip.GzipFile(source[0], "rb") as file:
+        while file.read(1 << 20):
+            pass
+
+
 def _read_from(file: str | gzip.GzipFile, proxy: _FileData) -> ArrayProxy:
     """Return a proxy that reads what ``proxy`` does from another copy of its file."""
     spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
