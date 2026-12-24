@@ -1255,12 +1255,43 @@ def test_only_masks_in_pieces_are_grown():
     from warpkit.unwrap import _join_pieces
 
     mask = np.zeros((20, 20, 20), dtype=bool)
+    mag = np.full((*mask.shape, 3), 1000, dtype=np.float32)
     mask[4:9, 4:9, 4:9] = True
-    assert _join_pieces(mask) is mask
+    assert _join_pieces(mask, mag) is mask
     mask[4:9, 4:9, 13:16] = True
-    grown = _join_pieces(mask)
+    grown = _join_pieces(mask, mag)
     assert grown[6, 6, 4:16].all()
-    assert _join_pieces(grown) is grown
+    assert _join_pieces(grown, mag) is grown
+    # not where an echo has no signal
+    mag[:, :, 10, 1] = 50
+    grown = _join_pieces(mask, mag)
+    assert grown[6, 6, 9]
+    assert not grown[:, :, 10].any()
+
+
+def test_turns_are_not_carried_through_noise_between_pieces():
+    """Pieces with only noise between them are unwrapped each on its own."""
+    rng = np.random.default_rng(0)
+    tes, shape, n_frames = np.array([14.0, 38.0, 62.0]), (24, 24, 24), 8
+    grid = np.stack(np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing="ij"))
+    field = 14 * grid[0] + 4 * grid[1] ** 2
+    mask = np.zeros(shape, dtype=bool)
+    mask[3:21, 3:21, 2:9] = mask[3:21, 3:21, 13:22] = True
+    phase, mag = [], []
+    for te in tes:
+        signal = np.where(mask, 1000 * np.exp(-te / 40), 0)
+        signal = signal * np.exp(2j * np.pi * field * te / 1000)
+        noise = rng.normal(0, 10, (2, *shape, n_frames))
+        data = signal[..., np.newaxis] + noise[0] + 1j * noise[1]
+        for images, part in ((phase, np.angle(data)), (mag, np.abs(data))):
+            images.append(nib.Nifti1Image(part.astype(np.float32), np.eye(4)))
+    img = nib.Nifti1Image(mask.astype(np.uint8), np.eye(4))
+    imgs, masks = unwrap_phases(
+        phase, mag, tes, mask=img, automask=False, phase_in_radians=True
+    )
+    maps = compute_field_maps(imgs, masks, mag, tes, filtering=False)
+    error = np.abs(np.asarray(maps.dataobj) - field[..., np.newaxis])[mask]
+    assert (error > 10).mean(axis=0).max() < 0.01
 
 
 @pytest.mark.parametrize("start", [(10, 10, 4), (10, 10, 10)], ids=["edge", "corner"])

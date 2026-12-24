@@ -160,7 +160,7 @@ def _unwrap_frame(
     # if automask is True, generate a mask for the frame, instead of using mask_data
     if not automask:
         final_mask = mask_data.astype(np.int8)
-        unwrap_mask = _join_pieces(mask_data)
+        unwrap_mask = _join_pieces(mask_data, mag_data)
     else:
         # the magnitude/otsu base mask can occasionally be too aggressive, and
         # the voxel quality mask picks up extra non-brain voxels but is noisy,
@@ -254,17 +254,26 @@ def _unwrap_frame(
     return unwrapped, final_mask, within_mask(_finish_brain_mask(brain_mask_base, -1))
 
 
-def _join_pieces(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+def _join_pieces(
+    mask: npt.NDArray[np.bool_], mag: npt.NDArray[np.float32]
+) -> npt.NDArray[np.bool_]:
     """Grow a mask of several pieces by 3 voxels, and return any other as it is.
 
-    Pieces that then touch are unwrapped together. Those further apart are unwrapped
-    each on its own, and may come out whole turns wrong if their field is strong.
+    Pieces that then touch are unwrapped together. The others are unwrapped each on
+    its own, and may come out whole turns wrong if their field is strong.
+
+    The mask only grows into voxels with signal in the first two echoes of ``mag``
+    (its last axis): the number of turns is lost on a way through noise.
     """
     # ROMEO goes from a voxel to those that share a face with it
     largest = largest_connected_component(mask, connectivity=1)
     if np.count_nonzero(largest) == np.count_nonzero(mask):
         return mask
-    return _binary_dilation(mask, generate_binary_structure(3, 2), iterations=3)
+    grown = _binary_dilation(mask, generate_binary_structure(3, 2), iterations=3)
+    for echo in range(2):
+        # the background has a few percent of the signal of the brain
+        grown &= mag[..., echo] > 0.2 * np.median(mag[..., echo][mask])
+    return grown | mask
 
 
 def _can_unwrap(mask: npt.NDArray[np.bool_], mag: npt.NDArray[np.float32]) -> bool:
