@@ -118,7 +118,7 @@ Other settings of `medic`, `wk-medic` and `wk-unwrap-phase`:
 | `automask_dilation`  | `--automask-dilation`  | 3       | Voxels by which the mask made for each frame is grown.                                                 |
 | `temporal_threshold` | `--temporal-threshold` | 0.98    | How alike two frames must be, as a correlation, to be used to correct each other's unwrapping errors.  |
 
-A mask of your own has no border region, so the border filter does nothing.
+A mask of your own has no border region, so the border filter does nothing. It should be in one piece: pieces more than 6 voxels apart are unwrapped each on its own, and one with a strong field can come out wrong by whole turns.
 
 A frame without signal inside its mask, such as a dropped volume, gets a field map of 0, and a warning names it.
 

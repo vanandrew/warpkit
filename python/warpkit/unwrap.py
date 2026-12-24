@@ -159,6 +159,7 @@ def _unwrap_frame(
     # if automask is True, generate a mask for the frame, instead of using mask_data
     if not automask:
         final_mask = mask_data.astype(np.int8)
+        unwrap_mask = _join_pieces(mask_data)
     else:
         # the magnitude/otsu base mask can occasionally be too aggressive, and
         # the voxel quality mask picks up extra non-brain voxels but is noisy,
@@ -196,7 +197,7 @@ def _unwrap_frame(
         )
 
         # let mask_data be the dilated version
-        mask_data = final_mask > 0
+        mask_data = unwrap_mask = final_mask > 0
 
     if not _can_unwrap(mask_data, mag_data[..., 0] * mag_data[..., 1]):
         # a constant frame is like no other in the temporal-consistency check
@@ -222,7 +223,7 @@ def _unwrap_frame(
         phase_data[..., 1],
         tes[0],
         tes[1],
-        mask_data,
+        unwrap_mask,
         voxel_mask=score_mask,
     )
     if debug is not None:
@@ -250,6 +251,18 @@ def _unwrap_frame(
     unwrapped[~mask_data] = 0
 
     return unwrapped, final_mask, within_mask(_finish_brain_mask(brain_mask_base, -1))
+
+
+def _join_pieces(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+    """Grow a mask of several pieces by 3 voxels, and return any other as it is.
+
+    Pieces that then touch are unwrapped together. Those further apart are unwrapped
+    each on its own, and may come out whole turns wrong if their field is strong.
+    """
+    largest = get_largest_connected_component(mask)
+    if np.count_nonzero(largest) == np.count_nonzero(mask):
+        return mask
+    return _binary_dilation(mask, generate_binary_structure(3, 2), iterations=3)
 
 
 def _can_unwrap(mask: npt.NDArray[np.bool_], mag: npt.NDArray[np.float32]) -> bool:
@@ -1161,7 +1174,7 @@ def _finish_field_maps(
             svd_filtering(
                 field_maps,
                 masks,
-                float(_voxel_sizes(grid)[0]),
+                _voxel_sizes(grid)[0],
                 field_maps.shape[-1],
                 border_filt,
                 svd_filt,

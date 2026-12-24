@@ -22,6 +22,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import pytest
+from scipy import ndimage
 
 ROMEO_TEST_DATA = Path(__file__).parent / "data" / "romeo"
 
@@ -230,7 +231,9 @@ def test_correct_global_is_the_last_step_of_unwrap3d(phase4d, mag4d):
     from warpkit._core import romeo_correct_global, romeo_unwrap3d
 
     phase, mag = phase4d[..., 2], mag4d[..., 2]
-    mask = mag > np.median(mag)
+    # in one piece: each piece is shifted on its own
+    pieces, _ = ndimage.label(mag > np.median(mag))
+    mask = pieces == np.bincount(pieces[pieces > 0]).argmax()
     expected = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=True)
     grown = romeo_unwrap3d(phase, "romeo", mag, mask, correct_global=False)
     assert np.array_equal(romeo_correct_global(grown, mask), expected)
@@ -352,3 +355,36 @@ def test_voxelquality_behavior(phase4d, mag4d):
     assert not np.array_equal(qm_uniform_mag, qm_real_mag)
     assert not np.array_equal(qm_uniform_mag, qm_reordered)
     assert not np.array_equal(qm_real_mag, qm_reordered)
+
+
+@pytest.mark.parametrize("echoes", [1, 2])
+def test_every_piece_of_a_mask_is_unwrapped(echoes):
+    """Also those that no path of voxels connects to the piece with the seed."""
+    from warpkit import _core
+
+    ramp = np.linspace(-9, 9, 40, dtype=np.float32)[:, None, None]
+    truth = np.broadcast_to(ramp, (40, 12, 10)).copy()
+    mask = np.ones(truth.shape, dtype=bool)
+    mask[:, 5] = False  # two pieces
+    mask[:, :, 4] = False  # four
+    mask[0:4] = False
+    mask[1, 1, 1] = True  # a voxel alone
+    mag = np.ones_like(truth)
+    mag[:, 7:] = 3
+    if echoes == 1:
+        phase = np.angle(np.exp(1j * truth)).astype(np.float32)
+        result = _core.romeo_unwrap3d(phase, "romeo", mag, mask)
+    else:
+        both = np.stack([truth, 2 * truth], axis=-1)
+        result = _core.romeo_unwrap4d(
+            np.angle(np.exp(1j * both)).astype(np.float32),
+            np.array([10.0, 20.0], np.float32),
+            "romeo",
+            np.stack([mag, mag], axis=-1),
+            mask,
+        )[..., 0]
+    large = mask.copy()
+    large[1, 1, 1] = False
+    np.testing.assert_allclose(result[large], truth[large], atol=1e-4)
+    alone = (result[1, 1, 1] - truth[1, 1, 1]) / (2 * np.pi)
+    assert abs(alone - round(float(alone))) < 1e-4

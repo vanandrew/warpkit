@@ -745,6 +745,8 @@ def romeo_unwrap3d(
     correct_global : bool, default True
         Remove the global 2π offset after unwrapping, by subtracting the median
         multiple of 2π over the (masked) volume so the result is centered near 0.
+        Pieces of the volume that no path of voxels connects, as in a mask with
+        gaps, are shifted each on its own.
     maxseeds : int, default 1
         Maximum number of seed voxels (capped at 255). Extra seeds are placed
         when the region growth reaches low-quality edges, which helps with

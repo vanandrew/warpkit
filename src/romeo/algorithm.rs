@@ -122,14 +122,48 @@ impl GrowRegion<'_> {
         thresh as usize
     }
 
-    /// Grow the unwrapped region from up to `maxseeds` seeds (at least one,
-    /// capped at 255). The volume must have passed
+    /// Unwrap every voxel that has an edge, and return the voxels of each region but
+    /// the first.
+    ///
+    /// The first grows from up to `maxseeds` seeds (at least one, capped at 255).
+    /// Where the edges do not connect the volume, as with a mask of several pieces,
+    /// each piece that the first does not reach is a region of its own, grown from
+    /// its best seed. Regions may be any number of turns apart.
+    ///
+    /// The volume must have passed
     /// [`check_item_count`](super::priority_queue::check_item_count) for its
     /// three edges per voxel.
-    pub fn run(&mut self, maxseeds: i64) {
+    pub fn run(&mut self, maxseeds: i64) -> Vec<Vec<u32>> {
+        let mut others = Vec::new();
         let Some(seed) = self.best_seed() else {
-            return;
+            return others;
         };
+        self.grow(seed, maxseeds, |_| ());
+        // Growth enqueues every edge between a visited and an unvisited voxel, so
+        // both ends of an edge that is left are unvisited.
+        let edges = self.weights.chunks_exact(3);
+        if self
+            .visited
+            .iter()
+            .zip(edges)
+            .any(|(&v, e)| v == 0 && e != [0; 3])
+        {
+            let mut candidates = self.seed_queue();
+            while !candidates.is_empty() {
+                let vox = candidates.dequeue() as usize;
+                if self.visited[vox] == 0 && self.weights[3 * vox..3 * vox + 3] != [0; 3] {
+                    let mut region = vec![vox as u32];
+                    self.grow(vox, 1, |new| region.push(new));
+                    others.push(region);
+                }
+            }
+        }
+        others
+    }
+
+    /// Grow a region from `seed`, and from up to `maxseeds` seeds in all, until no
+    /// edge leads on. Calls `reached` with every voxel but the seeds.
+    fn grow(&mut self, seed: usize, maxseeds: i64, mut reached: impl FnMut(u32)) {
         let mut pqueue = BucketQueue::new(NBINS);
         let mut num_seeds = 1u8;
         let mut new_seed_thresh = self.add_seed(seed, num_seeds, &mut pqueue);
@@ -159,6 +193,7 @@ impl GrowRegion<'_> {
             }
             self.wrapped[new] = unwrap_voxel(self.wrapped[new], self.wrapped[old]);
             self.visited[new] = self.visited[old];
+            reached(new as u32);
             self.enqueue_edges(new, &mut pqueue);
         }
     }

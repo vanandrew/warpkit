@@ -1216,3 +1216,48 @@ def test_an_echo_without_wraps_does_not_set_the_phase_range():
     maps = compute_field_maps(imgs, masks, mag, tes, filtering=False)
     error = np.abs(np.asarray(maps.dataobj)[..., 0] - field)[inside]
     assert error.max() < 0.1
+
+
+@pytest.mark.parametrize("empty_gap", [False, True])
+def test_a_mask_in_pieces_gives_the_field_maps_of_a_whole_one(test_data, empty_gap):
+    """Whether or not there is signal between the pieces."""
+    tes = test_data["tes"]
+    phase, mag = (
+        [nib.Nifti1Image(np.asarray(i.dataobj)[..., :1], i.affine) for i in images]
+        for images in (test_data["phase"], test_data["mag"])
+    )
+    _, masks = unwrap_phases(phase, mag, tes)
+    whole = np.asarray(masks.dataobj)[..., 0] == 2
+    centre = int(np.median(np.nonzero(whole)[2]))
+
+    def field_map(mask, mag):
+        img = nib.Nifti1Image(mask.astype(np.uint8), phase[0].affine)
+        images, masks = unwrap_phases(phase, mag, tes, mask=img, automask=False)
+        maps = compute_field_maps(images, masks, mag, tes, filtering=False)
+        return np.asarray(maps.dataobj)[..., 0]
+
+    expected = field_map(whole, mag)
+    cut = whole.copy()
+    cut[:, :, centre - 6] = False
+    if empty_gap:
+        data = [np.array(m.dataobj) for m in mag]
+        for d in data:
+            d[:, :, centre - 6] = 0
+        mag = [nib.Nifti1Image(d, phase[0].affine) for d in data]
+    found = field_map(cut, mag)
+    assert not found[~cut].any()
+    for piece in (np.s_[:, :, : centre - 6], np.s_[:, :, centre - 5 :]):
+        wrong = np.abs(found - expected)[piece] > 10
+        assert wrong[cut[piece]].mean() < 0.02
+
+
+def test_only_masks_in_pieces_are_grown():
+    from warpkit.unwrap import _join_pieces
+
+    mask = np.zeros((20, 20, 20), dtype=bool)
+    mask[4:9, 4:9, 4:9] = True
+    assert _join_pieces(mask) is mask
+    mask[4:9, 4:9, 13:16] = True
+    grown = _join_pieces(mask)
+    assert grown[6, 6, 4:16].all()
+    assert _join_pieces(grown) is grown
