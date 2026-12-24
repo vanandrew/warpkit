@@ -209,7 +209,7 @@ def convert_fieldmap(
         )
 
     out_writer_type = "field" if to_type == "field" else "map"
-    out_paths_resolved = check_outputs(len(frames), output)
+    out_paths_resolved = check_outputs(len(frames), output, out_writer_type)
     write_output(frames.map(convert), out_paths_resolved, out_writer_type)
     for path in out_paths_resolved:
         logger.info("Saved %s", path)

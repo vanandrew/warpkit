@@ -358,7 +358,9 @@ def _overwrites_input(
     return _first_among(out_paths, frames.files) is not None
 
 
-def check_outputs(n: int, out_paths: Sequence[PathLike[str] | str]) -> list[Path]:
+def check_outputs(
+    n: int, out_paths: Sequence[PathLike[str] | str], out_type: str
+) -> list[Path]:
     """Return the absolute paths of the files that ``n`` frames are written to.
 
     Call it before the processing, which would be lost if they cannot be written.
@@ -369,6 +371,8 @@ def check_outputs(n: int, out_paths: Sequence[PathLike[str] | str]) -> list[Path
         Number of frames.
     out_paths : Sequence[os.PathLike[str] or str]
         Output paths as given: either one path, or one path per frame.
+    out_type : str
+        Output type, as for :func:`write_output`.
 
     Returns
     -------
@@ -387,8 +391,9 @@ def check_outputs(n: int, out_paths: Sequence[PathLike[str] | str]) -> list[Path
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
-    # a series is written with a FrameWriter
-    completed = [complete_path(Path(path).resolve(), n_out < n) for path in out_paths]
+    # only a series of maps is written with a FrameWriter
+    replace = n_out < n and out_type == "map"
+    completed = [complete_path(Path(path).resolve(), replace) for path in out_paths]
     check_distinct_paths(completed)
     return completed
 
@@ -426,7 +431,7 @@ def write_output(
         If the output paths cannot be used (see :func:`check_outputs`), or if the
         frames of a series differ in shape or grid.
     """
-    out_paths = check_outputs(len(frames), out_paths)
+    out_paths = check_outputs(len(frames), out_paths, out_type)
     if len(out_paths) == 1 and len(frames) > 1:
         if out_type == "map":
             _write_map_series(frames, str(out_paths[0]))

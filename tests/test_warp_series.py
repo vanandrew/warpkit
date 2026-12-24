@@ -1,5 +1,6 @@
 """What the ``wk-convert-*`` and ``wk-compute-jacobian`` commands make of series."""
 
+import os
 from typing import Any
 
 import nibabel as nib
@@ -281,3 +282,33 @@ def test_field_maps_keep_the_rounding_of_the_header_voxel_size():
         np.zeros((*SHAPE, 1), np.float32), np.diag([2.4, 2.4, 2.4, 1])
     )
     assert _voxel_sizes(img).dtype == np.float32
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write anywhere")
+@pytest.mark.parametrize("to_type", ["map", "field"])
+@pytest.mark.parametrize("locked", ["file", "folder"])
+def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
+    """A series of maps replaces a file, and one of fields is written into it."""
+    path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
+    folder = tmp_path / "out"
+    folder.mkdir()
+    output = folder / "out.nii"
+    output.touch()
+
+    def convert():
+        convert_warp(
+            input=[path], output=[output], from_type="map", to_type=to_type, axis="j"
+        )
+
+    target, mode = (output, 0o444) if locked == "file" else (folder, 0o555)
+    before = target.stat().st_mode
+    target.chmod(mode)
+    try:
+        if (to_type == "map") == (locked == "file"):
+            convert()
+            assert output.stat().st_size > 352
+        else:
+            with pytest.raises(ValueError, match="no permission to write"):
+                convert()
+    finally:
+        target.chmod(before)

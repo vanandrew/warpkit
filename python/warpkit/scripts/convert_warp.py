@@ -349,7 +349,7 @@ def convert_warp(
         f"{from_type}({in_fmt_label}) -> {out_type}({out_fmt_label}){invert_label}"
     )
 
-    out_paths_resolved = check_outputs(len(frames), output)
+    out_paths_resolved = check_outputs(len(frames), output, out_type)
     post_type, post_format = from_type, from_format
     if invert:
         frames, post_type, post_format = _invert_frames(

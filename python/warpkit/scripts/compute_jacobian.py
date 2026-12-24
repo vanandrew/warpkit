@@ -135,7 +135,7 @@ def compute_jacobian(
         f"{count_of(len(frames), 'frames')}: {from_type}({in_fmt_label}) -> jacobian"
     )
 
-    out_paths_resolved = check_outputs(len(frames), output)
+    out_paths_resolved = check_outputs(len(frames), output, "map")
     with Stage("Computing Jacobians", len(frames)) as stage:
 
         def jacobian(img: nib.Nifti1Image) -> nib.Nifti1Image:
