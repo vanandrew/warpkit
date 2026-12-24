@@ -38,6 +38,7 @@ from ._dataobj import FrameReader, _read_slice, _zero_non_finite
 from ._frame_groups import FrameGroups, pack_mask
 from ._inputs import (
     _as_series,
+    _check_echo_time_values,
     _check_echo_times,
     _check_frames,
     _check_mask,
@@ -46,6 +47,7 @@ from ._inputs import (
     _mask_series,
     _require_affines,
     _same_affine,
+    _warn_small_echo_times,
 )
 from ._masks import (
     _binary_dilation,
@@ -593,11 +595,7 @@ def _unwrap_frames(
     _check_echo_times(tes)
     _check_unwrap_settings(automask_dilation, temporal_threshold)
 
-    # check tes if < 0.1, tell user they probably need to convert to ms
-    if np.min(tes) < 0.1:
-        logger.warning(
-            "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
-        )
+    _warn_small_echo_times(tes)
 
     # convert tes to np array
     tes = np.array(tes)
@@ -867,7 +865,8 @@ def unwrap_phases(
         phase and magnitude images do not all match, if the images are not
         3D or 4D, if the number of echo times differs from the number of
         phase or magnitude images, if there are fewer than two echoes or two
-        with the same echo time, if ``frames`` is empty or out of range, if
+        with the same echo time, if one is not finite and above 0, if the images
+        to save for ``debug`` would overwrite an input, if ``frames`` is empty or out of range, if
         ``mask`` does not fit the images or is 3D and empty, if
         ``automask_dilation`` is negative, if ``temporal_threshold`` is out of
         range, if no requested frame has finite phase values, if
@@ -875,6 +874,7 @@ def unwrap_phases(
         no frame has any signal inside its mask.
     """
     options = DebugOptions.resolve(debug, skip=("temporal",))
+    options.check_inputs((*phase, *mag, mask))
     unwrapped = _unwrap_frames(
         phase,
         mag,
@@ -978,13 +978,15 @@ def compute_field_maps(
     Raises
     ------
     ValueError
-        If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
+        If ``unwrapped``, ``mag`` and ``tes`` differ in length, if the images in
+        ``unwrapped`` differ in shape, if ``masks``
         is not 4D with the spatial shape and frame count of ``unwrapped``, if
         ``mag`` has another spatial shape or fewer frames, if the affines of the
-        images differ, if
+        images differ, if an echo time is not finite and above 0, if
         ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
         is negative.
     """
+    _warn_small_echo_times(tes)
     return _fit_unwrapped(
         unwrapped,
         masks,
@@ -1019,6 +1021,13 @@ def _fit_unwrapped(
         raise ValueError(
             "Number of unwrapped phase images, magnitude images, and echo "
             "times must all match."
+        )
+    _check_echo_time_values(tes)
+    shapes = [tuple(u.shape) for u in unwrapped]
+    if len(set(shapes)) > 1:
+        raise ValueError(
+            "the unwrapped phase must have the same shape for every echo; got "
+            f"{', '.join(map(str, shapes))}"
         )
 
     tes = np.array(tes, dtype=np.float32)
@@ -1283,6 +1292,8 @@ def unwrap_and_compute_field_maps(
     _check_filter_settings(border_filt, svd_filt, border_fwhm)
     _check_unwrap_settings(automask_dilation, temporal_threshold)
     debug = DebugOptions.resolve(debug, skip=("temporal",))
+    # before decompressing, which changes the files that the images are read from
+    debug.check_inputs((*phase, *mag, mask))
     n_phase = len(phase)
     with ExitStack() as files:
         if decompress:

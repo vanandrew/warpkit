@@ -7,9 +7,12 @@ import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter
 
+from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.compute_jacobian import compute_jacobian
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
 from warpkit.scripts.convert_warp import convert_warp
+from warpkit.transforms import same_grid
+from warpkit.utilities import resample_image
 
 SHAPE = (12, 14, 10)
 
@@ -112,3 +115,115 @@ def test_readout_time_must_be_positive(two_grids, tmp_path, value):
             total_readout_time=value,
             phase_encoding_direction="j",
         )
+
+
+def _hard_link(path):
+    link = path.with_name("link.nii")
+    link.hardlink_to(path)
+    return link
+
+
+@pytest.mark.parametrize(
+    "other_name",
+    [
+        _hard_link,
+        lambda path: path.with_suffix(""),
+        lambda path: path.with_stem(path.stem.upper()),
+    ],
+    ids=["hard link", "no extension", "upper case"],
+)
+def test_an_input_can_be_replaced_under_another_name(tmp_path, other_name):
+    frames = np.stack([_map(i) for i in range(3)], axis=-1)
+    path = _save(tmp_path / "warp.nii", frames, 2.0)
+    outputs = [other_name(path), tmp_path / "1.nii", tmp_path / "2.nii"]
+    result = convert_warp(input=[path], output=outputs, from_type="map")
+    for t, written in enumerate(result.output):
+        assert written.suffix.lower() == ".nii"
+        np.testing.assert_array_equal(
+            nib.Nifti1Image.from_filename(written).get_fdata(), frames[..., t]
+        )
+
+
+def test_a_name_without_extension_counts_as_nii(tmp_path):
+    path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
+    with pytest.raises(ValueError, match="more than once"):
+        convert_warp(
+            input=[path], output=[tmp_path / "a", tmp_path / "a.nii"], from_type="map"
+        )
+
+
+@pytest.mark.parametrize("n_frames", [1, 3])
+@pytest.mark.parametrize("format", ["itk", "fsl", "ants", "afni"])
+def test_fields_keep_the_layout_of_their_format(tmp_path, format, n_frames):
+    data = np.random.default_rng(0).normal(size=(*SHAPE, n_frames, 3))
+    path = _save(tmp_path / "in.nii", data.astype(np.float32), 2.0)
+    result = convert_warp(
+        input=[path],
+        output=[tmp_path / f"{t}.nii" for t in range(n_frames)],
+        from_type="field",
+        from_format=format,
+        to_format=format,
+    )
+    axis = (1,) if format in ("ants", "afni") else ()
+    for t, written in enumerate(result.output):
+        img = nib.Nifti1Image.from_filename(written)
+        assert img.shape == (*SHAPE, *axis, 3)
+        assert img.header.get_intent()[0] == "vector"
+        np.testing.assert_array_equal(
+            img.get_fdata().reshape(*SHAPE, 3), data[:, :, :, t].astype(np.float32)
+        )
+
+
+@pytest.mark.parametrize(
+    ("outputs", "match"),
+    [
+        (["missing/out.nii"], "folder does not exist"),
+        (["a.nii", "b.nii"], "got 2 --output"),
+        (["out.txt"], r"must end in .nii or .nii.gz"),
+    ],
+)
+def test_outputs_are_checked_before_inverting(tmp_path, monkeypatch, outputs, match):
+    path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 3), np.float32), 2.0)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("inverted before the outputs were checked")
+
+    monkeypatch.setattr("warpkit.scripts.convert_warp.invert_displacement_maps", fail)
+    with pytest.raises(ValueError, match=match):
+        convert_warp(
+            input=[path],
+            output=[tmp_path / name for name in outputs],
+            from_type="map",
+            axis="j",
+            invert=True,
+        )
+
+
+@pytest.mark.parametrize("voxel_size", [3.0, -2.0])
+def test_slices_of_another_thickness_or_direction_are_another_grid(voxel_size):
+    data = np.zeros((4, 4, 1), np.float32)
+    a = nib.Nifti1Image(data, np.diag([2.0, 2, 2, 1]))
+    b = nib.Nifti1Image(data, np.diag([2.0, 2, voxel_size, 1]))
+    assert same_grid(a, a)
+    assert not same_grid(a, b)
+    assert not same_grid(b, a)
+
+
+@pytest.mark.parametrize("interpolation", ["nearest", "linear"])
+def test_complex_images_are_not_resampled(tmp_path, interpolation):
+    path = _save(tmp_path / "in.nii", np.full(SHAPE, 1j, np.complex64), 2.0)
+    warp = _save(tmp_path / "warp.nii", np.zeros(SHAPE, np.float32), 2.0)
+    with pytest.raises(ValueError, match="real number"):
+        apply_warp(
+            input=path,
+            output=tmp_path / "out.nii",
+            transform=[warp],
+            transform_type="map",
+            phase_encoding_axis="j",
+            interpolation=interpolation,
+        )
+    assert not (tmp_path / "out.nii").exists()
+    field = nib.Nifti1Image(np.zeros((*SHAPE, 3)), np.diag([2.0, 2, 2, 1]))
+    img = nib.Nifti1Image.from_filename(path)
+    with pytest.raises(ValueError, match="real number"):
+        resample_image(img, img, field, interpolation=interpolation)

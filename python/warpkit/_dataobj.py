@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gzip
+import os
+from collections.abc import Iterable
 from pathlib import Path
 from threading import Lock
 from types import EllipsisType
@@ -74,6 +76,34 @@ def _read_slice(
         The values, scaled as the header says, in the image's own dtype.
     """
     return dataobj[index]
+
+
+def _source_file(dataobj: object) -> Path | None:
+    """Return the file that ``img.dataobj`` reads, or None for other data."""
+    if type(dataobj) is not ArrayProxy:
+        return None
+    file_like = dataobj.file_like
+    return Path(file_like) if isinstance(file_like, str | Path) else None
+
+
+def _first_among(
+    paths: Iterable[os.PathLike[str] | str], files: Iterable[os.PathLike[str] | str]
+) -> Path | None:
+    """Return the first of ``paths`` that is one of ``files``, or None.
+
+    Files are told apart by what is on the disk, not by name: links and, where the
+    file system ignores case, names in another case lead to the same one.
+    """
+
+    def identity(path: os.PathLike[str] | str) -> tuple[int, int] | None:
+        try:
+            status = os.stat(path)
+        except OSError:
+            return None  # not there: writing it replaces nothing
+        return status.st_dev, status.st_ino
+
+    known = {identity(file) for file in files} - {None}
+    return next((Path(path) for path in paths if identity(path) in known), None)
 
 
 def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:

@@ -306,6 +306,15 @@ def _kernel_field(
     return data, grid.origin, grid.directions, grid.spacing
 
 
+def _check_real(dtype: np.dtype[Any]) -> None:
+    """Raise a :class:`ValueError` unless voxels hold one real number each."""
+    if dtype.kind not in "biuf":
+        raise ValueError(
+            f"cannot resample an image of type {dtype}: its voxels must hold one real "
+            "number each"
+        )
+
+
 def _resample_frame(
     output_grid: _RasGrid,
     data: npt.NDArray[Any],
@@ -332,6 +341,7 @@ def _resample_frame(
         ``"nearest"``, and float64 otherwise.
     """
     # Nearest only repeats input values, so integers stay integers
+    _check_real(data.dtype)
     keep_integers = interpolation == "nearest" and np.issubdtype(data.dtype, np.integer)
     in_dtype = data.dtype
     labels = None
@@ -478,11 +488,13 @@ def resample_image(
     Raises
     ------
     ValueError
-        If the last axis of ``transform`` does not have size 3, or
-        ``interpolation`` is not recognized.
+        If the last axis of ``transform`` does not have size 3, if
+        ``interpolation`` is not recognized, or if ``input_image`` is complex or
+        has several values per voxel.
     """
     # Nearest only repeats input values, so integers stay integers
     in_dtype = np.asarray(_read_slice(input_image.dataobj, (slice(1),) * 3)).dtype
+    _check_real(in_dtype)
     keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
     data = np.asarray(
         input_image.dataobj

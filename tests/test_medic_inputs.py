@@ -317,6 +317,32 @@ def test_series_of_different_length_are_an_error():
 # ---------------------------------------------------------------------------
 
 
+def _unwrapped_echoes(n_frames):
+    """Return images for compute_field_maps, one echo for each number of frames."""
+    shapes = [(4, 4, 4, n) for n in n_frames]
+    images = [nib.Nifti1Image(np.ones(s, np.float32), np.eye(4)) for s in shapes]
+    mag = [images[0]] * len(images)
+    return images, nib.Nifti1Image(np.ones(shapes[0], np.int8), np.eye(4)), mag
+
+
+@pytest.mark.parametrize("n_frames", [2, 4])
+def test_unwrapped_echoes_of_different_length_are_an_error(n_frames):
+    images = _unwrapped_echoes([3, n_frames])
+    with pytest.raises(ValueError, match="same shape for every echo"):
+        compute_field_maps(*images, [14.0, 38.0], filtering=False)
+
+
+def test_field_maps_need_valid_echo_times(caplog):
+    images = _unwrapped_echoes([3, 3])
+    for te in (0.0, -14.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="finite and above 0"):
+            compute_field_maps(*images, [te, 38.0], filtering=False)
+    compute_field_maps(*images, [14.0, 38.0], filtering=False)
+    assert "unusually small" not in caplog.text
+    compute_field_maps(*images, [0.014, 0.038], filtering=False)
+    assert "unusually small" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [
@@ -326,6 +352,10 @@ def test_series_of_different_length_are_an_error():
         ({"tes": [14.0, 14.0]}, "its own echo time; got 14, 14 ms"),
         ({"tes": [14.0]}, "at least two echoes"),
         ({"tes": []}, "at least two echoes are needed; got 0"),
+        ({"tes": [0.0, 38.0]}, "finite and above 0; got 0, 38 ms"),
+        ({"tes": [-14.0, 38.0]}, "finite and above 0"),
+        ({"tes": [14.0, np.nan]}, "finite and above 0"),
+        ({"tes": [14.0, np.inf]}, "finite and above 0"),
     ],
 )
 def test_wrong_frames_and_echo_times_are_named(monkeypatch, change, match):

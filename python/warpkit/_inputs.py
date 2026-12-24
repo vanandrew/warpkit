@@ -36,12 +36,42 @@ def _same_affine(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
 
 
 def _check_echo_times(tes: Sequence[float] | npt.NDArray[np.floating[Any]]) -> None:
-    """Raise a :class:`ValueError` unless there are two or more echo times, all different."""
+    """Raise a :class:`ValueError` unless there are two or more echo times, all different.
+
+    They must also be valid; see :func:`_check_echo_time_values`.
+    """
     if len(tes) < 2:
         raise ValueError(f"at least two echoes are needed; got {len(tes)}")
+    _check_echo_time_values(tes)
     if len(np.unique(tes)) < len(tes):
-        listed = ", ".join(f"{te:g}" for te in tes)
-        raise ValueError(f"every echo must have its own echo time; got {listed} ms")
+        raise ValueError(
+            f"every echo must have its own echo time; got {_list_times(tes)}"
+        )
+
+
+def _check_echo_time_values(
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+) -> None:
+    """Raise a :class:`ValueError` unless all echo times are finite and above 0."""
+    if not all(math.isfinite(te) and te > 0 for te in tes):
+        raise ValueError(
+            f"echo times must be finite and above 0; got {_list_times(tes)}"
+        )
+
+
+def _warn_small_echo_times(
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+) -> None:
+    """Log a warning if the echo times look like seconds rather than ms."""
+    if any(0 < te < 0.1 for te in tes):
+        logger.warning(
+            "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
+        )
+
+
+def _list_times(tes: Sequence[float] | npt.NDArray[np.floating[Any]]) -> str:
+    """Return echo times as text."""
+    return ", ".join(f"{te:g}" for te in tes) + " ms"
 
 
 def _check_frames(frames: Sequence[int] | None, img: nib.Nifti1Image) -> None:

@@ -352,7 +352,10 @@ def same_grid(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
     """Whether two images have the same voxels, to a thousandth of a voxel."""
     if a.shape[:3] != b.shape[:3]:
         return False
-    corners = np.indices((2, 2, 2)).reshape(3, -1).T * (np.array(a.shape[:3]) - 1)
+    corners = np.indices((2, 2, 2)).reshape(3, -1).T * (
+        # not 0 along an axis with one voxel: its thickness and direction count too
+        np.maximum(np.array(a.shape[:3]) - 1, 1)
+    )
     # offset of each corner of `b`, in voxels of `a`
     change = np.linalg.solve(np.asarray(a.affine), np.asarray(b.affine)) - np.eye(4)
     offsets = corners @ change[:3, :3].T + change[:3, 3]

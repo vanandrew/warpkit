@@ -24,7 +24,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _read_slice
+from warpkit._dataobj import _first_among, _read_slice
 from warpkit._warp_formats import (
     _store_as_float,
     convert_warp,
@@ -32,7 +32,7 @@ from warpkit._warp_formats import (
 )
 from warpkit.transforms import check_distinct_paths, same_grid
 
-from ._frame_writer import FrameWriter
+from ._frame_writer import FrameWriter, complete_path
 from ._metadata import ensure_image
 
 
@@ -354,8 +354,41 @@ def _overwrites_input(
     """Return whether an output path is a file that ``frames`` are read from."""
     if not isinstance(frames, FrameSeries):
         return False
-    inputs = {file.resolve() for file in frames.files}
-    return any(Path(path).resolve() in inputs for path in out_paths)
+    return _first_among(out_paths, frames.files) is not None
+
+
+def check_outputs(n: int, out_paths: Sequence[PathLike[str] | str]) -> list[Path]:
+    """Return the absolute paths of the files that ``n`` frames are written to.
+
+    Call it before the processing, which would be lost if they cannot be written.
+
+    Parameters
+    ----------
+    n : int
+        Number of frames.
+    out_paths : Sequence[os.PathLike[str] or str]
+        Output paths as given: either one path, or one path per frame.
+
+    Returns
+    -------
+    list[pathlib.Path]
+        The paths, with ``.nii`` added to a name without extension.
+
+    Raises
+    ------
+    ValueError
+        If the number of paths is neither 1 nor ``n``, if a path is given twice, or
+        if one cannot be written.
+    """
+    n_out = len(out_paths)
+    if n_out != n and not (n_out == 1 and n > 1):
+        raise ValueError(
+            f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
+            f"(bundle into a single file) or {n} (one per frame)"
+        )
+    completed = [complete_path(Path(path).resolve()) for path in out_paths]
+    check_distinct_paths(completed)
+    return completed
 
 
 def write_output(
@@ -388,18 +421,11 @@ def write_output(
     Raises
     ------
     ValueError
-        If the number of output paths is neither 1 nor the number of frames, if
-        a path is given twice, or if the frames of a series differ in shape or
-        grid.
+        If the output paths cannot be used (see :func:`check_outputs`), or if the
+        frames of a series differ in shape or grid.
     """
-    n, n_out = len(frames), len(out_paths)
-    if n_out != n and not (n_out == 1 and n > 1):
-        raise ValueError(
-            f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
-            f"(bundle into a single file) or {n} (one per frame)"
-        )
-    check_distinct_paths(out_paths)
-    if n_out == 1 and n > 1:
+    out_paths = check_outputs(len(frames), out_paths)
+    if len(out_paths) == 1 and len(frames) > 1:
         if out_type == "map":
             _write_map_series(frames, str(out_paths[0]))
         else:

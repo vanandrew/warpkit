@@ -30,6 +30,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 from isal import isal_zlib
+from nibabel.filebasedimages import ImageFileError
 from nibabel.openers import ImageOpener
 
 from warpkit._dataobj import _data_dtype
@@ -38,6 +39,33 @@ from warpkit._dataobj import _data_dtype
 _GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
 # an empty deflate block marked as the last
 _GZIP_LAST_BLOCK = b"\x03\x00"
+
+
+def complete_path(path: PathLike[str] | str) -> Path:
+    """Return the path that nibabel saves an image to when given ``path``.
+
+    ``.nii`` is added if there is no extension.
+
+    Raises
+    ------
+    ValueError
+        If the name has another extension than a NIfTI file, if it is a folder's, or
+        if the folder it is in does not exist.
+    """
+    try:
+        file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
+    except ImageFileError:
+        raise ValueError(
+            f"cannot write output {path}: the name must end in .nii or .nii.gz"
+        ) from None
+    filename = file_map["image"].filename
+    assert filename is not None  # made from a path
+    completed = Path(filename)
+    if completed.is_dir():
+        raise ValueError(f"cannot write output {completed}: it is a folder")
+    if not completed.parent.is_dir():
+        raise ValueError(f"the output folder does not exist: {completed.parent}")
+    return completed
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +154,7 @@ class FrameWriter:
     Raises
     ------
     ValueError
-        If ``path`` is a folder.
+        If ``path`` cannot be written; see :func:`complete_path`.
 
     Attributes
     ----------
@@ -143,12 +171,7 @@ class FrameWriter:
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
-        file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
-        filename = file_map["image"].filename
-        assert filename is not None  # made from a path
-        self.path = Path(filename)
-        if self.path.is_dir():
-            raise ValueError(f"cannot write output {self.path}: it is a folder")
+        self.path = complete_path(path)
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 

@@ -20,6 +20,7 @@ import nibabel as nib
 import numpy as np
 
 from warpkit._progress import count_of
+from warpkit._warp_formats import _finish_warp
 from warpkit.concurrency import limits_cpus
 from warpkit.transforms import field_from_itk, field_to_itk, same_grid
 from warpkit.utilities import (
@@ -46,6 +47,7 @@ from ._metadata import ensure_image
 from ._warp_io import (
     FrameSeries,
     check_choice,
+    check_outputs,
     check_same_grid,
     frame_to_itk_field,
     read_input_frames,
@@ -199,8 +201,11 @@ def _convert_frame(
         assert axis is not None
         return displacement_field_to_map(itk, axis=axis, format="itk")
     if in_type == out_type:
-        if in_type == "map" or in_format == out_format:
+        if in_type == "map":
             return img
+        if in_format == out_format:
+            # a frame has no frame axis, which ANTs and AFNI fields need
+            return _finish_warp(img, out_format)
         return _convert_warp_image(img, in_type=in_format, out_type=out_format)
     assert axis is not None
     if in_type == "map":
@@ -344,6 +349,7 @@ def convert_warp(
         f"{from_type}({in_fmt_label}) -> {out_type}({out_fmt_label}){invert_label}"
     )
 
+    out_paths_resolved = check_outputs(len(frames), output)
     post_type, post_format = from_type, from_format
     if invert:
         frames, post_type, post_format = _invert_frames(
@@ -366,7 +372,6 @@ def convert_warp(
         )
     )
 
-    out_paths_resolved = [Path(str(p)).resolve() for p in output]
     write_output(converted, out_paths_resolved, out_type)
     for path in out_paths_resolved:
         logger.info("Saved %s", path)
