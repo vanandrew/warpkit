@@ -365,7 +365,8 @@ between the per-frame calls Python dispatches. The lint job also runs
 `cargo fmt --check`, clippy, `cargo test` and the 1.85 MSRV check. The
 sdist job also runs `uv run coverage run` then `coverage report -m` — keep
 coverage healthy when adding code (the `[tool.coverage.report]` config in
-`pyproject.toml` omits the test files). PyPI publish and the GHCR Docker
-image only run on a published GitHub release, and PyPI publish also waits for
-the lint and `min-deps` jobs. The lint job runs ruff and pyright through
-pre-commit, so `.pre-commit-config.yaml` alone sets their versions.
+`pyproject.toml` omits the test files). PyPI publish, the GHCR Docker
+image and the release's standalone binaries only run on a published GitHub
+release, and also wait for the lint and `min-deps` jobs. The lint job runs ruff
+and pyright through pre-commit, so `.pre-commit-config.yaml` alone sets their
+versions.

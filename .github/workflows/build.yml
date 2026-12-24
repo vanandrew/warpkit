@@ -269,7 +269,7 @@ jobs:
   binaries-publish:
     name: Attach binaries to release
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [binaries-build-linux, macos-build]
+    needs: [lint, binaries-build-linux, macos-build, min-deps]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -434,7 +434,7 @@ jobs:
   docker-publish:
     name: Publish multi-arch Docker manifest
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [docker-build]
+    needs: [lint, docker-build, min-deps]
     runs-on: ubuntu-latest
     permissions:
       packages: write
