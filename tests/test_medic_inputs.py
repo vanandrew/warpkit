@@ -984,6 +984,19 @@ def test_a_folder_without_write_permission_is_found_before_processing(tmp_path):
     check_series_outputs([str(folder / "a")], False, [None])
 
 
+@pytest.mark.parametrize("link", ["hardlink_to", "symlink_to"])
+def test_outputs_that_are_one_file_are_an_error(tmp_path, link):
+    stems = [str(tmp_path / name) for name in ("native", "maps", "fieldmaps")]
+    check_series_outputs(stems, False, [])
+    native = tmp_path / "native.nii"
+    native.touch()
+    check_series_outputs(stems, False, [])
+    getattr(tmp_path / "fieldmaps.nii", link)(native)
+    with pytest.raises(ValueError, match=r"same file|more than once"):
+        check_series_outputs(stems, False, [])
+    check_series_outputs(stems, True, [])
+
+
 @pytest.mark.parametrize("which", ["phase", "mag", "mask"])
 def test_complex_images_are_an_error(which):
     real = nib.Nifti1Image(np.ones((4, 4, 4, 2), np.float32), np.eye(4))

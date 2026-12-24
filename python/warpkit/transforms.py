@@ -233,19 +233,24 @@ def write_affines(
 
 def check_distinct_paths(paths: Sequence[PathLike[str] | str]) -> None:
     """Raise ValueError if two output paths are the same file, however it is spelled."""
-    seen: dict[tuple[object, str], Path] = {}
-    files: set[tuple[int, int]] = set()
+    seen: dict[tuple[object, str], list[Path]] = {}
+    files: dict[tuple[int, int], Path] = {}
     for path in paths:
         resolved = Path(path).resolve()
         identity = _file_identity(resolved)
         # some file systems ignore case, or how accents are encoded
         plain = unicodedata.normalize("NFC", resolved.name).casefold()
         folder = _file_identity(resolved.parent) or resolved.parent
-        other = seen.setdefault((folder, plain), resolved)
-        if identity in files or (other is not resolved and _same_name(other, resolved)):
+        alike = seen.setdefault((folder, plain), [])
+        if any(_same_name(other, resolved) for other in alike):
             raise ValueError(f"output path {path} is given more than once")
+        alike.append(resolved)
         if identity is not None:
-            files.add(identity)
+            if identity in files:
+                raise ValueError(
+                    f"the outputs {files[identity]} and {resolved} are the same file"
+                )
+            files[identity] = resolved
 
 
 def _same_name(a: Path, b: Path) -> bool:

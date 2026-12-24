@@ -8,12 +8,13 @@ import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter
 
+from warpkit import transforms
 from warpkit._warp_formats import _voxel_sizes
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.compute_jacobian import compute_jacobian
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
 from warpkit.scripts.convert_warp import convert_warp
-from warpkit.transforms import same_grid
+from warpkit.transforms import check_distinct_paths, same_grid
 from warpkit.utilities import (
     reconstruct_displacement_and_field_maps,
     resample_image,
@@ -243,7 +244,7 @@ def test_output_names_that_lead_to_one_file_are_refused(tmp_path):
 
     old = _save(tmp_path / "old.nii", np.zeros(SHAPE, np.float32), 2.0)
     (tmp_path / "link.nii").hardlink_to(old)
-    with pytest.raises(ValueError, match="more than once"):
+    with pytest.raises(ValueError, match=r"old.nii and .*link.nii are the same file"):
         convert("old.nii", "link.nii")
 
     (tmp_path / "probe").touch()
@@ -254,6 +255,39 @@ def test_output_names_that_lead_to_one_file_are_refused(tmp_path):
         convert("Frame.nii", "frame.nii")
         assert (tmp_path / "Frame.nii").exists()
     assert not list(tmp_path.glob(".tmp-*"))
+
+
+@pytest.mark.parametrize("ignores_case", [False, True])
+def test_every_output_name_is_compared(tmp_path, monkeypatch, ignores_case):
+    """A repeated name is found behind one that differs from it only in case."""
+
+    def same_name(a, b):
+        fold = str.casefold if ignores_case else str
+        return fold(a.name) == fold(b.name)
+
+    monkeypatch.setattr(transforms, "_same_name", same_name)
+    with pytest.raises(ValueError, match="more than once"):
+        check_distinct_paths([tmp_path / n for n in ("Foo.nii", "foo.nii", "foo.nii")])
+    names = [tmp_path / n for n in ("Foo.nii", "foo.nii", "FOO.nii")]
+    if ignores_case:
+        with pytest.raises(ValueError, match="more than once"):
+            check_distinct_paths(names)
+    else:
+        check_distinct_paths(names)
+
+
+def test_output_names_in_a_folder_that_does_not_exist(tmp_path):
+    folder = tmp_path / "new"
+    check_distinct_paths([folder / "Foo.nii", folder / "foo.nii"])
+    with pytest.raises(ValueError, match="more than once"):
+        check_distinct_paths([folder / "foo.nii", folder / "." / "foo.nii"])
+    assert not folder.exists()
+
+
+def test_voxel_sizes_without_an_affine():
+    img = nib.Nifti1Image(np.zeros((2, 2, 2), np.float32), None)
+    img.header.set_zooms((2.0, 3.0, 4.0))
+    np.testing.assert_array_equal(_voxel_sizes(img), [2, 3, 4])
 
 
 @pytest.mark.parametrize("direction", ["j", "j-"])

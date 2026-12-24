@@ -20,6 +20,7 @@ import nibabel as nib
 from warpkit._core import thread_count
 from warpkit._dataobj import _data_dtype, _first_among, _read_slice, _source_file
 from warpkit.concurrency import run_executor
+from warpkit.transforms import check_distinct_paths
 
 from ._frame_writer import EncodedFrame, FrameWriter, complete_path
 
@@ -80,7 +81,9 @@ def check_series_outputs(
     compress: bool,
     inputs: Iterable[nib.Nifti1Image | None],
 ) -> None:
-    """Raise a :class:`ValueError` if an output cannot be written or is an input.
+    """Raise a :class:`ValueError` if an output cannot be written, or not safely.
+
+    It must not be an input, nor the same file as another output.
 
     Call it before the processing, which would otherwise be lost.
 
@@ -95,6 +98,7 @@ def check_series_outputs(
     """
     # only the compressed ones are written with a FrameWriter
     paths = [complete_path(_series_path(stem, compress), compress) for stem in stems]
+    check_distinct_paths(paths)
     files = [_source_file(img.dataobj) for img in inputs if img is not None]
     overwritten = _first_among(paths, [file for file in files if file is not None])
     if overwritten is not None:
