@@ -138,3 +138,20 @@ def test_truncated_file_is_an_error(tmp_path):
     with pytest.raises(BadGzipFile, match=r"a\.nii\.gz is damaged"):
         for i in range(N_FRAMES):
             reader.read(i)
+
+
+@pytest.mark.parametrize("shape", [(7, 6, 5), (7, 6, 5, N_FRAMES)])
+def test_truncated_uncompressed_file_is_named(tmp_path, shape):
+    path = tmp_path / "a.nii"
+    img = _save(path, shape=shape)
+    path.write_bytes(path.read_bytes()[:-400])
+    with pytest.raises(ValueError, match=r"cannot read .*a\.nii: "):
+        FrameReader(img.dataobj).read(N_FRAMES - 1 if len(shape) > 3 else 0)
+
+
+def test_system_error_is_not_reworded(tmp_path):
+    path = tmp_path / "a.nii"
+    img = _save(path)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        FrameReader(img.dataobj).read(0)
