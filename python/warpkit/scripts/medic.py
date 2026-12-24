@@ -41,7 +41,12 @@ from ._metadata import (
     log_inputs,
     resolve_acquisition,
 )
-from ._outputs import MedicResult, check_output_folder, write_medic_outputs
+from ._outputs import (
+    MedicResult,
+    check_series_outputs,
+    medic_stems,
+    write_medic_outputs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +160,7 @@ def medic(
     Raises
     ------
     ValueError
-        If the folder of ``out_prefix`` does not exist;
+        If the outputs cannot be written or would overwrite an input;
         if the numbers of phase images, magnitude images and echo times
         differ; if ``metadata`` is combined with any of ``tes``,
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
@@ -192,9 +197,13 @@ def medic(
             "file(s); they must match."
         )
 
-    check_output_folder(out_prefix)
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
+
+    mask_img = None if mask is None else ensure_image(mask)
+    check_series_outputs(
+        medic_stems(out_prefix), compress, [*mag_data, *phase_data, mask_img]
+    )
 
     frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
     log_inputs(phase_data, frames)
@@ -212,7 +221,7 @@ def medic(
         border_filt=border_filt,
         svd_filt=svd_filt,
         border_fwhm=border_fwhm,
-        mask=None if mask is None else ensure_image(mask),
+        mask=mask_img,
         automask_dilation=automask_dilation,
         temporal_threshold=temporal_threshold,
         decompress=decompress,

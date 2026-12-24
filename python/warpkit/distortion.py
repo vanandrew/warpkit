@@ -15,9 +15,9 @@ from warpkit._fieldmaps import _validate_acquisition, _warn_long_readout
 from warpkit._inputs import (
     _check_echo_times,
     _check_frames,
+    _check_images,
     _check_mask,
     _check_unwrap_settings,
-    _require_affines,
     _same_affine,
 )
 from warpkit._svd_filter import _check_filter_settings
@@ -180,7 +180,7 @@ def medic(
     _check_unwrap_settings(automask_dilation, temporal_threshold)
 
     # make sure affines/shapes are all correct
-    _require_affines((*phase, *mag))
+    _check_images((*phase, *mag))
     for i, (p1, m1) in enumerate(zip(phase, mag, strict=True), 1):
         for j, (p2, m2) in enumerate(zip(phase, mag, strict=True), 1):
             if not (

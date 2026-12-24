@@ -16,14 +16,21 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from ._dataobj import _gzipped_source, _read_from, _Sliceable, _zero_non_finite
+from ._dataobj import (
+    _gzipped_source,
+    _read_from,
+    _require_real,
+    _Sliceable,
+    _zero_non_finite,
+)
 from ._progress import Stage
 
 logger = logging.getLogger(__name__)
 
 
-def _require_affines(imgs: Sequence[nib.Nifti1Image]) -> None:
-    """Raise a :class:`ValueError` if an image has no affine."""
+def _check_images(imgs: Sequence[nib.Nifti1Image]) -> None:
+    """Raise a :class:`ValueError` if an image has no affine or is not of real numbers."""
+    _require_real(*imgs)
     if any(img.affine is None for img in imgs):
         raise ValueError("All input images must have a non-None affine.")
 
@@ -114,6 +121,7 @@ def _check_mask(
     """
     if mask is None:
         return
+    _require_real(mask)
     shape = tuple(mask.dataobj.shape)
     n_frames = img.shape[3] if img.ndim > 3 else 1
     grid = img.shape[:3]

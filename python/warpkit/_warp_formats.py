@@ -16,7 +16,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from ._dataobj import _read_slice
+from ._dataobj import _read_slice, _require_real
 
 # map axis names to axis codes
 AXIS_MAP = {
@@ -427,6 +427,7 @@ def _map_to_vectors(
         Vectors of shape ``(X, Y, Z, 3)`` on the grid of the map, in Fortran
         order, as the kernels use them.
     """
+    _require_real(img)
     # The value is along the grid axis that the voxel axis is nearest to, with the
     # sign of that axis, and negated from the map's content-shift convention to
     # the field's sampling convention.
@@ -598,7 +599,7 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
     Raises
     ------
     ValueError
-        If the shape or the format is not supported.
+        If the shape, the data type or the format is not supported.
     """
     # 4D (X,Y,Z,3) or 5D (X,Y,Z,1,3) (ANTs/AFNI single warp)
     if warp.ndim == 4:
@@ -612,8 +613,24 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
             )
     else:
         raise ValueError("Input warp must be 4D or 5D.")
+    _require_real(warp)
     if format not in WARP_ITK_FLIPS:
         raise ValueError(f"{label} type {format} not recognized")
+
+
+def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
+    """Return the voxel sizes in mm along the three voxel axes.
+
+    They are the ones in the header, unless the affine has others: the grid that the
+    kernels work on is the affine's.
+    """
+    sizes = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
+    if img.affine is None:
+        return sizes
+    columns = np.asarray(img.affine, dtype=np.float64)[:3, :3]
+    from_affine = np.sqrt((columns**2).sum(axis=0))
+    same = np.allclose(sizes, from_affine, rtol=1e-3, atol=0)
+    return sizes if same else from_affine
 
 
 def _store_as_float(img: nib.Nifti1Image) -> None:

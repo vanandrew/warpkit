@@ -17,6 +17,8 @@ What each tool writes:
 """
 
 import re
+import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from os import PathLike
 from pathlib import Path
@@ -26,6 +28,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
+from ._dataobj import _file_identity
 from ._warp_formats import _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
 
@@ -229,13 +232,31 @@ def write_affines(
 
 
 def check_distinct_paths(paths: Sequence[PathLike[str] | str]) -> None:
-    """Raise ValueError if two output paths are the same file."""
-    seen: set[Path] = set()
+    """Raise ValueError if two output paths are the same file, however it is spelled."""
+    seen: dict[tuple[object, str], Path] = {}
+    files: set[tuple[int, int]] = set()
     for path in paths:
         resolved = Path(path).resolve()
-        if resolved in seen:
+        identity = _file_identity(resolved)
+        # some file systems ignore case, or how accents are encoded
+        plain = unicodedata.normalize("NFC", resolved.name).casefold()
+        folder = _file_identity(resolved.parent) or resolved.parent
+        other = seen.setdefault((folder, plain), resolved)
+        if identity in files or (other is not resolved and _same_name(other, resolved)):
             raise ValueError(f"output path {path} is given more than once")
-        seen.add(resolved)
+        if identity is not None:
+            files.add(identity)
+
+
+def _same_name(a: Path, b: Path) -> bool:
+    """Whether two paths in one folder lead to the same file, which need not exist."""
+    if a.name == b.name:
+        return True
+    if not a.parent.is_dir():
+        return False
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=a.parent) as folder:
+        Path(folder, a.name).touch()
+        return Path(folder, b.name).exists()
 
 
 def field_to_itk(

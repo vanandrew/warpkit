@@ -227,3 +227,25 @@ def test_complex_images_are_not_resampled(tmp_path, interpolation):
     img = nib.Nifti1Image.from_filename(path)
     with pytest.raises(ValueError, match="real number"):
         resample_image(img, img, field, interpolation=interpolation)
+
+
+def test_output_names_that_lead_to_one_file_are_refused(tmp_path):
+    path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
+
+    def convert(*names):
+        output = [tmp_path / name for name in names]
+        convert_warp(input=[path], output=output, from_type="map")
+
+    old = _save(tmp_path / "old.nii", np.zeros(SHAPE, np.float32), 2.0)
+    (tmp_path / "link.nii").hardlink_to(old)
+    with pytest.raises(ValueError, match="more than once"):
+        convert("old.nii", "link.nii")
+
+    (tmp_path / "probe").touch()
+    if (tmp_path / "PROBE").exists():
+        with pytest.raises(ValueError, match="more than once"):
+            convert("Frame.nii", "frame.nii")
+    else:
+        convert("Frame.nii", "frame.nii")
+        assert (tmp_path / "Frame.nii").exists()
+    assert not list(tmp_path.glob(".tmp-*"))

@@ -3,6 +3,7 @@
 import gzip
 import json
 import logging
+import os
 import tracemalloc
 from typing import Any
 
@@ -19,10 +20,12 @@ from warpkit.scripts._metadata import (
     frames_without_noise,
     load_acquisition_from_metadata,
 )
+from warpkit.scripts._outputs import check_series_outputs
 from warpkit.scripts._warp_io import write_output
 from warpkit.scripts.compute_fieldmap import compute_fieldmap
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
+from warpkit.scripts.convert_warp import convert_warp as convert_warp_files
 from warpkit.scripts.medic import main as medic_main
 from warpkit.scripts.medic import medic as medic_to_files
 from warpkit.scripts.unwrap_phase import main as unwrap_main
@@ -34,10 +37,13 @@ from warpkit.unwrap import (
 )
 from warpkit.utilities import (
     compute_jacobian_determinant,
+    convert_warp,
     displacement_field_to_map,
+    displacement_map_to_field,
     displacement_maps_to_field_maps,
     field_maps_to_displacement_maps,
     invert_displacement_field,
+    invert_displacement_maps,
 )
 
 
@@ -920,3 +926,103 @@ def test_bad_times_in_a_sidecar_are_named(tmp_path, key, value, message):
     with pytest.raises(ValueError, match=message) as error:
         load_acquisition_from_metadata([path])
     assert key in str(error.value) and str(path) in str(error.value)
+
+
+# ---------------------------------------------------------------------------
+# outputs that replace an input, complex images, contradictory headers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("main", [medic_main, unwrap_main, compute_fieldmap_main])
+def test_outputs_never_replace_an_input(
+    monkeypatch, capsys, test_data_paths, tmp_path, main, compress
+):
+    """Such as a mask that is an edited output of an earlier run."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("processing started")
+
+    for name in ("medic._medic_distortion", "unwrap_phase.unwrap_phases"):
+        monkeypatch.setattr(f"warpkit.scripts.{name}", fail)
+    monkeypatch.setattr("warpkit.scripts.compute_fieldmap.compute_field_maps", fail)
+    stem = "out_masks" if main is unwrap_main else "out_fieldmaps"
+    mask = tmp_path / (f"{stem}.nii.gz" if compress else f"{stem}.nii")
+    nib.Nifti1Image(np.ones((4, 4, 4), np.uint8), np.eye(4)).to_filename(mask)
+    before = mask.read_bytes()
+    command = _medic_command(test_data_paths, tmp_path / "out")
+    if main is compute_fieldmap_main:
+        command[command.index("--phase")] = "--unwrapped"
+    command += ["--masks" if main is compute_fieldmap_main else "--mask", str(mask)]
+    command += ["--compress"] if compress else []
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit):
+        main()
+    assert "would overwrite the input" in " ".join(capsys.readouterr().err.split())
+    assert mask.read_bytes() == before
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write anywhere")
+def test_a_folder_without_write_permission_is_found_before_processing(tmp_path):
+    folder = tmp_path / "read_only"
+    folder.mkdir()
+    folder.chmod(0o555)
+    try:
+        with pytest.raises(ValueError, match="no permission to write"):
+            check_series_outputs([str(folder / "a")], False, [])
+    finally:
+        folder.chmod(0o755)
+    check_series_outputs([str(folder / "a")], False, [None])
+
+
+@pytest.mark.parametrize("which", ["phase", "mag", "mask"])
+def test_complex_images_are_an_error(which):
+    real = nib.Nifti1Image(np.ones((4, 4, 4, 2), np.float32), np.eye(4))
+    bad = nib.Nifti1Image(np.ones((4, 4, 4, 2), np.complex64), np.eye(4))
+    phase, mag, mask = (bad if which == name else real for name in _INPUTS)
+    images, tes = ([phase] * 2, [mag] * 2), [14.0, 38.0]
+    with pytest.raises(ValueError, match="one real number"):
+        medic(*images, tes, 0.05, "j", mask=mask)
+    with pytest.raises(ValueError, match="one real number"):
+        unwrap_phases(*images, tes, mask=mask, automask=False)
+    with pytest.raises(ValueError, match="one real number"):
+        compute_field_maps([phase] * 2, mask, [mag] * 2, tes)
+
+
+_INPUTS = ("phase", "mag", "mask")
+
+
+def test_complex_maps_and_fields_are_an_error(tmp_path):
+    path = tmp_path / "in.nii"
+    grid, out = (6, 6, 6), [tmp_path / "out.nii"]
+    maps = nib.Nifti1Image(np.full((*grid, 1), 1 + 5j, np.complex64), np.eye(4))
+    field = nib.Nifti1Image(np.full((*grid, 3), 1 + 5j, np.complex64), np.eye(4))
+    maps.to_filename(path)
+    calls = [
+        lambda: convert_warp_files(input=[path], output=out, from_type="map"),
+        lambda: field_maps_to_displacement_maps(maps, 0.05, "j"),
+        lambda: displacement_maps_to_field_maps(maps, 0.05, "j"),
+        lambda: invert_displacement_maps(maps, "j"),
+        lambda: displacement_map_to_field(maps, "j"),
+        lambda: displacement_field_to_map(field, "j"),
+        lambda: convert_warp(field, "itk", "fsl"),
+        lambda: invert_displacement_field(field),
+        lambda: compute_jacobian_determinant(field),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError, match="one real number"):
+            call()
+
+
+def test_voxel_size_is_that_of_the_affine():
+    """Also if the header has others: the kernels work on the affine's grid."""
+    data = np.full((6, 6, 6, 1), 20.0, np.float32)
+    img = nib.Nifti1Image(data, np.diag([2.0, 3.0, 4.0, 1.0]))
+    expected = field_maps_to_displacement_maps(img, 0.05, "j").get_fdata()
+    np.testing.assert_allclose(expected, 3.0)
+    img.header["pixdim"][1:4] = 1.0
+    for direction, size in (("i", 2.0), ("j", 3.0), ("k-", -4.0)):
+        maps = field_maps_to_displacement_maps(img, 0.05, direction)
+        np.testing.assert_allclose(maps.get_fdata(), size, rtol=1e-6)
+        back = displacement_maps_to_field_maps(maps, 0.05, direction)
+        np.testing.assert_allclose(back.get_fdata(), 20.0, rtol=1e-6)

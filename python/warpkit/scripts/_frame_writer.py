@@ -20,7 +20,6 @@ import zlib
 from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from itertools import combinations
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -49,8 +48,8 @@ def complete_path(path: PathLike[str] | str) -> Path:
     Raises
     ------
     ValueError
-        If the name has another extension than a NIfTI file, if it is a folder's, or
-        if the folder it is in does not exist.
+        If the name has another extension than a NIfTI file, if it is a folder's, if
+        the folder it is in does not exist, or if the user may not write there.
     """
     try:
         file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
@@ -65,6 +64,8 @@ def complete_path(path: PathLike[str] | str) -> Path:
         raise ValueError(f"cannot write output {completed}: it is a folder")
     if not completed.parent.is_dir():
         raise ValueError(f"the output folder does not exist: {completed.parent}")
+    if not os.access(completed if completed.exists() else completed.parent, os.W_OK):
+        raise ValueError(f"no permission to write output {completed}")
     return completed
 
 
@@ -292,15 +293,6 @@ class FrameWriter:
         """Put the finished file in place."""
         os.replace(self._temporary, self.path)
 
-    def _is_same_file(self, other: FrameWriter) -> bool:
-        """Whether two open writers have the same output, however it is spelled.
-
-        Some file systems ignore case. The temporary file shows what this one does:
-        it is only found under the other's name if the two names are the same.
-        """
-        prefix = self._temporary.name.removesuffix(self.path.name)
-        return os.path.lexists(other.path.with_name(prefix + other.path.name))
-
     def _discard(self) -> None:
         """Close and remove the temporary file, if it is still there."""
         try:
@@ -319,20 +311,18 @@ def write_together(writers: Sequence[FrameWriter]) -> Generator[None]:
     Parameters
     ----------
     writers : Sequence[FrameWriter]
-        Writers that are not open yet. They are closed when the block ends.
+        Writers that are not open yet, each with an output of its own. They are closed
+        when the block ends.
 
     Raises
     ------
     ValueError
-        If two of them have the same output, or one was not given all its frames.
+        If one was not given all its frames.
     """
     with ExitStack() as opened:
         for writer in writers:
             writer.__enter__()
             opened.callback(writer._discard)
-        for a, b in combinations(writers, 2):
-            if a._is_same_file(b):
-                raise ValueError(f"outputs {a.path} and {b.path} are the same file")
         yield
         for writer in writers:
             writer._finish()

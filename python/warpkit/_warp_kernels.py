@@ -13,7 +13,7 @@ import numpy as np
 import numpy.typing as npt
 
 from . import _core
-from ._dataobj import _read_slice
+from ._dataobj import _read_slice, _require_real
 from ._progress import Stage
 from ._warp_formats import (
     _MAP_FIELD_SIGN,
@@ -101,6 +101,7 @@ def _invert_maps(
             f"{tuple(maps.shape)}. Add a trailing frame axis of "
             "length 1 to invert a single 3D map."
         )
+    _require_real(maps)
     # get the axis (in the native data grid) this displacement map is along
     axis_code = AXIS_MAP[axis]
 
@@ -223,6 +224,7 @@ def invert_displacement_field(
     """
     # we convert the data to RAS, for passing to the Rust inverter
     # but then return to original coordinate system after
+    _require_real(displacement_field)
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 
     # get to RAS orientation
@@ -290,6 +292,7 @@ def _kernel_field(
     ValueError
         If the last axis of ``transform`` does not have size 3.
     """
+    _require_real(transform)
     grid = _ras_grid(transform)
     data = np.asarray(transform.get_fdata(caching="unchanged"))
     data = _apply_orientation(data, grid.to_ras)
@@ -304,15 +307,6 @@ def _kernel_field(
         raise ValueError("Transform data must have size 3 in last axis")
 
     return data, grid.origin, grid.directions, grid.spacing
-
-
-def _check_real(dtype: np.dtype[Any]) -> None:
-    """Raise a :class:`ValueError` unless voxels hold one real number each."""
-    if dtype.kind not in "biuf":
-        raise ValueError(
-            f"cannot resample an image of type {dtype}: its voxels must hold one real "
-            "number each"
-        )
 
 
 def _resample_frame(
@@ -341,7 +335,6 @@ def _resample_frame(
         ``"nearest"``, and float64 otherwise.
     """
     # Nearest only repeats input values, so integers stay integers
-    _check_real(data.dtype)
     keep_integers = interpolation == "nearest" and np.issubdtype(data.dtype, np.integer)
     in_dtype = data.dtype
     labels = None
@@ -494,7 +487,7 @@ def resample_image(
     """
     # Nearest only repeats input values, so integers stay integers
     in_dtype = np.asarray(_read_slice(input_image.dataobj, (slice(1),) * 3)).dtype
-    _check_real(in_dtype)
+    _require_real(input_image)
     keep_integers = interpolation == "nearest" and np.issubdtype(in_dtype, np.integer)
     data = np.asarray(
         input_image.dataobj
@@ -547,6 +540,7 @@ def compute_hausdorff_distance(
     float
         Average Hausdorff distance in mm.
     """
+    _require_real(image1, image2)
     # get each image in RAS orientation with its own transform, so two images
     # on the same grid line up voxel for voxel however each one is stored
     image1_ras = _reorient(image1, get_ras_orient_transform(image1)[0])
@@ -593,6 +587,7 @@ def compute_jacobian_determinant(
         grid as ``displacement_field``.
     """
     # get data in RAS orientation
+    _require_real(displacement_field)
     to_canonical, from_canonical = get_ras_orient_transform(displacement_field)
 
     # get to RAS orientation

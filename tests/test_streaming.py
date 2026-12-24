@@ -484,7 +484,7 @@ def test_outputs_that_differ_in_case(names, tmp_path):
         output.parent.mkdir(exist_ok=True)
     (tmp_path / "probe").touch()
     if (tmp_path / "PROBE").exists():
-        with pytest.raises(ValueError, match="same file"):
+        with pytest.raises(ValueError, match="more than once"):
             _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
         assert not list(tmp_path.rglob("*.nii"))
     else:

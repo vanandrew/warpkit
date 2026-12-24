@@ -24,7 +24,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _first_among, _read_slice
+from warpkit._dataobj import _first_among, _read_slice, _require_real
 from warpkit._warp_formats import (
     _store_as_float,
     convert_warp,
@@ -151,6 +151,7 @@ def read_input_frames(
 
     for idx, source in enumerate(inputs):
         img = ensure_image(source)
+        _require_real(img)
         label = (
             str(source) if not isinstance(source, nib.Nifti1Image) else f"input #{idx}"
         )

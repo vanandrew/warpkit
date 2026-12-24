@@ -12,8 +12,8 @@ import numpy as np
 import numpy.typing as npt
 from nibabel.arrayproxy import ArrayLike
 
-from ._dataobj import _read_slice
-from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _store_as_float
+from ._dataobj import _read_slice, _require_real
+from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _store_as_float, _voxel_sizes
 from ._warp_kernels import _invert_maps
 from .concurrency import limits_cpus
 
@@ -69,7 +69,7 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
     Parameters
     ----------
     img : nibabel.Nifti1Image
-        Image whose header zooms give the voxel size.
+        Image whose voxel size it is.
     phase_encoding_direction : str
         Phase-encoding direction as a voxel axis, one of the keys of
         ``AXIS_MAP`` (``"i"``, ``"j"``, ``"k"``, ``"x"``, ``"y"``, ``"z"``,
@@ -89,7 +89,7 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
     # (invert_displacement_maps / displacement_map_to_field /
     # displacement_field_to_map), after reorienting to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
-    voxel_size = img.header.get_zooms()[axis_code]
+    voxel_size = float(_voxel_sizes(img)[axis_code])
     if "-" in phase_encoding_direction:
         voxel_size *= -1
     return voxel_size
@@ -122,6 +122,7 @@ def field_maps_to_displacement_maps(
         Displacement maps in mm along the phase-encoding voxel axis, with the
         same shape, affine and header as ``field_maps``.
     """
+    _require_real(field_maps)
     voxel_size = _signed_pe_voxel_size(field_maps, phase_encoding_direction)
 
     # convert field maps to displacement maps
@@ -163,6 +164,7 @@ def displacement_maps_to_field_maps(
         Field maps in Hz, with the same shape, affine and header as
         ``displacement_maps``.
     """
+    _require_real(displacement_maps)
     voxel_size = _signed_pe_voxel_size(displacement_maps, phase_encoding_direction)
 
     # convert displacement maps to field maps

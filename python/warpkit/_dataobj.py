@@ -7,9 +7,10 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 from threading import Lock
-from types import EllipsisType
+from types import EllipsisType, SimpleNamespace
 from typing import Any, Protocol
 
+import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 from nibabel.arrayproxy import ArrayProxy
@@ -78,12 +79,35 @@ def _read_slice(
     return dataobj[index]
 
 
+def _require_real(*images: nib.Nifti1Image | SimpleNamespace) -> None:
+    """Raise a :class:`ValueError` unless voxels hold one real number each.
+
+    Reading a complex image as floating point would leave out its imaginary part.
+    """
+    for img in images:
+        dtype = getattr(img.dataobj, "dtype", None)
+        if isinstance(dtype, np.dtype) and dtype.kind not in "biuf":
+            raise ValueError(
+                f"cannot use an image of type {dtype}: its voxels must hold one real "
+                "number each"
+            )
+
+
 def _source_file(dataobj: object) -> Path | None:
     """Return the file that ``img.dataobj`` reads, or None for other data."""
     if type(dataobj) is not ArrayProxy:
         return None
     file_like = dataobj.file_like
     return Path(file_like) if isinstance(file_like, str | Path) else None
+
+
+def _file_identity(path: os.PathLike[str] | str) -> tuple[int, int] | None:
+    """Return what tells a file from all others on the computer, or None if missing."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_dev, status.st_ino
 
 
 def _first_among(
@@ -94,16 +118,8 @@ def _first_among(
     Files are told apart by what is on the disk, not by name: links and, where the
     file system ignores case, names in another case lead to the same one.
     """
-
-    def identity(path: os.PathLike[str] | str) -> tuple[int, int] | None:
-        try:
-            status = os.stat(path)
-        except OSError:
-            return None  # not there: writing it replaces nothing
-        return status.st_dev, status.st_ino
-
-    known = {identity(file) for file in files} - {None}
-    return next((Path(path) for path in paths if identity(path) in known), None)
+    known = {_file_identity(file) for file in files} - {None}
+    return next((Path(path) for path in paths if _file_identity(path) in known), None)
 
 
 def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:

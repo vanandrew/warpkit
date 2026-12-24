@@ -40,7 +40,7 @@ from ._metadata import (
     log_inputs,
     resolve_acquisition,
 )
-from ._outputs import check_output_folder, save_series
+from ._outputs import check_series_outputs, save_series
 
 # the stages of warpkit.debug.DEBUG_STAGES that are part of phase unwrapping
 _STAGES = ("temporal",)
@@ -153,7 +153,7 @@ def unwrap_phase(
     Raises
     ------
     ValueError
-        If the folder of ``out_prefix`` does not exist;
+        If the outputs cannot be written or would overwrite an input;
         if the numbers of phase images, magnitude images, sidecars or echo
         times differ; if both or neither of ``metadata`` and ``tes`` are
         given; if a sidecar lacks ``EchoTime``; if ``noise_frames`` is
@@ -187,9 +187,18 @@ def unwrap_phase(
             "file(s); they must match."
         )
 
-    check_output_folder(out_prefix)
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
+
+    mask_img = None if mask is None else ensure_image(mask)
+    echo_stems = [
+        f"{out_prefix}_unwrapped_echo-{number:02d}"
+        for number in range(1, len(phase_data) + 1)
+    ]
+    masks_stem = f"{out_prefix}_masks"
+    check_series_outputs(
+        [*echo_stems, masks_stem], compress, [*mag_data, *phase_data, mask_img]
+    )
 
     frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
     log_inputs(phase_data, frames)
@@ -198,7 +207,7 @@ def unwrap_phase(
         phase_data,
         mag_data,
         list(tes_ms),
-        mask=None if mask is None else ensure_image(mask),
+        mask=mask_img,
         automask=mask is None,
         automask_dilation=automask_dilation,
         frames=frames,
@@ -210,10 +219,10 @@ def unwrap_phase(
 
     return UnwrapPhaseResult(
         unwrapped=[
-            save_series(img, f"{out_prefix}_unwrapped_echo-{i_echo:02d}", compress)
-            for i_echo, img in enumerate(unwrapped_imgs, start=1)
+            save_series(img, stem, compress)
+            for img, stem in zip(unwrapped_imgs, echo_stems, strict=True)
         ],
-        masks=save_series(masks_img, f"{out_prefix}_masks", compress),
+        masks=save_series(masks_img, masks_stem, compress),
     )
 
 

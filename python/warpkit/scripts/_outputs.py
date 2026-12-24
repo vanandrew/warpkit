@@ -10,6 +10,7 @@ which ``wk-unwrap-phase`` saves its images too.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -17,10 +18,10 @@ from pathlib import Path
 import nibabel as nib
 
 from warpkit._core import thread_count
-from warpkit._dataobj import _data_dtype, _read_slice
+from warpkit._dataobj import _data_dtype, _first_among, _read_slice, _source_file
 from warpkit.concurrency import run_executor
 
-from ._frame_writer import EncodedFrame, FrameWriter
+from ._frame_writer import EncodedFrame, FrameWriter, complete_path
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +57,50 @@ class MedicResult:
     fieldmap: Path
 
 
-def check_output_folder(out_prefix: PathLike[str] | str) -> None:
-    """Raise a :class:`ValueError` if the folder of the outputs does not exist.
+def medic_stems(out_prefix: PathLike[str] | str) -> tuple[str, str, str]:
+    """Return the paths, without extension, that :func:`write_medic_outputs` uses.
+
+    They are those of the native field maps, the displacement maps and the field
+    maps.
+    """
+    return (
+        f"{out_prefix}_fieldmaps_native",
+        f"{out_prefix}_displacementmaps",
+        f"{out_prefix}_fieldmaps",
+    )
+
+
+def _series_path(stem: str, compress: bool) -> Path:
+    """Return the path that :func:`save_series` saves to."""
+    return Path(f"{stem}.nii.gz" if compress else f"{stem}.nii").resolve()
+
+
+def check_series_outputs(
+    stems: Iterable[str],
+    compress: bool,
+    inputs: Iterable[nib.Nifti1Image | None],
+) -> None:
+    """Raise a :class:`ValueError` if an output cannot be written or is an input.
 
     Call it before the processing, which would otherwise be lost.
+
+    Parameters
+    ----------
+    stems : iterable of str
+        Output paths without their extension.
+    compress : bool
+        Whether the outputs are ``.nii.gz`` files.
+    inputs : iterable of nibabel.Nifti1Image or None
+        The input images. None is skipped.
     """
-    folder = Path(f"{out_prefix}_").resolve().parent
-    if not folder.is_dir():
-        raise ValueError(f"the output folder does not exist: {folder}")
+    paths = [complete_path(_series_path(stem, compress)) for stem in stems]
+    files = [_source_file(img.dataobj) for img in inputs if img is not None]
+    overwritten = _first_among(paths, [file for file in files if file is not None])
+    if overwritten is not None:
+        raise ValueError(
+            f"the outputs would overwrite the input {overwritten}; give another "
+            "output prefix"
+        )
 
 
 def save_series(img: nib.Nifti1Image, stem: str, compress: bool) -> Path:
@@ -87,7 +124,7 @@ def save_series(img: nib.Nifti1Image, stem: str, compress: bool) -> Path:
     pathlib.Path
         Absolute path of the file.
     """
-    path = Path(f"{stem}.nii.gz" if compress else f"{stem}.nii").resolve()
+    path = _series_path(stem, compress)
     if compress:
         assert img.affine is not None  # the images made here have one
         dtype = _data_dtype(img.header)
@@ -142,12 +179,9 @@ def write_medic_outputs(
     MedicResult
         Absolute paths of the three written files.
     """
+    native, displacement, undistorted = medic_stems(out_prefix)
     return MedicResult(
-        fieldmap_native=save_series(
-            fieldmap_native, f"{out_prefix}_fieldmaps_native", compress
-        ),
-        displacement_map=save_series(
-            displacement_map, f"{out_prefix}_displacementmaps", compress
-        ),
-        fieldmap=save_series(fieldmap, f"{out_prefix}_fieldmaps", compress),
+        fieldmap_native=save_series(fieldmap_native, native, compress),
+        displacement_map=save_series(displacement_map, displacement, compress),
+        fieldmap=save_series(fieldmap, undistorted, compress),
     )

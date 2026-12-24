@@ -34,18 +34,18 @@ from ._core import (
     temporal_consistency,
     thread_count,
 )
-from ._dataobj import FrameReader, _read_slice, _zero_non_finite
+from ._dataobj import FrameReader, _read_slice, _require_real, _zero_non_finite
 from ._frame_groups import FrameGroups, pack_mask
 from ._inputs import (
     _as_series,
     _check_echo_time_values,
     _check_echo_times,
     _check_frames,
+    _check_images,
     _check_mask,
     _check_unwrap_settings,
     _decompressed_inputs,
     _mask_series,
-    _require_affines,
     _same_affine,
     _warn_small_echo_times,
 )
@@ -62,7 +62,7 @@ from ._masks import (
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
 from ._svd_filter import _check_filter_settings, svd_filtering
-from ._warp_formats import _store_as_float
+from ._warp_formats import _store_as_float, _voxel_sizes
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
 from .utilities import rescale_phase
@@ -601,7 +601,7 @@ def _unwrap_frames(
     tes = np.array(tes)
 
     # make sure affines/shapes are all correct
-    _require_affines((*phase, *mag))
+    _check_images((*phase, *mag))
     for p1, m1 in zip(phase, mag, strict=True):
         for p2, m2 in zip(phase, mag, strict=True):
             if not (
@@ -1023,6 +1023,7 @@ def _fit_unwrapped(
             "times must all match."
         )
     _check_echo_time_values(tes)
+    _require_real(*unwrapped, masks, *mag)
     shapes = [tuple(u.shape) for u in unwrapped]
     if len(set(shapes)) > 1:
         raise ValueError(
@@ -1142,7 +1143,7 @@ def _finish_field_maps(
             svd_filtering(
                 field_maps,
                 masks,
-                grid.header.get_zooms()[0],
+                float(_voxel_sizes(grid)[0]),
                 field_maps.shape[-1],
                 border_filt,
                 svd_filt,
