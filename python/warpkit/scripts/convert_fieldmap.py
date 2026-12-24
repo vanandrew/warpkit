@@ -224,7 +224,7 @@ def _name_flags(message: str) -> str:
     message = message.replace(
         "convert_fieldmap converts", "wk-convert-fieldmap converts"
     )
-    message = message.replace("Use convert_warp", "Use wk-convert-warp")
+    message = message.replace("convert_warp", "wk-convert-warp")
     return name_frame_flag(message)
 
 

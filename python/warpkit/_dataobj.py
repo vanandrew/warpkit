@@ -123,6 +123,25 @@ def _require_real(*images: nib.Nifti1Image | SimpleNamespace) -> None:
             )
 
 
+def _require_grid(*images: nib.Nifti1Image) -> None:
+    """Raise a :class:`ValueError` unless images are 3D or more with a valid affine.
+
+    An affine is valid if it gives every voxel a place of its own.
+    """
+    for img in images:
+        file = _source_file(img.dataobj)
+        name = "an image" if file is None else str(file)
+        if len(img.shape) < 3:
+            raise ValueError(f"{name} must have 3 dimensions or more; got {img.shape}")
+        if img.affine is None:
+            raise ValueError(f"{name} has no affine")
+        affine = np.asarray(img.affine, dtype=np.float64)
+        if not np.isfinite(affine).all() or np.linalg.matrix_rank(affine[:3, :3]) < 3:
+            raise ValueError(
+                f"{name} has an affine that cannot be used: {affine[:3].tolist()}"
+            )
+
+
 def _source_file(dataobj: object) -> Path | None:
     """Return the file that ``img.dataobj`` reads, or None for other data."""
     if type(dataobj) is not ArrayProxy:

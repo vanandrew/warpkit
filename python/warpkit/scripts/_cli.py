@@ -116,9 +116,15 @@ def usage_errors(
         parser.error(str(error))
     except OSError as error:
         # Errors about a damaged file have no number. Of those that have one, some
-        # are not about the inputs, such as a full disk.
-        about_input = (FileNotFoundError, IsADirectoryError, PermissionError)
-        if error.errno is not None and not isinstance(error, about_input):
+        # are not about the paths given, such as a full disk.
+        about_paths = (
+            FileNotFoundError,
+            FileExistsError,
+            IsADirectoryError,
+            NotADirectoryError,
+            PermissionError,
+        )
+        if error.errno is not None and not isinstance(error, about_paths):
             raise
         parser.error(str(error))
 

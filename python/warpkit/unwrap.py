@@ -915,7 +915,7 @@ def unwrap_phases(
     Raises
     ------
     ValueError
-        If any input image has no affine, if the affines or shapes of the
+        If any input image has no valid affine, if the affines or shapes of the
         phase and magnitude images do not all match, if the images are not
         3D or 4D, if the number of echo times differs from the number of
         phase or magnitude images, if there are fewer than two echoes or two

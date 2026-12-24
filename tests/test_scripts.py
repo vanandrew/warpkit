@@ -1672,7 +1672,7 @@ def test_convert_fieldmap_rejects_same_from_to(argv, capsys, tmp_path):
         convert_fieldmap_main()
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "are the same" in err
+    assert "are the same; use wk-convert-warp" in err
 
 
 def test_convert_fieldmap_map_to_fieldmap_roundtrip(argv, tmp_path):
@@ -3125,6 +3125,96 @@ def test_unreadable_input_is_a_usage_error(
     assert exc.value.code == 2
     # nibabel names a cut file only if it is not compressed
     assert ("damaged" if bad == "cut.nii.gz" else bad) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("size", [0.0, np.nan])
+@pytest.mark.parametrize(
+    ("main", "arguments"),
+    [
+        (
+            medic_main,
+            "--phase bad.nii bad.nii --magnitude bad.nii bad.nii --TEs 14 38 "
+            "--total-readout-time 0.05 --phase-encoding-direction j --out-prefix out",
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform bad.nii --transform-type map "
+            "--phase-encoding-axis j --output out.nii",
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform ok.nii --transform-type map "
+            "--phase-encoding-axis j --reference bad.nii --output out.nii",
+        ),
+        (
+            convert_warp_main,
+            "--input bad.nii --from map --to field --axis j --output out.nii",
+        ),
+    ],
+)
+def test_invalid_affine_is_a_usage_error(
+    main, arguments, size, argv, capsys, tmp_path, monkeypatch
+):
+    """An affine that puts all voxels of a row in one place is refused at the start."""
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    img = nib.Nifti1Image(np.zeros((4, 4, 4), np.float32), np.eye(4))
+    img.to_filename("bad.nii")
+    raw = bytearray(Path("bad.nii").read_bytes())
+    # srow_x, the first row of the affine
+    raw[280:284] = np.float32(size).tobytes()
+    Path("bad.nii").write_bytes(raw)
+    argv(["wk", *arguments.split()])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "bad.nii has an affine that cannot be used" in capsys.readouterr().err
+    assert not list(tmp_path.glob("out*"))
+
+
+def test_flat_reference_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    _write_nifti("flat.nii", (4, 4))
+    argv(
+        [
+            "wk-apply-warp",
+            "--input",
+            "ok.nii",
+            "--transform",
+            "ok.nii",
+            "--transform-type",
+            "map",
+            "--phase-encoding-axis",
+            "j",
+            "--reference",
+            "flat.nii",
+            "--output",
+            "out.nii",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        apply_warp_main()
+    assert exc.value.code == 2
+    assert "flat.nii must have 3 dimensions or more" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("folder", ["file", "file/sub"])
+def test_debug_folder_that_is_a_file_is_a_usage_error(
+    folder, argv, capsys, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("file").touch()
+    argv(
+        "wk-medic --phase ok.nii ok.nii --magnitude ok.nii ok.nii --TEs 14 38 "
+        "--total-readout-time 0.05 --phase-encoding-direction j --out-prefix out "
+        f"--debug-dir {folder}".split()
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert folder in capsys.readouterr().err
 
 
 def test_full_disk_is_not_a_usage_error():

@@ -30,6 +30,7 @@ import nibabel as nib
 
 from warpkit import __version__
 from warpkit._core import thread_count
+from warpkit._dataobj import _require_grid
 from warpkit._fieldmaps import _validate_acquisition
 from warpkit._progress import count_of
 
@@ -49,12 +50,18 @@ def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
     nibabel.Nifti1Image
         ``x`` itself if it is already an image, otherwise the image loaded
         with :func:`nibabel.load`.
+
+    Raises
+    ------
+    ValueError
+        If the image has fewer than 3 dimensions or no valid affine.
     """
-    if isinstance(x, nib.Nifti1Image):
-        return x
-    img = nib.load(str(x))
-    # other formats (a .hdr/.img pair, MGH) become a NIfTI-1 image of the same data
-    return img if isinstance(img, nib.Nifti1Image) else nib.Nifti1Image.from_image(img)
+    img = x if isinstance(x, nib.Nifti1Image) else nib.load(str(x))
+    if not isinstance(img, nib.Nifti1Image):
+        # another format (a .hdr/.img pair, MGH) becomes NIfTI-1 with the same data
+        img = nib.Nifti1Image.from_image(img)
+    _require_grid(img)
+    return img
 
 
 def ensure_images(
