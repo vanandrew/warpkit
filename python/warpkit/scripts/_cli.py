@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Callable, Iterator, Sequence
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 
 from nibabel.filebasedimages import ImageFileError
@@ -127,6 +128,30 @@ def usage_errors(
         if error.errno is not None and not isinstance(error, about_paths):
             raise
         parser.error(str(error))
+
+
+def replace_names(message: str, names: Mapping[str, str]) -> str:
+    """Replace names in an error message, but not inside file names and paths.
+
+    Parameters
+    ----------
+    message : str
+        Error message of a Python entry point.
+    names : Mapping[str, str]
+        What to replace, and by what: ``svd_filt`` is replaced in
+        ``svd_filt must be at least 1``, but not in ``svd_filt.json``.
+
+    Returns
+    -------
+    str
+        The message with the names replaced.
+    """
+    words = "|".join(re.escape(name) for name in names)
+    return re.sub(
+        rf"(?<![\w./\\-])({words})(?![\w/\\-]|\.\w)",
+        lambda match: names[match[1]],
+        message,
+    )
 
 
 def add_phase_in_radians_arg(parser: argparse.ArgumentParser) -> None:
@@ -297,15 +322,15 @@ def name_flags(message: str) -> str:
     str
         The message, worded for the command line.
     """
-    for name in (
+    names = (
         "border_filt",
         "border_fwhm",
         "svd_filt",
         "automask_dilation",
         "temporal_threshold",
         "phase_in_radians",
-    ):
-        message = message.replace(name, "--" + name.replace("_", "-"))
+    )
+    message = replace_names(message, {n: "--" + n.replace("_", "-") for n in names})
     return f"--{message}" if message.startswith("mask ") else message
 
 

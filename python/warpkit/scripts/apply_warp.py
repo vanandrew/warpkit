@@ -36,6 +36,7 @@ from ._cli import (
     add_n_cpus_arg,
     add_verbose_arg,
     add_version_arg,
+    replace_names,
     start_logging,
     usage_errors,
 )
@@ -409,8 +410,13 @@ def apply_warp(
 
 def _name_flags(message: str) -> str:
     """Word an error of :func:`apply_warp` for the command line."""
-    message = message.replace("transform_type", "--transform-type")
-    return message.replace("phase_encoding_axis", "--phase-encoding-axis")
+    return replace_names(
+        message,
+        {
+            "transform_type": "--transform-type",
+            "phase_encoding_axis": "--phase-encoding-axis",
+        },
+    )
 
 
 def main() -> None:

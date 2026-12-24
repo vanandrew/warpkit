@@ -24,7 +24,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
-from warpkit.scripts._cli import usage_errors
+from warpkit.scripts._cli import name_flags, usage_errors
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.compute_jacobian import main as compute_jacobian_main
@@ -3223,6 +3223,38 @@ def test_full_disk_is_not_a_usage_error():
         usage_errors(ArgumentParser()),
     ):
         raise OSError(ENOSPC, "No space left on device")
+
+
+@pytest.mark.parametrize(
+    "path", ["svd_filt.json", "/data/svd_filt/a.json", "svd_filt/a.json", "my_svd_filt"]
+)
+def test_file_names_are_not_reworded_as_options(path):
+    message = f"svd_filt, not svd_filt=2: {path} is not valid ({path})."
+    assert name_flags(message) == (
+        f"--svd-filt, not --svd-filt=2: {path} is not valid ({path})."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "content"),
+    [("svd_filt.json", "{"), ("svd_filt.json", "[]"), ("ok.nii/a.json", None)],
+)
+def test_unusable_sidecar_is_named_as_it_is(
+    sidecar, content, argv, capsys, tmp_path, monkeypatch
+):
+    """Also if it is named like an option, or if its folder is a file."""
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    if content is not None:
+        Path(sidecar).write_text(content)
+    argv(
+        "wk-medic --phase ok.nii ok.nii --magnitude ok.nii ok.nii --out-prefix out "
+        f"--metadata {sidecar} {sidecar}".split()
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert sidecar in capsys.readouterr().err
 
 
 def test_missing_sidecar_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
