@@ -16,7 +16,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from ._dataobj import _gzipped_source, _read_from, _Sliceable
+from ._dataobj import _gzipped_source, _read_from, _Sliceable, _zero_non_finite
 from ._progress import Stage
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ def _mask_series(
     shape = tuple(mask.dataobj.shape)
     if len(shape) > 3 and shape[3] > 1:
         return mask.dataobj
-    volume = np.asarray(mask.dataobj).reshape(shape[:3])
+    volume = _zero_non_finite(np.asarray(mask.dataobj).reshape(shape[:3]))
     if not volume.any():
         raise ValueError("mask is empty: all its values are 0")
     return np.broadcast_to(volume[..., np.newaxis], img.shape)

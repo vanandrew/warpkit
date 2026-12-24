@@ -41,7 +41,7 @@ from ._metadata import (
     log_inputs,
     resolve_acquisition,
 )
-from ._outputs import MedicResult, write_medic_outputs
+from ._outputs import MedicResult, check_output_folder, write_medic_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +155,8 @@ def medic(
     Raises
     ------
     ValueError
-        If the numbers of phase images, magnitude images and echo times
+        If the folder of ``out_prefix`` does not exist;
+        if the numbers of phase images, magnitude images and echo times
         differ; if ``metadata`` is combined with any of ``tes``,
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
         source is complete; if a sidecar lacks a required key; if
@@ -191,6 +192,7 @@ def medic(
             "file(s); they must match."
         )
 
+    check_output_folder(out_prefix)
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
 

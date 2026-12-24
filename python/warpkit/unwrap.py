@@ -122,7 +122,8 @@ def unwrap_phase(
     final_mask : numpy.ndarray
         Unwrapping mask, shape ``(x, y, z)``, int8. With ``automask`` it is 0
         outside the mask, 1 in the dilated border and 2 in the core mask;
-        otherwise it is ``mask_data`` as 0/1.
+        otherwise it is ``mask_data`` as 0/1. A frame without signal inside its
+        mask cannot be unwrapped: both arrays are then 0.
     """
     unwrapped, final_mask, _ = _unwrap_frame(
         phase_data, mag_data, tes, mask_data, automask, automask_dilation, idx, debug
@@ -195,6 +196,22 @@ def _unwrap_frame(
         # let mask_data be the dilated version
         mask_data = final_mask > 0
 
+    if not _can_unwrap(mask_data, mag_data[..., 0] * mag_data[..., 1]):
+        # a constant frame is like no other in the temporal-consistency check
+        everywhere = np.ones_like(mask_data)
+        return np.zeros_like(phase_data), np.zeros_like(final_mask), everywhere
+
+    def within_mask(brain_mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
+        """Leave out what a mask given by the caller leaves out."""
+        if automask:
+            return brain_mask
+        inside = brain_mask & mask_data
+        return inside if inside.any() else mask_data
+
+    # _mcpc_3d_s scores branches over the eroded brain mask of echo 0
+    base = brain_mask_base if echo_idx == 0 else _brain_mask_base(mag_data[..., 0])
+    score_mask = within_mask(_finish_brain_mask(base, -2))
+
     # Do MCPC-3D-S algo to compute phase offset
     phase_offset, unwrapped_diff, unwrapped_pair = _mcpc_3d_s(
         mag_data[..., 0],
@@ -204,9 +221,7 @@ def _unwrap_frame(
         tes[0],
         tes[1],
         mask_data,
-        # _mcpc_3d_s scores branches over the eroded brain mask of echo 0; reuse
-        # the shared base when echo 0 is the shortest echo
-        voxel_mask=_finish_brain_mask(brain_mask_base, -2) if echo_idx == 0 else None,
+        voxel_mask=score_mask,
     )
     if debug is not None:
         debug.save("offset", phase_offset, idx)
@@ -224,7 +239,7 @@ def _unwrap_frame(
 
     # shift each echo after the first by the whole turns that bring most of the
     # brain in line with the echoes before it
-    brain_mask = _finish_brain_mask(brain_mask_base)
+    brain_mask = within_mask(_finish_brain_mask(brain_mask_base))
     turns = echo_turns(unwrapped, mag_data, tes, brain_mask)
     for i_echo in np.flatnonzero(turns):
         unwrapped[..., i_echo] += 2 * np.pi * turns[i_echo]
@@ -232,7 +247,20 @@ def _unwrap_frame(
     # set anything outside of mask_data to 0
     unwrapped[~mask_data] = 0
 
-    return unwrapped, final_mask, _finish_brain_mask(brain_mask_base, -1)
+    return unwrapped, final_mask, within_mask(_finish_brain_mask(brain_mask_base, -1))
+
+
+def _can_unwrap(mask: npt.NDArray[np.bool_], mag: npt.NDArray[np.float32]) -> bool:
+    """Return whether ROMEO finds an edge to unwrap along.
+
+    That takes two neighbouring voxels in the mask, one of them with signal.
+    """
+    signal = mag != 0
+    for axis in range(mask.ndim):
+        m, s = np.moveaxis(mask, axis, 0), np.moveaxis(signal, axis, 0)
+        if np.any(m[1:] & m[:-1] & (s[1:] | s[:-1])):
+            return True
+    return False
 
 
 def _stack_echoes(echoes: Sequence[npt.NDArray[Any]]) -> npt.NDArray[Any]:
@@ -405,12 +433,12 @@ def compute_field_map(
 
 
 def _phase_range(
-    phase: list[nib.Nifti1Image], frame: int, in_radians: bool
+    phase: list[nib.Nifti1Image], frames: Sequence[int], in_radians: bool
 ) -> tuple[float, float] | None:
     """Return the values that stand for -pi and pi, or None for phase in radians.
 
-    They are the most common minimum and maximum across echoes of one frame.
-    NaN and infinite values are left out.
+    They are the most common minimum and maximum across echoes of the first of
+    ``frames`` in which they differ. NaN and infinite values are left out.
 
     Raises
     ------
@@ -418,11 +446,15 @@ def _phase_range(
         If ``in_radians`` is True but an echo spans clearly more than 2*pi, or
         if an echo has no finite values.
     """
-    firsts = [_read_slice(p.dataobj, (..., frame)) for p in phase]
-    firsts = [f[np.isfinite(f)] for f in firsts]
-    if any(f.size == 0 for f in firsts):
-        raise ValueError(f"the phase of frame {frame} has no finite values")
-    lows, highs = [f.min() for f in firsts], [f.max() for f in firsts]
+
+    def echo_ranges(frame: int) -> tuple[list[Any], list[Any]]:
+        echoes = [_read_slice(p.dataobj, (..., frame)) for p in phase]
+        echoes = [e[np.isfinite(e)] for e in echoes]
+        if any(e.size == 0 for e in echoes):
+            raise ValueError(f"the phase of frame {frame} has no finite values")
+        return [e.min() for e in echoes], [e.max() for e in echoes]
+
+    lows, highs = echo_ranges(frames[0])
     if in_radians:
         for low, high in zip(lows, highs, strict=True):
             if float(high) - float(low) > 2 * np.pi * 1.01:
@@ -435,6 +467,12 @@ def _phase_range(
         return None
     low = float(mode(lows, keepdims=False).mode)
     high = float(mode(highs, keepdims=False).mode)
+    for frame in frames[1:]:
+        if low != high:
+            break
+        lows, highs = echo_ranges(frame)
+        low = float(mode(lows, keepdims=False).mode)
+        high = float(mode(highs, keepdims=False).mode)
     logger.info("Phase rescaled from [%g, %g] to [-pi, pi]", low, high)
     if np.pi < high - low < 2 * np.pi * 0.99:
         logger.warning(
@@ -626,7 +664,7 @@ def _unwrap_frames(
     phase = [phase[i] for i in echo_order]
     mag = [mag[i] for i in echo_order]
 
-    phase_range = _phase_range(phase, frames[0], phase_in_radians)
+    phase_range = _phase_range(phase, frames, phase_in_radians)
 
     # allocate space for unwrapped phases and per-frame masks
     # Fortran order keeps each frame contiguous: frames are written and read one
@@ -645,8 +683,9 @@ def _unwrap_frames(
         _check_mask(mask, phase[0])
         mask_series = _mask_series(mask, phase[0])
 
-    # frames with NaN or infinite values, to warn about once
+    # frames with NaN or infinite values, and without signal, to warn about once
     non_finite: list[int] = []
+    blank: list[int] = []
     # FrameReader is fast on gzipped files, but keeps the frames that it passes
     in_order = list(frames) == list(range(len(frames)))
 
@@ -676,7 +715,7 @@ def _unwrap_frames(
             finite_phase.astype(np.float32),
             finite_mag.astype(np.float32),
             tes.astype(np.float32),
-            _read_slice(mask_series, (..., frame_idx)).astype(bool),
+            _zero_non_finite(_read_slice(mask_series, (..., frame_idx))).astype(bool),
             automask,
             automask_dilation,
             idx,
@@ -690,6 +729,8 @@ def _unwrap_frames(
         ],
     ) -> None:
         unwrapped, new_masks[..., idx], brain_mask = result
+        if not new_masks[..., idx].any():
+            blank.append(frames[idx])
         brain_masks[:, idx] = pack_mask(brain_mask)
         for i, echo in enumerate(echoes):
             echo[..., idx] = unwrapped[..., i]
@@ -713,6 +754,16 @@ def _unwrap_frames(
             "they were taken as 0",
             len(non_finite),
             len(frames),
+        )
+    if len(blank) == len(frames):
+        raise ValueError("no frame has any signal inside its mask")
+    if blank:
+        logger.warning(
+            "%d of %d frames have no signal inside their mask, and their field maps "
+            "will be 0: %s",
+            len(blank),
+            len(frames),
+            ", ".join(str(int(frame)) for frame in sorted(blank)),
         )
 
     debug_writer.save("masks", new_masks)
@@ -754,7 +805,8 @@ def unwrap_phases(
     Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
     using the most common minimum and maximum across echoes of the first
     requested frame, unless ``phase_in_radians`` is True. NaN and infinite
-    values in the phase or magnitude are taken as 0, with a warning.
+    values in the phase or magnitude are taken as 0, with a warning. A frame
+    without signal inside its mask comes out as 0, also with a warning.
 
     Parameters
     ----------
@@ -821,7 +873,8 @@ def unwrap_phases(
         ``mask`` does not fit the images or is 3D and empty, if
         ``automask_dilation`` is negative, if ``temporal_threshold`` is out of
         range, if the phase of the first requested frame has no finite values, or
-        if ``phase_in_radians`` is True but the phase spans more than 2*pi.
+        if ``phase_in_radians`` is True but the phase spans more than 2*pi, or if
+        no frame has any signal inside its mask.
     """
     options = DebugOptions.resolve(debug, skip=("temporal",))
     unwrapped = _unwrap_frames(
@@ -896,10 +949,11 @@ def compute_field_maps(
     masks : nibabel.Nifti1Image
         Per-frame masks of shape ``(x, y, z, n_frames)``, either binary or
         with values 0 = outside, 1 = border, 2 = core as returned by
-        :func:`unwrap_phases`.
+        :func:`unwrap_phases`. Any other value counts as 1.
     mag : list[nibabel.Nifti1Image]
-        Magnitude images, one 4D image per echo, used as regression weights.
-        Frame ``i`` of the output uses frame ``i`` of these images.
+        Magnitude images, one per echo, used as regression weights, on the grid
+        of ``unwrapped``. Frame ``i`` of the output uses frame ``i`` of these
+        images, which may have more frames; a 3D image is a single frame.
     tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     border_filt : tuple[int, int], default (1, 5)
@@ -928,6 +982,7 @@ def compute_field_maps(
     ValueError
         If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
         is not 4D with the spatial shape and frame count of ``unwrapped``, if
+        ``mag`` has another spatial shape or fewer frames, if
         ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
         is negative.
     """
@@ -971,7 +1026,7 @@ def _fit_unwrapped(
 
     # float32 data in memory is used as it is, without a copy
     echoes = [np.asarray(u.dataobj, dtype=np.float32) for u in unwrapped]
-    new_masks = np.asarray(masks.dataobj, dtype=np.int8)
+    new_masks = _as_frame_masks(masks)
     shape = echoes[0].shape
 
     if len(shape) != 4 or new_masks.shape != shape:
@@ -980,6 +1035,14 @@ def _fit_unwrapped(
             "dimensions and frame count of the unwrapped data; got masks shape "
             f"{new_masks.shape} and expected {shape}."
         )
+    mag = _as_series(mag)
+    n_needed = shape[3] if mag_frames is None else 1
+    for img in mag:
+        if img.shape[:3] != shape[:3] or img.shape[3] < n_needed:
+            raise ValueError(
+                f"magnitude image has shape {img.shape}, which does not fit "
+                f"unwrapped phase of shape {shape}"
+            )
 
     field_maps = np.zeros(shape, dtype=np.float32, order="F")
     tes_mat = tes[:, np.newaxis]
@@ -1002,6 +1065,20 @@ def _fit_unwrapped(
         filtering,
         border_fwhm,
     )
+
+
+def _as_frame_masks(masks: nib.Nifti1Image) -> npt.NDArray[np.int8]:
+    """Return masks as int8 with the values 0, 1 (border) and 2 (core).
+
+    Values other than those stand for 1, except NaN and infinity, for 0.
+    """
+    data = np.asarray(masks.dataobj)
+    known = np.issubdtype(data.dtype, np.integer) and 0 <= data.min() <= data.max() <= 2
+    if not known:
+        core = data == 2
+        data = (_zero_non_finite(data) != 0).astype(np.int8)
+        data[core] = 2
+    return data.astype(np.int8, copy=False)
 
 
 def _fill_field_maps(

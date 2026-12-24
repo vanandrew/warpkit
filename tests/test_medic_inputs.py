@@ -33,6 +33,7 @@ from warpkit.utilities import (
     displacement_field_to_map,
     displacement_maps_to_field_maps,
     field_maps_to_displacement_maps,
+    invert_displacement_field,
 )
 
 
@@ -651,3 +652,180 @@ def test_compressed_outputs_hold_the_same_files(
         np.testing.assert_array_equal(
             _data(path), _data(tmp_path / f"plain_{name}.nii")
         )
+
+
+# ---------------------------------------------------------------------------
+# masks and frames that leave nothing to unwrap
+# ---------------------------------------------------------------------------
+
+
+def _in_memory(images, n_frames) -> list[nib.Nifti1Image]:
+    return [
+        nib.Nifti1Image(np.asarray(img.dataobj[..., :n_frames]).copy(), img.affine)
+        for img in images
+    ]
+
+
+@pytest.mark.parametrize("blank_phase", [False, True])
+@pytest.mark.parametrize("blank", [0, 2])
+def test_a_blank_volume_does_not_change_the_others(
+    test_data, caplog, blank, blank_phase
+):
+    phase, mag = (_in_memory(test_data[k], 5) for k in ("phase", "mag"))
+    others = [t for t in range(5) if t != blank]
+    # filters that run on this few frames
+    settings: dict[str, Any] = {"border_filt": (1, 2), "svd_filt": 3}
+
+    def run(frames) -> np.ndarray:
+        images = medic(phase, mag, test_data["tes"], 0.05, "j", frames, **settings)
+        return np.stack([np.asarray(img.dataobj) for img in images])
+
+    expected = run(others)
+    for img in [*mag, *(phase if blank_phase else [])]:
+        np.asarray(img.dataobj)[..., blank] = 0
+    with caplog.at_level(logging.WARNING, logger="warpkit"):
+        result = run(None)
+    assert [r.message for r in caplog.records] == [
+        "1 of 5 frames have no signal inside their mask, and their field maps will "
+        f"be 0: {blank}"
+    ]
+    assert not np.any(result[..., blank])
+    np.testing.assert_allclose(result[..., others], expected, atol=1e-3)
+
+
+def test_an_empty_frame_of_a_mask_series_is_zero(test_data, caplog):
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    data = np.repeat(_box_mask(phase[0])[..., np.newaxis], phase[0].shape[3], axis=3)
+    expected = medic(
+        phase, mag, tes, 0.05, "j", [0, 2], mask=nib.Nifti1Image(data, phase[0].affine)
+    )
+    data = data.copy()
+    data[..., 1] = 0
+    mask = nib.Nifti1Image(data, phase[0].affine)
+    result = medic(phase, mag, tes, 0.05, "j", FRAMES, mask=mask)
+    assert "1 of 3 frames have no signal" in caplog.text
+    for a, b in zip(result, expected, strict=True):
+        assert not np.any(a.dataobj[..., 1])
+        np.testing.assert_array_equal(a.dataobj[..., [0, 2]], b.dataobj)
+    with pytest.raises(ValueError, match="no frame has any signal inside its mask"):
+        medic(phase, mag, tes, 0.05, "j", [1], mask=mask)
+
+
+@pytest.mark.parametrize("series", [False, True])
+def test_nan_is_outside_a_mask(test_data, series):
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    box = _box_mask(phase[0])
+    data = np.where(box > 0, 1, np.nan).astype(np.float32)
+    if series:
+        data = np.repeat(data[..., np.newaxis], phase[0].shape[3], axis=3)
+    mask = nib.Nifti1Image(data, phase[0].affine)
+    _, masks = unwrap_phases(phase, mag, tes, mask=mask, automask=False, frames=[0])
+    np.testing.assert_array_equal(np.asarray(masks.dataobj)[..., 0], box)
+    empty = nib.Nifti1Image(np.full(box.shape, np.nan, np.float32), phase[0].affine)
+    with pytest.raises(ValueError, match="mask is empty"):
+        unwrap_phases(phase, mag, tes, mask=empty, automask=False, frames=[0])
+
+
+def test_only_the_given_mask_decides(test_data, monkeypatch):
+    """No voxel outside the mask counts in choosing branches, turns or frames."""
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    box = _box_mask(phase[0]) > 0
+    used = []
+
+    def record(name, position):
+        original = getattr(unwrap_module, name)
+
+        def wrapper(*args, **kwargs):
+            used.append(kwargs.get("voxel_mask", args[position]))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(unwrap_module, name, wrapper)
+
+    record("_mcpc_3d_s", 6)
+    record("echo_turns", 3)
+    record("pack_mask", 0)
+    mask = nib.Nifti1Image(box.astype(np.uint8), phase[0].affine)
+    unwrap_phases(phase, mag, tes, mask=mask, automask=False, frames=[0])
+    assert len(used) == 3
+    assert all(voxels.any() and not np.any(voxels & ~box) for voxels in used)
+    used.clear()
+    unwrap_phases(phase, mag, tes, frames=[0])
+    assert all(np.any(voxels & ~box) for voxels in used)
+
+
+# ---------------------------------------------------------------------------
+# inputs of compute_field_maps, and the output folder
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "dtype"), [(255, np.uint8), (1000, np.int16), (0.5, np.float32)]
+)
+def test_any_nonzero_value_is_inside_a_mask(test_data, value, dtype):
+    phase, mag = (_in_memory(test_data[k], 4) for k in ("phase", "mag"))
+    tes = test_data["tes"]
+    unwrapped, masks = unwrap_phases(phase, mag, tes)
+    inside = np.asarray(masks.dataobj) > 0
+
+    def run(data, **kwargs) -> np.ndarray:
+        img = nib.Nifti1Image(data, masks.affine)
+        maps = compute_field_maps(unwrapped, img, mag, tes, svd_filt=2, **kwargs)
+        return np.asarray(maps.dataobj)
+
+    ones = run(inside.astype(np.uint8))
+    np.testing.assert_array_equal(run((inside * value).astype(dtype)), ones)
+    assert not np.array_equal(ones, run(inside.astype(np.uint8), filtering=False))
+    # 2 marks the core, in any data type
+    np.testing.assert_array_equal(
+        run(np.asarray(masks.dataobj).astype(np.float32)),
+        run(np.asarray(masks.dataobj)),
+    )
+
+
+def test_compute_field_maps_checks_the_magnitude(test_data):
+    tes = test_data["tes"]
+    phase, mag = (_in_memory(test_data[k], 3) for k in ("phase", "mag"))
+    unwrapped, masks = unwrap_phases(phase, mag, tes)
+    for bad in (_in_memory(mag, 2), [m.slicer[1:] for m in mag]):
+        with pytest.raises(ValueError, match="magnitude image has shape"):
+            compute_field_maps(unwrapped, masks, bad, tes)
+
+    phase, mag = ([i.slicer[..., 0] for i in images] for images in (phase, mag))
+    unwrapped, masks = unwrap_phases(phase, mag, tes)
+    maps = compute_field_maps(unwrapped, masks, mag, tes)
+    expected = unwrap_and_compute_field_maps(phase, mag, tes)
+    np.testing.assert_array_equal(maps.dataobj, expected.dataobj)
+
+
+@pytest.mark.parametrize("main", [medic_main, unwrap_main, compute_fieldmap_main])
+def test_missing_output_folder_is_found_before_processing(
+    monkeypatch, capsys, test_data_paths, tmp_path, main
+):
+    def fail(*args, **kwargs):
+        raise AssertionError("processing started")
+
+    for name in ("medic._medic_distortion", "unwrap_phase.unwrap_phases"):
+        monkeypatch.setattr(f"warpkit.scripts.{name}", fail)
+    monkeypatch.setattr("warpkit.scripts.compute_fieldmap.compute_field_maps", fail)
+    command = _medic_command(test_data_paths, tmp_path / "missing" / "out")
+    if main is compute_fieldmap_main:
+        command[command.index("--phase")] = "--unwrapped"
+        command += ["--masks", test_data_paths["mag"][0]]
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit):
+        main()
+    # argparse may wrap the message
+    assert "output folder does not exist" in " ".join(capsys.readouterr().err.split())
+
+
+def test_results_from_a_field_do_not_keep_its_type_or_intent():
+    data = np.random.default_rng(0).normal(0, 0.1, (8, 9, 7, 3)).astype(np.float32)
+    field = nib.Nifti1Image(data, np.eye(4))
+    field.set_data_dtype(np.int16)
+    field.header.set_intent("vector")
+    inverse = invert_displacement_field(field)
+    assert inverse.get_data_dtype() == np.float32
+    assert inverse.header.get_intent()[0] == "vector"
+    jacobian = compute_jacobian_determinant(field)
+    assert jacobian.header.get_intent()[0] == "none"
+    assert field.header.get_intent()[0] == "vector"

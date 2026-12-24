@@ -81,7 +81,9 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   decompression). Frames run on threads (`concurrency.run_executor`), which also
   read them: with `decompress=False`, `FrameReader` shares the work of
   decompressing among them. `_binary_dilation` with `iterations=0` floods the
-  volume, so a dilation of 0 must skip it.
+  volume, so a dilation of 0 must skip it. A frame that ROMEO cannot unwrap
+  (`_can_unwrap`) becomes 0 with an empty mask, which no later stage lets affect
+  other frames.
   Memory: a run of 10,000 frames must fit, so MEDIC may hold about one float32
   series per echo and no more. `_correct_and_fit` therefore corrects and fits
   a frame in one go and puts its field map where its last echo was; brain masks

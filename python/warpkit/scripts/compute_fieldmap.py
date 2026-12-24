@@ -32,7 +32,7 @@ from ._cli import (
     start_logging,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
-from ._outputs import MedicResult, write_medic_outputs
+from ._outputs import MedicResult, check_output_folder, write_medic_outputs
 
 # wk-compute-fieldmap writes and returns the same three NIfTIs as wk-medic.
 ComputeFieldmapResult = MedicResult
@@ -119,7 +119,8 @@ def compute_fieldmap(
     Raises
     ------
     ValueError
-        If the numbers of echo times, unwrapped images and magnitude images
+        If the folder of ``out_prefix`` does not exist;
+        if the numbers of echo times, unwrapped images and magnitude images
         differ; if ``border_filt`` does not have exactly two elements; if it
         or ``svd_filt`` is less than 1; if ``border_fwhm`` is negative; if
         ``metadata`` is combined with any of ``tes``, ``total_readout_time``
@@ -148,6 +149,7 @@ def compute_fieldmap(
             "must match."
         )
 
+    check_output_folder(out_prefix)
     mag_imgs = ensure_images(magnitude)
     unwrapped_imgs = ensure_images(unwrapped)
     masks_img = ensure_image(masks)

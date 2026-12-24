@@ -56,6 +56,16 @@ class MedicResult:
     fieldmap: Path
 
 
+def check_output_folder(out_prefix: PathLike[str] | str) -> None:
+    """Raise a :class:`ValueError` if the folder of the outputs does not exist.
+
+    Call it before the processing, which would otherwise be lost.
+    """
+    folder = Path(f"{out_prefix}_").resolve().parent
+    if not folder.is_dir():
+        raise ValueError(f"the output folder does not exist: {folder}")
+
+
 def save_series(img: nib.Nifti1Image, stem: str, compress: bool) -> Path:
     """Save a 4D image as ``<stem>.nii`` or ``<stem>.nii.gz``.
 

@@ -255,6 +255,7 @@ def invert_displacement_field(
         ),
         from_canonical,
     )
+    _store_as_float(inv_displacement_field)
 
     # return inverted maps
     return inv_displacement_field
@@ -606,6 +607,8 @@ def compute_jacobian_determinant(
         from_canonical,
     )
     _store_as_float(jacobian_determinant_image)
+    # the field's header may say that it holds vectors
+    jacobian_determinant_image.header.set_intent("none", (), "")
 
     # return jacobian determinant
     return jacobian_determinant_image

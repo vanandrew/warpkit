@@ -40,7 +40,7 @@ from ._metadata import (
     log_inputs,
     resolve_acquisition,
 )
-from ._outputs import save_series
+from ._outputs import check_output_folder, save_series
 
 # the stages of warpkit.debug.DEBUG_STAGES that are part of phase unwrapping
 _STAGES = ("temporal",)
@@ -153,7 +153,8 @@ def unwrap_phase(
     Raises
     ------
     ValueError
-        If the numbers of phase images, magnitude images, sidecars or echo
+        If the folder of ``out_prefix`` does not exist;
+        if the numbers of phase images, magnitude images, sidecars or echo
         times differ; if both or neither of ``metadata`` and ``tes`` are
         given; if a sidecar lacks ``EchoTime``; if ``noise_frames`` is
         negative or incompatible with the image shapes; if ``mask`` does not fit
@@ -186,6 +187,7 @@ def unwrap_phase(
             "file(s); they must match."
         )
 
+    check_output_folder(out_prefix)
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
 

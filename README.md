@@ -120,6 +120,8 @@ Other settings of `medic`, `wk-medic` and `wk-unwrap-phase`:
 
 A mask of your own has no border region, so the border filter does nothing.
 
+A frame without signal inside its mask, such as a dropped volume, gets a field map of 0, and a warning names it.
+
 To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
 
 ```python
