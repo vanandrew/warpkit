@@ -46,6 +46,7 @@ from ._metadata import ensure_image
 from ._warp_io import (
     FrameSeries,
     check_choice,
+    check_same_grid,
     frame_to_itk_field,
     read_input_frames,
     select_frame,
@@ -134,11 +135,7 @@ def _invert_frames(
     stacked = np.empty((*first.shape, n), dtype=np.float32, order="F")
     stacked[..., 0] = first.dataobj
     for t, frame in enumerate(remaining, 1):
-        if frame.shape != first.shape:
-            raise ValueError(
-                "all frames must have the same shape; "
-                f"got {first.shape} and {frame.shape}"
-            )
+        check_same_grid(first, frame)
         stacked[..., t] = frame.dataobj
     stacked_img = nib.Nifti1Image(stacked, first.affine, first.header)
     # the maps are along a voxel axis, so invert in the grid's own frame; with the
@@ -151,7 +148,7 @@ def _invert_frames(
     def get(t: int) -> nib.Nifti1Image:
         return nib.Nifti1Image(inv_data[..., t], inverted_4d.affine, inverted_4d.header)
 
-    return FrameSeries(n, get), "map", in_format
+    return FrameSeries(n, get, zoom_t=frames.zoom_t), "map", in_format
 
 
 def _convert_frame(

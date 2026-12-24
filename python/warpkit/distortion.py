@@ -192,6 +192,11 @@ def medic(
                 raise ValueError(
                     f"Affines and shapes must match; echoes {i} and {j} differ"
                 )
+        if not (_same_affine(p1, m1) and p1.shape == m1.shape):
+            raise ValueError(
+                "Affines and shapes must match; the phase and magnitude of echo "
+                f"{i} differ"
+            )
 
     _check_frames(frames, phase[0])
     _check_mask(mask, phase[0])

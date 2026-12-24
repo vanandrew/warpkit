@@ -1,6 +1,7 @@
 """What MEDIC accepts, what it says about the rest, and what it saves."""
 
 import gzip
+import json
 import logging
 import tracemalloc
 from typing import Any
@@ -14,7 +15,10 @@ import warpkit.unwrap as unwrap_module
 from warpkit._svd_filter import svd_filtering
 from warpkit.debug import DebugOptions, DebugWriter
 from warpkit.distortion import medic
-from warpkit.scripts._metadata import frames_without_noise
+from warpkit.scripts._metadata import (
+    frames_without_noise,
+    load_acquisition_from_metadata,
+)
 from warpkit.scripts._warp_io import write_output
 from warpkit.scripts.compute_fieldmap import compute_fieldmap
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
@@ -268,12 +272,44 @@ def test_non_finite_background_counts_as_zero(
 
 def test_phase_without_finite_values_is_an_error(test_data, acquisition):
     def erase(data):
-        data[..., 0] = np.nan
+        data[:] = np.nan
 
     phase = _first_frames(test_data["phase"], 2, erase)
     mag = _first_frames(test_data["mag"], 2)
-    with pytest.raises(ValueError, match="frame 0 has no finite values"):
+    with pytest.raises(ValueError, match="no frame has finite phase values"):
         medic(phase, mag, **acquisition)
+
+
+@pytest.mark.parametrize("dropped", [[np.nan], [0, np.nan], [np.nan, 0]])
+def test_a_run_may_start_with_dropped_volumes(test_data, dropped):
+    def drop(data):
+        for t, value in enumerate(dropped):
+            data[..., t] = value
+
+    n = len(dropped)
+    tes = test_data["tes"]
+    mag = _first_frames(test_data["mag"], n + 2)
+    options = DebugOptions(save=(), skip=("filtering",))
+    later = list(range(n, n + 2))
+    expected = unwrap_and_compute_field_maps(
+        _first_frames(test_data["phase"], n + 2), mag, tes, frames=later, debug=options
+    )
+    phase = _first_frames(test_data["phase"], n + 2, drop)
+    result = unwrap_and_compute_field_maps(phase, mag, tes, debug=options)
+    assert not np.any(result.dataobj[..., :n])
+    np.testing.assert_array_equal(result.dataobj[..., n:], expected.dataobj)
+
+
+def test_series_of_different_length_are_an_error():
+    """However long they are."""
+    rng = np.random.default_rng(0)
+    data = rng.integers(1, 4096, (3, 3, 3, 1101)).astype(np.int16)
+    phase = [nib.Nifti1Image(data[..., :1100], np.eye(4))] * 2
+    mag = [nib.Nifti1Image(data, np.eye(4))] * 2
+    with pytest.raises(ValueError, match="do not all match"):
+        unwrap_phases(phase, mag, [14.0, 38.0])
+    with pytest.raises(ValueError, match="phase and magnitude of echo 1 differ"):
+        medic(phase, mag, [14.0, 38.0], 0.05, "j")
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +826,14 @@ def test_compute_field_maps_checks_the_magnitude(test_data):
         with pytest.raises(ValueError, match="magnitude image has shape"):
             compute_field_maps(unwrapped, masks, bad, tes)
 
+    flip = np.diag([-1.0, 1, 1, 1])
+    flip[0, 3] = mag[0].shape[0] - 1
+    flipped = [
+        nib.Nifti1Image(np.asarray(m.dataobj)[::-1], m.affine @ flip) for m in mag
+    ]
+    with pytest.raises(ValueError, match="must have the same affine"):
+        compute_field_maps(unwrapped, masks, flipped, tes)
+
     phase, mag = ([i.slicer[..., 0] for i in images] for images in (phase, mag))
     unwrapped, masks = unwrap_phases(phase, mag, tes)
     maps = compute_field_maps(unwrapped, masks, mag, tes)
@@ -829,3 +873,20 @@ def test_results_from_a_field_do_not_keep_its_type_or_intent():
     jacobian = compute_jacobian_determinant(field)
     assert jacobian.header.get_intent()[0] == "none"
     assert field.header.get_intent()[0] == "vector"
+
+
+@pytest.mark.parametrize("key", ["EchoTime", "TotalReadoutTime"])
+@pytest.mark.parametrize(
+    ("value", "message"), [(None, "missing required key"), ("fast", "not a number")]
+)
+def test_bad_times_in_a_sidecar_are_named(tmp_path, key, value, message):
+    values = {
+        "EchoTime": 0.01,
+        "TotalReadoutTime": 0.05,
+        "PhaseEncodingDirection": "j",
+    }
+    path = tmp_path / "echo.json"
+    path.write_text(json.dumps({**values, key: value}))
+    with pytest.raises(ValueError, match=message) as error:
+        load_acquisition_from_metadata([path])
+    assert key in str(error.value) and str(path) in str(error.value)

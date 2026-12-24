@@ -17,7 +17,7 @@ from pathlib import Path
 
 import nibabel as nib
 
-from warpkit._fieldmaps import _warn_long_readout
+from warpkit._fieldmaps import _validate_acquisition, _warn_long_readout
 from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
@@ -131,7 +131,8 @@ def convert_fieldmap(
     ------
     ValueError
         If ``from_type``, ``to_type``, ``phase_encoding_direction``,
-        ``from_format`` or ``to_format`` is not an accepted value; if neither
+        ``from_format`` or ``to_format`` is not an accepted value; if
+        ``total_readout_time`` is not a positive number; if neither
         or both of ``from_type`` and ``to_type`` are ``"fieldmap"``; if
         ``frame`` is out of range; if an input has an unsupported shape; or
         if the number of output paths is neither 1 nor the number of frames.
@@ -149,7 +150,7 @@ def convert_fieldmap(
         raise ValueError(
             f"to_type must be 'map', 'field' or 'fieldmap'; got {to_type!r}"
         )
-    check_choice("phase_encoding_direction", phase_encoding_direction, PE_DIRECTIONS)
+    _validate_acquisition(phase_encoding_direction, total_readout_time)
     check_choice("from_format", from_format, WARP_ITK_FLIPS)
     check_choice("to_format", to_format, WARP_ITK_FLIPS)
 

@@ -444,35 +444,34 @@ def _phase_range(
     ------
     ValueError
         If ``in_radians`` is True but an echo spans clearly more than 2*pi, or
-        if an echo has no finite values.
+        if no frame has finite values in every echo.
     """
 
-    def echo_ranges(frame: int) -> tuple[list[Any], list[Any]]:
+    # dropped volumes may have a constant phase, or none
+    ranges: tuple[list[Any], list[Any]] | None = None
+    low = high = 0.0
+    for frame in frames:
         echoes = [_read_slice(p.dataobj, (..., frame)) for p in phase]
         echoes = [e[np.isfinite(e)] for e in echoes]
         if any(e.size == 0 for e in echoes):
-            raise ValueError(f"the phase of frame {frame} has no finite values")
-        return [e.min() for e in echoes], [e.max() for e in echoes]
+            continue
+        ranges = [e.min() for e in echoes], [e.max() for e in echoes]
+        low, high = (float(mode(ends, keepdims=False).mode) for ends in ranges)
+        if low != high:
+            break
+    if ranges is None:
+        raise ValueError("no frame has finite phase values in every echo")
 
-    lows, highs = echo_ranges(frames[0])
     if in_radians:
-        for low, high in zip(lows, highs, strict=True):
-            if float(high) - float(low) > 2 * np.pi * 1.01:
+        for lowest, highest in zip(*ranges, strict=True):
+            if float(highest) - float(lowest) > 2 * np.pi * 1.01:
                 raise ValueError(
-                    f"the phase goes from {low:g} to {high:g}, which is more than "
-                    "2*pi, so it is not wrapped phase in radians; leave out "
+                    f"the phase goes from {lowest:g} to {highest:g}, which is more "
+                    "than 2*pi, so it is not wrapped phase in radians; leave out "
                     "phase_in_radians to have it rescaled"
                 )
         logger.info("Phase is in radians: not rescaled")
         return None
-    low = float(mode(lows, keepdims=False).mode)
-    high = float(mode(highs, keepdims=False).mode)
-    for frame in frames[1:]:
-        if low != high:
-            break
-        lows, highs = echo_ranges(frame)
-        low = float(mode(lows, keepdims=False).mode)
-        high = float(mode(highs, keepdims=False).mode)
     logger.info("Phase rescaled from [%g, %g] to [-pi, pi]", low, high)
     if np.pi < high - low < 2 * np.pi * 0.99:
         logger.warning(
@@ -610,13 +609,13 @@ def _unwrap_frames(
         for p2, m2 in zip(phase, mag, strict=True):
             if not (
                 _same_affine(p1, p2)
-                and np.allclose(p1.shape, p2.shape, rtol=1e-3, atol=1e-3)
+                and p1.shape == p2.shape
                 and _same_affine(m1, m2)
-                and np.allclose(m1.shape, m2.shape, rtol=1e-3, atol=1e-3)
+                and m1.shape == m2.shape
                 and _same_affine(p1, m1)
-                and np.allclose(p1.shape, m1.shape, rtol=1e-3, atol=1e-3)
+                and p1.shape == m1.shape
                 and _same_affine(p2, m2)
-                and np.allclose(p2.shape, m2.shape, rtol=1e-3, atol=1e-3)
+                and p2.shape == m2.shape
             ):
                 raise ValueError("Affines/Shapes of images do not all match.")
 
@@ -804,7 +803,7 @@ def unwrap_phases(
 
     Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
     using the most common minimum and maximum across echoes of the first
-    requested frame, unless ``phase_in_radians`` is True. NaN and infinite
+    requested frame that is not constant, unless ``phase_in_radians`` is True. NaN and infinite
     values in the phase or magnitude are taken as 0, with a warning. A frame
     without signal inside its mask comes out as 0, also with a warning.
 
@@ -872,8 +871,8 @@ def unwrap_phases(
         with the same echo time, if ``frames`` is empty or out of range, if
         ``mask`` does not fit the images or is 3D and empty, if
         ``automask_dilation`` is negative, if ``temporal_threshold`` is out of
-        range, if the phase of the first requested frame has no finite values, or
-        if ``phase_in_radians`` is True but the phase spans more than 2*pi, or if
+        range, if no requested frame has finite phase values, if
+        ``phase_in_radians`` is True but the phase spans more than 2*pi, or if
         no frame has any signal inside its mask.
     """
     options = DebugOptions.resolve(debug, skip=("temporal",))
@@ -982,7 +981,8 @@ def compute_field_maps(
     ValueError
         If ``unwrapped``, ``mag`` and ``tes`` differ in length, if ``masks``
         is not 4D with the spatial shape and frame count of ``unwrapped``, if
-        ``mag`` has another spatial shape or fewer frames, if
+        ``mag`` has another spatial shape or fewer frames, if the affines of the
+        images differ, if
         ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
         is negative.
     """
@@ -1043,6 +1043,10 @@ def _fit_unwrapped(
                 f"magnitude image has shape {img.shape}, which does not fit "
                 f"unwrapped phase of shape {shape}"
             )
+    if not all(_same_affine(img, unwrapped[0]) for img in (*unwrapped, masks, *mag)):
+        raise ValueError(
+            "the unwrapped phase, masks and magnitude images must have the same affine"
+        )
 
     field_maps = np.zeros(shape, dtype=np.float32, order="F")
     tes_mat = tes[:, np.newaxis]
