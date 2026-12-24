@@ -55,7 +55,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fieldmap::phase_slopes, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::echo_turns, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::correlated_frames, m)?)?;
-    m.add_function(wrap_pyfunction!(fieldmap::sum_frame_groups, m)?)?;
+    m.add_function(wrap_pyfunction!(fieldmap::average_frame_groups, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::temporal_consistency, m)?)?;
     m.add_function(wrap_pyfunction!(fieldmap::wrap_phase, m)?)?;
     m.add_function(wrap_pyfunction!(morphology::binary_erosion, m)?)?;

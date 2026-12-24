@@ -195,30 +195,30 @@ pub fn correlated_frames<'py>(
     to_farray(py, members, &shape)
 }
 
-/// Add up groups of frames in float32, in frame order.
+/// Average groups of frames, voxel by voxel.
 ///
-/// Each sum starts from the first frame of its group, and does not depend on the
-/// other groups. Groups that are added together share each read of `echo_1`,
-/// which takes most of the time.
+/// A value of 0 says that the voxel is outside the mask of that frame, and does
+/// not count. An average does not depend on the other groups. Groups that are
+/// done together share each read of `echo_1`, which takes most of the time.
 ///
 /// Parameters
 /// ----------
 /// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-///     Frames to add. Pass a Fortran-ordered array to avoid a copy.
+///     Frames to average. Pass a Fortran-ordered array to avoid a copy.
 /// members : array_like of bool, shape (n_frames, n_groups)
 ///     Whether each frame is in each group, as from :func:`correlated_frames`.
 ///
 /// Returns
 /// -------
 /// numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
-///     The sum over each group; 0 for a group without frames.
+///     The average over each group; NaN where none of its frames has a value.
 ///
 /// Raises
 /// ------
 /// ValueError
 ///     If `echo_1` is not 4D or has no frames, or the shapes do not match.
 #[pyfunction]
-pub fn sum_frame_groups<'py>(
+pub fn average_frame_groups<'py>(
     py: Python<'py>,
     echo_1: &Bound<'py, PyAny>,
     members: &Bound<'py, PyAny>,
@@ -236,8 +236,8 @@ pub fn sum_frame_groups<'py>(
     shape[3] = members.shape()[1];
     let n_voxels = shape[..3].iter().product();
     let (values, groups) = (data(&echo_1)?, data(&members)?);
-    let sums = py.detach(|| fieldmap::sum_frame_groups(values, groups, n_voxels))?;
-    to_farray(py, sums, &shape)
+    let averages = py.detach(|| fieldmap::average_frame_groups(values, groups, n_voxels))?;
+    to_farray(py, averages, &shape)
 }
 
 /// Make one frame's unwrapped phase temporally consistent.
@@ -254,11 +254,10 @@ pub fn sum_frame_groups<'py>(
 /// frame : array_like of float32, shape (nx, ny, nz, n_echoes)
 ///     Unwrapped phase of the frame to correct, echoes in ascending echo
 ///     time.
-/// group_sum : array_like of float32, shape (nx, ny, nz)
-///     Sum of the first echo over the frames like this one, from
-///     :func:`sum_frame_groups`.
-/// group_size : int
-///     Number of frames in the sum. With 0 the first echo is not shifted.
+/// average : array_like of float32, shape (nx, ny, nz)
+///     Average of the first echo over the frames like this one, from
+///     :func:`average_frame_groups`. Where it is NaN the first echo is not
+///     shifted.
 /// mask : array_like of bool, shape (nx, ny, nz)
 ///     Voxels to correct.
 /// weights : array_like of float64, shape (nx, ny, nz, n_echoes)
@@ -281,15 +280,14 @@ pub fn sum_frame_groups<'py>(
 ///     If the shapes do not match or `tes` is empty.
 #[pyfunction]
 #[pyo3(signature = (
-    frame, group_sum, group_size, mask, weights, tes,
+    frame, average, mask, weights, tes,
     wx_float32=false, wy_float32=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn temporal_consistency<'py>(
     py: Python<'py>,
     frame: &Bound<'py, PyAny>,
-    group_sum: &Bound<'py, PyAny>,
-    group_size: usize,
+    average: &Bound<'py, PyAny>,
     mask: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
     tes: &Bound<'py, PyAny>,
@@ -297,15 +295,15 @@ pub fn temporal_consistency<'py>(
     wy_float32: bool,
 ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
     let frame = as_farray::<f32>(frame)?;
-    let group_sum = as_farray::<f32>(group_sum)?;
+    let average = as_farray::<f32>(average)?;
     let mask = as_farray::<bool>(mask)?;
     let weights = as_farray::<f64>(weights)?;
     let tes = as_farray::<f64>(tes)?;
     require_ndim(frame.shape(), 4, "frame")?;
     let spatial = &frame.shape()[..3];
-    if group_sum.shape() != spatial || mask.shape() != spatial || weights.shape() != frame.shape() {
+    if average.shape() != spatial || mask.shape() != spatial || weights.shape() != frame.shape() {
         return Err(PyValueError::new_err(
-            "frame, group_sum, mask and weights must have the same spatial shape, and weights \
+            "frame, average, mask and weights must have the same spatial shape, and weights \
              the same shape as frame",
         ));
     }
@@ -317,8 +315,7 @@ pub fn temporal_consistency<'py>(
     let shape = frame.shape().to_vec();
     let mut corrected = data(&frame)?.to_vec();
     let inputs = TemporalFrame {
-        group_sum: data(&group_sum)?,
-        group_size,
+        average: data(&average)?,
         mask: data(&mask)?,
         weights: data(&weights)?,
         tes: data(&tes)?,

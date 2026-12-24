@@ -305,7 +305,7 @@ fn most_common_turns<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
 /// values in every frame of a batch stay in the cache.
 const VOXEL_BLOCK: usize = 1024;
 
-/// Voxels that [`sum_frame_groups`] adds at a time.
+/// Voxels that [`average_frame_groups`] adds at a time.
 const SUM_BLOCK: usize = 4096;
 
 /// `sum(a * b)`, in 8 running sums so that the compiler can vectorize it.
@@ -449,14 +449,16 @@ pub fn correlated_frames(
     Ok(members)
 }
 
-/// Add up groups of frames, voxel by voxel.
+/// Average groups of frames, voxel by voxel.
 ///
-/// `echo_1` is `(n_voxels, n_frames)`. Entry `f + g * n_frames` of `members`
-/// says whether frame `f` is in group `g`. Returns `(n_voxels, n_groups)`. Each
-/// sum is formed in float32 in the order of the frames, starting from the first
-/// member, so it does not depend on the other groups; an empty group gives 0.
-/// Groups added together share each read of `echo_1`.
-pub fn sum_frame_groups(echo_1: &[f32], members: &[bool], n_voxels: usize) -> Result<Vec<f32>> {
+/// `echo_1` is `(n_voxels, n_frames)`. A value of 0 says that the voxel is outside
+/// the mask of that frame, and does not count. Entry `f + g * n_frames` of
+/// `members` says whether frame `f` is in group `g`. Returns `(n_voxels,
+/// n_groups)`, with NaN where no frame of the group has a value. The values are
+/// added in float32 in the order of the frames, so an average does not depend on
+/// the other groups, and divided in float64. Groups done together share each read
+/// of `echo_1`.
+pub fn average_frame_groups(echo_1: &[f32], members: &[bool], n_voxels: usize) -> Result<Vec<f32>> {
     if n_voxels == 0 || echo_1.is_empty() || echo_1.len() % n_voxels != 0 {
         return Err(Error::Value(
             "echo_1 must have at least one voxel and frame".into(),
@@ -469,38 +471,39 @@ pub fn sum_frame_groups(echo_1: &[f32], members: &[bool], n_voxels: usize) -> Re
         ));
     }
     let n_groups = members.len() / n_frames;
-    let mut sums = vec![0.0; n_voxels * n_groups];
+    let mut averages = vec![0.0; n_voxels * n_groups];
+    let mut counts = vec![0u32; SUM_BLOCK * n_groups];
     for start in (0..n_voxels).step_by(SUM_BLOCK) {
         let block = start..n_voxels.min(start + SUM_BLOCK);
-        let mut started = vec![false; n_groups];
+        counts.fill(0);
         for f in 0..n_frames {
             let data = &echo_1[f * n_voxels..][block.clone()];
-            for (g, started) in started.iter_mut().enumerate() {
-                if !members[f + g * n_frames] {
-                    continue;
-                }
-                let sums = &mut sums[g * n_voxels..][block.clone()];
-                if *started {
-                    for (sum, value) in sums.iter_mut().zip(data) {
-                        *sum += value;
-                    }
-                } else {
-                    sums.copy_from_slice(data);
-                    *started = true;
+            for g in (0..n_groups).filter(|g| members[f + g * n_frames]) {
+                let sums = &mut averages[g * n_voxels..][block.clone()];
+                let counts = &mut counts[g * SUM_BLOCK..][..block.len()];
+                for ((sum, count), &value) in sums.iter_mut().zip(counts).zip(data) {
+                    *sum += value;
+                    *count += u32::from(value != 0.0);
                 }
             }
         }
+        for g in 0..n_groups {
+            let sums = &mut averages[g * n_voxels..][block.clone()];
+            // 0 / 0 gives the NaN
+            for (sum, &count) in sums.iter_mut().zip(&counts[g * SUM_BLOCK..]) {
+                *sum = (*sum as f64 / count as f64) as f32;
+            }
+        }
     }
-    Ok(sums)
+    Ok(averages)
 }
 
 /// One frame's inputs to [`temporal_consistency`].
 pub struct TemporalFrame<'a> {
-    /// Sum of the first echo over the frames like this one, `(n_voxels,)`,
-    /// from [`sum_frame_groups`].
-    pub group_sum: &'a [f32],
-    /// Number of frames in that sum. With 0 the first echo is left as it is.
-    pub group_size: usize,
+    /// Average of the first echo over the frames like this one, `(n_voxels,)`,
+    /// from [`average_frame_groups`]. Where it is NaN the first echo is left as
+    /// it is.
+    pub average: &'a [f32],
     /// Voxels to correct.
     pub mask: &'a [bool],
     /// Regression weights of this frame, `(n_voxels, n_echoes)`.
@@ -518,28 +521,23 @@ pub struct TemporalFrame<'a> {
 /// [`correlated_frames`]). Each later echo is then shifted to the multiple of
 /// 2*pi closest to the weighted fit through the echoes before it.
 ///
-/// The average is divided in float64, and the shifts round half to even, as
-/// numpy does.
+/// The shifts round half to even, as numpy does.
 pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Result<()> {
     let n_voxels = inputs.mask.len();
     let n_echoes = inputs.tes.len();
     if n_echoes == 0 {
         return Err(Error::Value("tes must not be empty".into()));
     }
-    check_volumes(inputs.group_sum.len(), n_voxels, 1, "group_sum")?;
+    check_volumes(inputs.average.len(), n_voxels, 1, "average")?;
     check_volumes(frame.len(), n_voxels, n_echoes, "frame")?;
     check_volumes(inputs.weights.len(), n_voxels, n_echoes, "weights")?;
     let masked: Vec<usize> = (0..n_voxels).filter(|&v| inputs.mask[v]).collect();
 
     // the first echo against the average of its group
-    if inputs.group_size > 0 {
-        let count = inputs.group_size as f64;
-        let step = TWO_PI as f32;
-        for &v in &masked {
-            let mean = (inputs.group_sum[v] as f64 / count) as f32;
-            let k = ((mean - frame[v]) / step).round_ties_even();
-            frame[v] = (frame[v] as f64 + TWO_PI * k as f64) as f32;
-        }
+    let step = TWO_PI as f32;
+    for &v in masked.iter().filter(|&&v| !inputs.average[v].is_nan()) {
+        let k = ((inputs.average[v] - frame[v]) / step).round_ties_even();
+        frame[v] = (frame[v] as f64 + TWO_PI * k as f64) as f32;
     }
 
     // then each later echo against the fit through the echoes before it
@@ -640,8 +638,7 @@ mod tests {
         let members = correlated_frames(&echo_1, 0, &[true; 4], 4, -2.0).unwrap();
         assert_eq!(members, [true; 3]);
         let inputs = TemporalFrame {
-            group_sum: &sum_frame_groups(&echo_1, &members, 4).unwrap(),
-            group_size: 3,
+            average: &average_frame_groups(&echo_1, &members, 4).unwrap(),
             mask: &[true; 4],
             weights: &[1.0; 8],
             tes: &[1.0, 2.0],
@@ -652,6 +649,19 @@ mod tests {
         for (got, want) in frame.iter().zip(expected) {
             assert!((got - want).abs() < 1e-5, "{frame:?}");
         }
+    }
+
+    #[test]
+    fn averages_leave_out_frames_without_the_voxel() {
+        // four voxels in three frames: 0 is outside the mask
+        let echo_1 = [
+            1.0, 0.0, 0.0, 4.0, 2.0, 5.0, 0.0, 0.0, 6.0, 7.0, 0.0, 0.0f32,
+        ];
+        let members = [true, true, true, false, true, false, false, false, false];
+        let averages = average_frame_groups(&echo_1, &members, 4).unwrap();
+        assert_eq!(averages[..2], [3.0, 6.0]);
+        assert_eq!(averages[3..6], [4.0, 2.0, 5.0]);
+        assert!(averages[2].is_nan() && averages[6..].iter().all(|a| a.is_nan()));
     }
 
     #[test]

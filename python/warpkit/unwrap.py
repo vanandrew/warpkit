@@ -25,12 +25,12 @@ from scipy.ndimage import generate_binary_structure
 from scipy.stats import mode
 
 from ._core import (
+    average_frame_groups,
     correlated_frames,
     echo_turns,
     phase_slopes,
     romeo_unwrap_echoes,
     romeo_voxelquality,
-    sum_frame_groups,
     temporal_consistency,
     thread_count,
 )
@@ -306,13 +306,14 @@ def check_temporal_consistency_corr(
     frame_idx: int,
     mask: npt.NDArray[Any],
     threshold: float = 0.98,
-    group: tuple[npt.NDArray[np.float32], int] | None = None,
+    average: npt.NDArray[np.float32] | None = None,
 ) -> npt.NDArray[np.float32]:
     """Make one frame's unwrapping solution temporally consistent.
 
     The first echo of frame ``t`` is compared, by spatial correlation over a
     brain mask, with the first echo of every frame. Frames whose correlation
-    exceeds ``threshold`` are averaged voxelwise, and each voxel of frame
+    exceeds ``threshold`` are averaged voxelwise, leaving out those whose mask
+    does not hold the voxel, and each voxel of frame
     ``t`` is shifted by the integer multiple of 2*pi that brings its first
     echo closest to that average. Each later echo is then shifted voxelwise
     by the integer multiple of 2*pi closest to the prediction of a
@@ -327,7 +328,7 @@ def check_temporal_consistency_corr(
         Not modified.
     unwrapped_echo_1 : numpy.ndarray
         Unwrapped first-echo phase in radians for all frames, before any
-        correction, shape ``(x, y, z, frame)``. Used as the reference for the
+        correction, shape ``(x, y, z, frame)``, 0 outside the mask of a frame. Used as the reference for the
         correlation and the voxelwise average; not modified. Pass it
         Fortran-ordered (as :func:`numpy.asfortranarray` makes it): any other
         layout is copied.
@@ -345,11 +346,10 @@ def check_temporal_consistency_corr(
         than 0 are corrected.
     threshold : float, default 0.98
         Minimum correlation with frame ``t`` for a frame to contribute to the
-        voxelwise average. Not used with ``group``.
-    group : tuple[numpy.ndarray, int] or None, default None
-        Sum of ``unwrapped_echo_1`` over the frames that correlate with frame
-        ``t``, shape ``(x, y, z)``, and their number, if they are known already.
-        For many frames, get them from :class:`warpkit._frame_groups.FrameGroups`,
+        voxelwise average. Not used with ``average``.
+    average : numpy.ndarray or None, default None
+        Average of ``unwrapped_echo_1`` over the frames that correlate with frame
+        ``t``, shape ``(x, y, z)``, if it is known already. For many frames, get them from :class:`warpkit._frame_groups.FrameGroups`,
         which is much faster than finding them for one frame at a time.
 
     Returns
@@ -359,7 +359,7 @@ def check_temporal_consistency_corr(
     """
     logger.debug("Checking the temporal consistency of frame %d", t)
 
-    if group is None:
+    if average is None:
         # brain mask, eroded by one voxel
         shortest = mag[int(np.argmin(tes))]
         mag_shortest = _zero_non_finite(_read_slice(shortest.dataobj, (..., frame_idx)))
@@ -367,15 +367,14 @@ def check_temporal_consistency_corr(
         members = correlated_frames(
             unwrapped_echo_1, t, brain_mask[..., np.newaxis], threshold=threshold
         )
-        group_sum = sum_frame_groups(unwrapped_echo_1, members)[..., 0]
-        group = group_sum, int(np.count_nonzero(members))
+        average = average_frame_groups(unwrapped_echo_1, members)[..., 0]
 
     # weights for the regression through the earlier echoes
     weights = _zero_non_finite(_read_echoes(mag, frame_idx))
     tes = np.asarray(tes)
     return temporal_consistency(
         frame,
-        *group,
+        average,
         mask > 0,
         weights,
         tes,
@@ -548,7 +547,7 @@ class _UnwrappedPhase:
             batches = groups.batches()
 
             def check(batch: range) -> None:
-                for t, group in groups.sums(batch):
+                for t, average in groups.averages(batch):
                     corrected = check_temporal_consistency_corr(
                         self.frame(t),
                         echo_1,
@@ -557,7 +556,7 @@ class _UnwrappedPhase:
                         t,
                         self.frames[t],
                         self.masks[..., t],
-                        group=group,
+                        average=average,
                     )
                     use(t, corrected)
 

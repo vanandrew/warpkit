@@ -98,7 +98,7 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   Every frame is compared with every other, so this decides the time of a long
   run. Frames go in batches that share each read of the first echo. Rounding
   depends on the batch, so the batches for the comparison are fixed; those for the
-  sums, which are exact, follow the number of CPUs.
+  averages, which do not depend on it, follow the number of CPUs.
 - `python/warpkit/scripts/_outputs.py` — `save_series` writes the images of
   `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`. With `--compress` it
   goes through `FrameWriter`; the file must decompress to the same bytes as the
@@ -197,8 +197,9 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   (echo sums in numpy's order: pairwise from 8 terms over a contiguous axis,
   one at a time over an outer one, both from +0.0; float32 products where
   numpy's promotion makes them; round half to even), so the fit is unchanged
-  bit for bit at any echo count; `sum_frame_groups` adds in frame order. Keep that
-  order when editing. The inter-frame correlation (`correlated_frames`) is
+  bit for bit at any echo count; `average_frame_groups` adds in frame order,
+  and leaves out the frames whose mask does not hold the voxel (where they are
+  0). Keep that order when editing. The inter-frame correlation (`correlated_frames`) is
   float64, in 8 running sums that vectorize, and only compared with a float32
   threshold. `echo_turns` finds the whole turns between echoes with the same fit.
 - `src/phase.rs` — `wrap_phase`, which MCPC-3D-S and branch selection use

@@ -614,7 +614,10 @@ def _temporal_reference(unwrapped_data, unwrapped_echo_1, tes, mag, t, masks, th
     corr = np.corrcoef(unwrapped_echo_1[brain_mask, :], rowvar=False)[t]
     indices = np.where(corr > thr)[0]
     mask = masks[..., t] > 0
-    mean_voxels = np.mean(unwrapped_echo_1[mask][:, indices], axis=-1)
+    alike = unwrapped_echo_1[mask][:, indices]
+    # a frame is 0 where its mask leaves the voxel out
+    mean_voxels = alike.sum(axis=-1) / np.count_nonzero(alike, axis=-1)
+    mean_voxels = mean_voxels.astype(np.float32)
     int_map = np.round((mean_voxels - unwrapped_echo_1[mask, t]) / (2 * np.pi))
     unwrapped_data[mask, 0, t] += 2 * np.pi * int_map.astype(int)
     weights_mat = np.stack([m.dataobj[..., t] for m in mag], axis=-1)[mask].T
@@ -651,6 +654,9 @@ def _temporal_data(n_echoes, mag_dtype, seed=0):
         )
         mag.append(nib.Nifti1Image(data.astype(mag_dtype), np.eye(4)))
     masks = (rng.random((*shape, n_frames)) < 0.7).astype(np.int8)
+    # as unwrapping leaves it, but not in the brain, where frames are compared
+    outside = (masks == 0) & (blob[..., None] < 0.3)
+    unwrapped[np.broadcast_to(outside[..., None, :], unwrapped.shape)] = 0
     return unwrapped, tes, mag, masks
 
 
@@ -679,7 +685,7 @@ def test_temporal_consistency_matches_numpy_reference(
         shortest = mag[0].dataobj
         packed = [pack_mask(create_brain_mask(shortest[..., t], -1)) for t in frames]
         found = FrameGroups(echo_1_f, np.stack(packed, axis=-1), threshold)
-        groups = {t: group for b in found.batches() for t, group in found.sums(b)}
+        groups = {t: mean for b in found.batches() for t, mean in found.averages(b)}
         assert list(groups) == list(frames)
     for t in frames:
         _temporal_reference(expected, echo_1, tes, mag, t, masks, threshold)
@@ -692,33 +698,89 @@ def test_temporal_consistency_matches_numpy_reference(
             t,
             masks[..., t],
             threshold=threshold,
-            group=groups.get(t),
+            average=groups.get(t),
         )
     assert not np.array_equal(expected, _temporal_data(n_echoes, mag_dtype)[0])
     np.testing.assert_array_equal(unwrapped, expected)
 
 
-def test_sum_frame_groups_adds_frames_in_order():
-    from warpkit._core import sum_frame_groups
+def test_average_frame_groups_leaves_out_zeros():
+    from warpkit._core import average_frame_groups
 
     rng = np.random.default_rng(4)
     # more voxels than are added at a time
     data = rng.normal(0.0, 50.0, (40, 30, 7, 9)).astype(np.float32)
+    data[rng.random(data.shape) < 0.4] = 0
     members = rng.random((9, 5)) < 0.6
     members[:, 0], members[:, 1] = True, False
-    sums = sum_frame_groups(data, members)
+    averages = average_frame_groups(data, members)
     for group in range(members.shape[1]):
-        expected = np.zeros(data.shape[:3], dtype=np.float32)
-        for f in np.flatnonzero(members[:, group]):
-            expected += data[..., f]
-        np.testing.assert_array_equal(sums[..., group], expected)
-    assert sum_frame_groups(data, members[:, :0]).shape == (40, 30, 7, 0)
+        expected = _average(data[..., members[:, group]])
+        np.testing.assert_array_equal(averages[..., group], expected)
+    assert np.isnan(averages[..., 1]).all()
+    assert 0 < np.isnan(averages[..., 0]).sum() < 40
+    assert average_frame_groups(data, members[:, :0]).shape == (40, 30, 7, 0)
     with pytest.raises(ValueError, match="must be 4D"):
-        sum_frame_groups(data[..., 0], members)
+        average_frame_groups(data[..., 0], members)
     with pytest.raises(ValueError, match="one row per frame"):
-        sum_frame_groups(data, members[:4])
+        average_frame_groups(data, members[:4])
     with pytest.raises(ValueError, match="at least one voxel and frame"):
-        sum_frame_groups(data[..., :0], members[:0])
+        average_frame_groups(data[..., :0], members[:0])
+
+
+def _average(frames) -> np.ndarray:
+    """Average over the last axis of the values that are not 0, added in order."""
+    total = np.zeros(frames.shape[:3], dtype=np.float32)
+    for f in range(frames.shape[-1]):
+        total += frames[..., f]
+    with np.errstate(invalid="ignore"):
+        average = total / np.count_nonzero(frames, axis=-1)
+    return average.astype(np.float32)
+
+
+def test_masks_that_differ_do_not_shift_a_voxel():
+    """Frames that leave a voxel out have no say in it."""
+    from warpkit._frame_groups import FrameGroups, pack_mask
+    from warpkit.unwrap import check_temporal_consistency_corr
+
+    shape, n_frames = (12, 11, 9), 20
+    tes = np.array([10.0, 20.0])
+    ramp = np.linspace(0.5, 4.5, int(np.prod(shape))).reshape(shape)
+    unwrapped = np.empty((*shape, 2, n_frames), dtype=np.float32, order="F")
+    unwrapped[..., 0, :] = ramp[..., None]
+    unwrapped[..., 1, :] = 2 * ramp[..., None]
+    # one voxel with a phase of more than pi, in the masks of two frames only
+    edge = (11, 5, 5)
+    assert ramp[edge] > np.pi
+    masks = np.ones((*shape, n_frames), dtype=np.int8)
+    masks[(*edge, slice(2, None))] = 0
+    unwrapped[(*edge, slice(None), slice(2, None))] = 0
+    # a third holds it one turn too high
+    masks[(*edge, 2)] = 1
+    unwrapped[(*edge, slice(None), 2)] = ramp[edge] * tes / 10 + 2 * np.pi
+
+    brain = np.ones(shape, dtype=bool)
+    brain[-1] = False
+    echo_1 = np.asfortranarray(unwrapped[..., 0, :])
+    # counting the frames that leave it out would move the ones that agree
+    assert ramp[edge] - echo_1[edge].mean() > np.pi
+    packed = np.stack([pack_mask(brain)] * n_frames, axis=-1)
+    mag = [nib.Nifti1Image(np.ones((*shape, n_frames), np.float32), np.eye(4))] * 2
+    groups = FrameGroups(echo_1, packed)
+    for batch in groups.batches():
+        for t, average in groups.averages(batch):
+            fixed = check_temporal_consistency_corr(
+                unwrapped[..., t],
+                echo_1,
+                tes,
+                mag,
+                t,
+                t,
+                masks[..., t],
+                average=average,
+            )
+            expected = np.stack([ramp, 2 * ramp], axis=-1) * (masks[..., t, None] > 0)
+            assert_allclose(fixed, expected, atol=1e-5)
 
 
 def _many_frames(n_frames):
@@ -783,12 +845,9 @@ def test_frame_groups_do_not_depend_on_the_cpus(n_cpus, n_frames):
         batches = groups.batches()
         assert [t for batch in batches for t in batch] == list(range(n_frames))
         for batch in batches:
-            for t, (total, size) in groups.sums(batch):
-                assert size == np.count_nonzero(alike[:, t])
-                expected = np.zeros(echo_1.shape[:3], dtype=np.float32)
-                for f in np.flatnonzero(alike[:, t]):
-                    expected += echo_1[..., f]
-                np.testing.assert_array_equal(total, expected)
+            for t, average in groups.averages(batch):
+                expected = _average(echo_1[..., alike[:, t]])
+                np.testing.assert_array_equal(average, expected)
 
 
 @pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7, 8, 9, 16, 17, 40, 129, 200])
@@ -887,13 +946,13 @@ def test_temporal_consistency_rejects_bad_arguments():
     mask = np.ones((2, 2, 2), dtype=bool)
     weights = np.ones(frame.shape)
     with pytest.raises(ValueError, match="same spatial shape"):
-        temporal_consistency(frame, total[:1], 4, mask, weights, np.ones(3))
+        temporal_consistency(frame, total[:1], mask, weights, np.ones(3))
     with pytest.raises(ValueError, match="same spatial shape"):
-        temporal_consistency(frame, total, 4, mask[:1], weights, np.ones(3))
+        temporal_consistency(frame, total, mask[:1], weights, np.ones(3))
     with pytest.raises(ValueError, match="one entry per echo"):
-        temporal_consistency(frame, total, 4, mask, weights, np.ones(2))
+        temporal_consistency(frame, total, mask, weights, np.ones(2))
     with pytest.raises(ValueError, match="must be 4D"):
-        temporal_consistency(total, total, 4, mask, weights, np.ones(3))
+        temporal_consistency(total, total, mask, weights, np.ones(3))
 
 
 def test_rank_k_reconstruction_matches_svd():

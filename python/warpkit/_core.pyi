@@ -21,6 +21,7 @@ import numpy
 import numpy.typing
 
 __all__: list[str] = [
+    "average_frame_groups",
     "binary_dilation",
     "binary_erosion",
     "binary_fill_holes",
@@ -41,7 +42,6 @@ __all__: list[str] = [
     "romeo_unwrap_echoes",
     "romeo_voxelquality",
     "set_thread_limit",
-    "sum_frame_groups",
     "temporal_consistency",
     "thread_count",
     "wrap_phase",
@@ -954,28 +954,28 @@ def set_thread_limit(limit: int) -> int:
         The limit this replaces; 0 if there was none.
     """
 
-def sum_frame_groups(
+def average_frame_groups(
     echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     members: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
-    Add up groups of frames in float32, in frame order.
+    Average groups of frames, voxel by voxel.
 
-    Each sum starts from the first frame of its group, and does not depend on the
-    other groups. Groups that are added together share each read of `echo_1`,
-    which takes most of the time.
+    A value of 0 says that the voxel is outside the mask of that frame, and does
+    not count. An average does not depend on the other groups. Groups that are
+    done together share each read of `echo_1`, which takes most of the time.
 
     Parameters
     ----------
     echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-        Frames to add. Pass a Fortran-ordered array to avoid a copy.
+        Frames to average. Pass a Fortran-ordered array to avoid a copy.
     members : array_like of bool, shape (n_frames, n_groups)
         Whether each frame is in each group, as from :func:`correlated_frames`.
 
     Returns
     -------
     numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
-        The sum over each group; 0 for a group without frames.
+        The average over each group; NaN where none of its frames has a value.
 
     Raises
     ------
@@ -985,8 +985,7 @@ def sum_frame_groups(
 
 def temporal_consistency(
     frame: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    group_sum: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    group_size: int,
+    average: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
     weights: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
@@ -1008,11 +1007,10 @@ def temporal_consistency(
     frame : array_like of float32, shape (nx, ny, nz, n_echoes)
         Unwrapped phase of the frame to correct, echoes in ascending echo
         time.
-    group_sum : array_like of float32, shape (nx, ny, nz)
-        Sum of the first echo over the frames like this one, from
-        :func:`sum_frame_groups`.
-    group_size : int
-        Number of frames in the sum. With 0 the first echo is not shifted.
+    average : array_like of float32, shape (nx, ny, nz)
+        Average of the first echo over the frames like this one, from
+        :func:`average_frame_groups`. Where it is NaN the first echo is not
+        shifted.
     mask : array_like of bool, shape (nx, ny, nz)
         Voxels to correct.
     weights : array_like of float64, shape (nx, ny, nz, n_echoes)

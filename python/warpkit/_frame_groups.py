@@ -1,4 +1,4 @@
-"""Find the frames whose unwrapped first echo is alike, and add them up.
+"""Find the frames whose unwrapped first echo is alike, and average them.
 
 The temporal-consistency check compares each frame with the average of the frames
 like it. Every frame is compared with every other, so on a long run most of the
@@ -11,15 +11,15 @@ from collections.abc import Iterator
 import numpy as np
 import numpy.typing as npt
 
-from ._core import correlated_frames, sum_frame_groups
+from ._core import average_frame_groups, correlated_frames
 from .concurrency import run_executor, thread_count
 
 # Frames compared with all others at a time. Rounding depends on which frames
 # share a batch, so this must not depend on the number of CPUs.
 _COMPARED_TOGETHER = 16
 
-# Most frames whose sums are held at a time by each thread: a volume for each
-_SUMMED_TOGETHER = 8
+# Most frames whose averages are held at a time by each thread: a volume for each
+_AVERAGED_TOGETHER = 8
 
 
 class FrameGroups:
@@ -29,7 +29,8 @@ class FrameGroups:
     ----------
     echo_1 : numpy.ndarray
         Unwrapped first echo of every frame, float32, shape ``(x, y, z, frame)``,
-        Fortran-ordered. Must not change while this is in use.
+        Fortran-ordered, 0 outside the mask of a frame. Must not change while this
+        is in use.
     packed_brain_masks : numpy.ndarray
         :func:`pack_mask` of the brain mask of every frame, shape
         ``(bytes, frame)``.
@@ -61,32 +62,32 @@ class FrameGroups:
         run_executor(
             thread_count(), compare, ((s,) for s in starts), n_items=len(starts)
         )
-        # most runs have frames like all others, whose sum is the same
+        # most runs have frames like all others, whose average is the same
         everything = np.ones((n_frames, 1), dtype=np.bool_)
-        self._total = sum_frame_groups(echo_1, everything)[..., 0]
+        self._overall = average_frame_groups(echo_1, everything)[..., 0]
 
     def batches(self) -> list[range]:
-        """Split the frames into batches for :meth:`sums`, some for each CPU."""
+        """Split the frames into batches for :meth:`averages`, some for each CPU."""
         n_frames = len(self._members)
         size = n_frames // (4 * thread_count())
-        size = min(max(size, 1), _SUMMED_TOGETHER)
+        size = min(max(size, 1), _AVERAGED_TOGETHER)
         return [
             range(start, min(start + size, n_frames))
             for start in range(0, n_frames, size)
         ]
 
-    def sums(
-        self, frames: range
-    ) -> Iterator[tuple[int, tuple[npt.NDArray[np.float32], int]]]:
-        """Yield each frame with the sum over the frames like it and their number."""
+    def averages(self, frames: range) -> Iterator[tuple[int, npt.NDArray[np.float32]]]:
+        """Yield each frame with the average over the frames like it.
+
+        A frame counts only where the voxel is in its mask. The average is NaN
+        where that is so for none.
+        """
         members = self._members[:, frames.start : frames.stop]
-        sizes = np.count_nonzero(members, axis=0)
-        partial = np.flatnonzero(sizes < len(members))
-        sums = sum_frame_groups(self._echo_1, members[:, partial])
+        partial = np.flatnonzero(~members.all(axis=0))
+        averages = average_frame_groups(self._echo_1, members[:, partial])
         columns = {int(i): column for column, i in enumerate(partial)}
         for i, t in enumerate(frames):
-            total = sums[..., columns[i]] if i in columns else self._total
-            yield t, (total, int(sizes[i]))
+            yield t, averages[..., columns[i]] if i in columns else self._overall
 
 
 def pack_mask(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.uint8]:
