@@ -781,7 +781,7 @@ def test_command_line_is_the_python_call(tmp_path, monkeypatch, caplog):
     [
         ("", "either transform or steps"),
         ("--step map a.nii", "needs axis="),
-        ("--transform a.nii", "transform_type must be"),
+        ("--transform a.nii", "--transform-type is required"),
     ],
 )
 def test_command_line_errors(arguments, message, monkeypatch, capsys):

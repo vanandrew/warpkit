@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+
+from nibabel.filebasedimages import ImageFileError
 
 from warpkit import __version__
 from warpkit.debug import DEBUG_IMAGES, DebugOptions
@@ -86,6 +89,36 @@ def start_logging(args: argparse.Namespace) -> None:
     """
     setup_logging(verbose=args.verbose)
     logger.debug("arguments: %s", vars(args))
+
+
+@contextmanager
+def usage_errors(
+    parser: argparse.ArgumentParser, reword: Callable[[str], str] = str
+) -> Iterator[None]:
+    """Report errors about the arguments or input files as usage errors.
+
+    Covers every ``ValueError``, and files that are missing, may not be read or are
+    not images. Other exceptions pass through.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser that prints the error and exits with status 2.
+    reword : Callable[[str], str], optional
+        Words the message of a ``ValueError`` for the command line. Messages about
+        files are left as they are.
+    """
+    try:
+        yield
+    except ValueError as error:
+        parser.error(reword(str(error)))
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        PermissionError,
+        ImageFileError,
+    ) as error:
+        parser.error(str(error))
 
 
 def add_phase_in_radians_arg(parser: argparse.ArgumentParser) -> None:

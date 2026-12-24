@@ -30,6 +30,7 @@ from ._cli import (
     add_version_arg,
     name_flags,
     start_logging,
+    usage_errors,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
 from ._outputs import (
@@ -260,7 +261,7 @@ def main() -> None:
     args = parser.parse_args()
     start_logging(args)
 
-    try:
+    with usage_errors(parser, name_flags):
         compute_fieldmap(
             unwrapped=args.unwrapped,
             magnitude=args.magnitude,
@@ -276,5 +277,3 @@ def main() -> None:
             n_cpus=args.n_cpus,
             compress=args.compress,
         )
-    except ValueError as e:
-        parser.error(name_flags(str(e)))

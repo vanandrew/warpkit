@@ -36,6 +36,7 @@ from ._cli import (
     add_version_arg,
     name_frame_flag,
     start_logging,
+    usage_errors,
 )
 from ._warp_io import (
     check_choice,
@@ -216,6 +217,17 @@ def convert_fieldmap(
     return ConvertFieldmapResult(output=out_paths_resolved)
 
 
+def _name_flags(message: str) -> str:
+    """Word an error of :func:`convert_fieldmap` for the command line."""
+    message = message.replace("from_type=", "--from=")
+    message = message.replace("to_type=", "--to=")
+    message = message.replace(
+        "convert_fieldmap converts", "wk-convert-fieldmap converts"
+    )
+    message = message.replace("Use convert_warp", "Use wk-convert-warp")
+    return name_frame_flag(message)
+
+
 def main() -> None:
     """Run the ``wk-convert-fieldmap`` command-line interface.
 
@@ -322,7 +334,7 @@ def main() -> None:
             "required for mm <-> Hz conversion."
         )
 
-    try:
+    with usage_errors(parser, _name_flags):
         convert_fieldmap(
             input=args.input,
             output=args.output,
@@ -336,10 +348,3 @@ def main() -> None:
             frame=args.frame,
             n_cpus=args.n_cpus,
         )
-    except ValueError as e:
-        msg = str(e)
-        msg = msg.replace("from_type=", "--from=")
-        msg = msg.replace("to_type=", "--to=")
-        msg = msg.replace("convert_fieldmap converts", "wk-convert-fieldmap converts")
-        msg = msg.replace("Use convert_warp", "Use wk-convert-warp")
-        parser.error(name_frame_flag(msg))

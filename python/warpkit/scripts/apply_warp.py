@@ -32,7 +32,13 @@ from warpkit.utilities import (
 )
 
 from . import epilog
-from ._cli import add_n_cpus_arg, add_verbose_arg, add_version_arg, start_logging
+from ._cli import (
+    add_n_cpus_arg,
+    add_verbose_arg,
+    add_version_arg,
+    start_logging,
+    usage_errors,
+)
 from ._frame_writer import EncodedFrame, FrameWriter, write_together
 from ._metadata import ensure_image, ensure_images
 from ._transform_chain import (
@@ -258,8 +264,7 @@ def apply_warp(
         given; if a step cannot be used; if the inputs differ in grid or number of
         frames, or there is not one output for each;
         if the input or a transform has an unsupported shape; or if a
-        multi-frame transform is applied to a 3D input or its frame count
-        differs from the input's.
+        multi-frame transform has another number of frames than the input.
     """
     if (transform is None) == (steps is None):
         raise ValueError("give either transform or steps, and not both")
@@ -268,6 +273,8 @@ def apply_warp(
             "transform_type and phase_encoding_axis do not apply to steps, which "
             "each have their own"
         )
+    if transform is not None and transform_type is None:
+        raise ValueError("transform_type is required: 'map' or 'field'")
     if transform is not None and transform_type not in ("map", "field"):
         raise ValueError(
             f"transform_type must be 'map' or 'field'; got {transform_type!r}"
@@ -343,11 +350,6 @@ def apply_warp(
         ]
         n_transform, kind, _ = transforms[0]
 
-        if n_transform > 1 and n_input == 1:
-            raise ValueError(
-                f"got a {n_transform}-frame transform but input is 3D; input "
-                "must be 4D when applying a series of transforms."
-            )
         if n_transform > 1 and n_transform != n_input:
             raise ValueError(
                 f"transform has {n_transform} frame(s) but input has {n_input}; "
@@ -403,6 +405,12 @@ def apply_warp(
     for job in jobs:
         logger.info("Saved %s", job.writer.path)
     return ApplyWarpResult(outputs=tuple(job.writer.path for job in jobs))
+
+
+def _name_flags(message: str) -> str:
+    """Word an error of :func:`apply_warp` for the command line."""
+    message = message.replace("transform_type", "--transform-type")
+    return message.replace("phase_encoding_axis", "--phase-encoding-axis")
 
 
 def main() -> None:
@@ -523,8 +531,7 @@ def main() -> None:
     args = parser.parse_args()
     start_logging(args)
 
-    # Report a ValueError as a usage error, naming the command-line options.
-    try:
+    with usage_errors(parser, _name_flags):
         steps = args.step and [TransformStep.parse(words) for words in args.step]
         apply_warp(
             input=args.input,
@@ -538,8 +545,3 @@ def main() -> None:
             steps=steps,
             n_cpus=args.n_cpus,
         )
-    except ValueError as e:
-        msg = str(e)
-        msg = msg.replace("transform_type=", "--transform-type=")
-        msg = msg.replace("phase_encoding_axis", "--phase-encoding-axis")
-        parser.error(msg)

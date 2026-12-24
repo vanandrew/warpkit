@@ -31,6 +31,7 @@ from ._cli import (
     add_version_arg,
     name_frame_flag,
     start_logging,
+    usage_errors,
 )
 from ._warp_io import (
     check_choice,
@@ -219,7 +220,7 @@ def main() -> None:
     args = parser.parse_args()
     start_logging(args)
 
-    try:
+    with usage_errors(parser, name_frame_flag):
         compute_jacobian(
             input=args.input,
             output=args.output,
@@ -229,5 +230,3 @@ def main() -> None:
             frame=args.frame,
             n_cpus=args.n_cpus,
         )
-    except ValueError as e:
-        parser.error(name_frame_flag(str(e)))

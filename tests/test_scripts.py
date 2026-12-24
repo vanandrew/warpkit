@@ -25,6 +25,7 @@ import pytest
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.compute_jacobian import main as compute_jacobian_main
+from warpkit.scripts.convert_affine import main as convert_affine_main
 from warpkit.scripts.convert_fieldmap import main as convert_fieldmap_main
 from warpkit.scripts.convert_warp import main as convert_warp_main
 from warpkit.scripts.medic import main as medic_main
@@ -972,7 +973,7 @@ def test_apply_warp_3d_input_with_series_transform_errors(argv, capsys, tmp_path
         apply_warp_main()
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "input is 3D" in err
+    assert "transform has 5 frame(s) but input has 1" in err
 
 
 def test_apply_warp_frame_count_mismatch_errors(argv, capsys, tmp_path):
@@ -2967,13 +2968,16 @@ def test_readme_has_an_example_of_each_command():
 
 
 @pytest.mark.parametrize("command", _README_COMMANDS, ids=lambda c: c[0])
-def test_readme_command_has_valid_arguments(argv, monkeypatch, tmp_path, command):
+def test_readme_command_has_valid_arguments(
+    argv, capsys, monkeypatch, tmp_path, command
+):
     """Each example gets past argument parsing, to opening files that are not
-    there. A missing or unknown option would raise SystemExit instead."""
+    there. A missing or unknown option would give another error."""
     monkeypatch.chdir(tmp_path)
     argv(command)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(SystemExit):
         _MAINS[command[0]]()
+    assert "error: No such file" in capsys.readouterr().err.replace("[Errno 2] ", "")
 
 
 # ---------------------------------------------------------------------------
@@ -3055,3 +3059,84 @@ def test_apply_warp_starts_without_scipy_ndimage_and_io():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+# ---------------------------------------------------------------------------
+# input files that cannot be read
+# ---------------------------------------------------------------------------
+
+_ACQUISITION = "--TEs 10 20 --total-readout-time 0.05 --phase-encoding-direction j"
+
+
+@pytest.mark.parametrize("bad", ["svd_filt.nii", "junk.nii"])
+@pytest.mark.parametrize(
+    "main, arguments",
+    [
+        (medic_main, f"--phase BAD ok.nii --magnitude ok.nii ok.nii {_ACQUISITION}"),
+        (unwrap_phase_main, "--phase BAD ok.nii --magnitude ok.nii ok.nii --TEs 10 20"),
+        (
+            compute_fieldmap_main,
+            "--unwrapped BAD ok.nii --magnitude ok.nii ok.nii --masks ok.nii "
+            + _ACQUISITION,
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform BAD --transform-type map "
+            "--phase-encoding-axis j",
+        ),
+        (compute_jacobian_main, "--input BAD --from map --axis j"),
+        (convert_warp_main, "--input BAD --from map --to field --axis j"),
+        (
+            convert_fieldmap_main,
+            "--input BAD --from map --to fieldmap --total-readout-time 0.05 "
+            "--phase-encoding-direction j",
+        ),
+        (
+            convert_affine_main,
+            "--input ok.mat --from-format fsl --to-format ants --source BAD "
+            "--reference ok.nii",
+        ),
+    ],
+)
+def test_unreadable_input_is_a_usage_error(
+    main, arguments, bad, argv, capsys, tmp_path, monkeypatch
+):
+    """A missing file or one that is no image is named, without a traceback."""
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("junk.nii").write_text("not an image")
+    np.savetxt("ok.mat", np.eye(4))
+    if main in (medic_main, unwrap_phase_main, compute_fieldmap_main):
+        output = "--out-prefix out"
+    else:
+        output = f"--output out.{'txt' if main is convert_affine_main else 'nii'}"
+    argv(["wk", *arguments.replace("BAD", bad).split(), *output.split()])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert bad in capsys.readouterr().err
+
+
+def test_missing_sidecar_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    argv(
+        [
+            "wk-medic",
+            "--phase",
+            "ok.nii",
+            "ok.nii",
+            "--magnitude",
+            "ok.nii",
+            "ok.nii",
+            "--metadata",
+            "a.json",
+            "b.json",
+            "--out-prefix",
+            "out",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert "a.json" in capsys.readouterr().err
