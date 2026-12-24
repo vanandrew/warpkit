@@ -958,26 +958,29 @@ def set_thread_limit(limit: int) -> int:
 
 def average_frame_groups(
     echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    masks: typing.Annotated[numpy.typing.ArrayLike, numpy.int8],
     members: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Average groups of frames, voxel by voxel.
 
-    A value of 0 says that the voxel is outside the mask of that frame, and does
-    not count. An average does not depend on the other groups. Groups that are
-    done together share each read of `echo_1`, which takes most of the time.
+    A voxel of a frame counts where its mask is above 0. An average does not depend
+    on the other groups. Groups that are done together share each read of `echo_1`,
+    which takes most of the time.
 
     Parameters
     ----------
     echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
         Frames to average. Pass a Fortran-ordered array to avoid a copy.
+    masks : array_like of int8, shape (nx, ny, nz, n_frames)
+        Mask of each frame. Pass a Fortran-ordered array to avoid a copy.
     members : array_like of bool, shape (n_frames, n_groups)
         Whether each frame is in each group, as from :func:`correlated_frames`.
 
     Returns
     -------
     numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
-        The average over each group; NaN where none of its frames has a value.
+        The average over each group; NaN where none of its frames counts.
 
     Raises
     ------

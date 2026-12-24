@@ -333,6 +333,7 @@ def check_temporal_consistency_corr(
     mask: npt.NDArray[Any],
     threshold: float = 0.98,
     average: npt.NDArray[np.float32] | None = None,
+    masks: npt.NDArray[np.int8] | None = None,
 ) -> npt.NDArray[np.float32]:
     """Make one frame's unwrapping solution temporally consistent.
 
@@ -354,7 +355,7 @@ def check_temporal_consistency_corr(
         Not modified.
     unwrapped_echo_1 : numpy.ndarray
         Unwrapped first-echo phase in radians for all frames, before any
-        correction, shape ``(x, y, z, frame)``, 0 outside the mask of a frame. Used as the reference for the
+        correction, shape ``(x, y, z, frame)``. Used as the reference for the
         correlation and the voxelwise average; not modified. Pass it
         Fortran-ordered (as :func:`numpy.asfortranarray` makes it): any other
         layout is copied.
@@ -375,8 +376,14 @@ def check_temporal_consistency_corr(
         voxelwise average. Not used with ``average``.
     average : numpy.ndarray or None, default None
         Average of ``unwrapped_echo_1`` over the frames that correlate with frame
-        ``t``, shape ``(x, y, z)``, if it is known already. For many frames, get them from :class:`warpkit._frame_groups.FrameGroups`,
-        which is much faster than finding them for one frame at a time.
+        ``t``, shape ``(x, y, z)``, if it is known already. For many frames, get
+        them from :class:`warpkit._frame_groups.FrameGroups`, which is much faster
+        than finding them for one frame at a time.
+    masks : numpy.ndarray or None, default None
+        Mask of every frame, int8, in the shape and layout of
+        ``unwrapped_echo_1``; a frame is averaged in the voxels where its mask is
+        above 0. If None, those where its phase is not 0. Not used with
+        ``average``.
 
     Returns
     -------
@@ -393,7 +400,8 @@ def check_temporal_consistency_corr(
         members = correlated_frames(
             unwrapped_echo_1, t, brain_mask[..., np.newaxis], threshold=threshold
         )
-        average = average_frame_groups(unwrapped_echo_1, members)[..., 0]
+        inside = (unwrapped_echo_1 != 0).astype(np.int8) if masks is None else masks
+        average = average_frame_groups(unwrapped_echo_1, inside, members)[..., 0]
 
     # weights for the regression through the earlier echoes
     weights = _zero_non_finite(_read_echoes(mag, frame_idx))
@@ -586,7 +594,9 @@ class _UnwrappedPhase:
             ``(x, y, z, frame)``. Must not be changed by ``use``.
         """
         with Stage(title, len(self.frames)) as stage:
-            groups = FrameGroups(echo_1, self.brain_masks, self.temporal_threshold)
+            groups = FrameGroups(
+                echo_1, self.masks, self.brain_masks, self.temporal_threshold
+            )
             batches = groups.batches()
 
             def check(batch: range) -> None:

@@ -197,21 +197,23 @@ pub fn correlated_frames<'py>(
 
 /// Average groups of frames, voxel by voxel.
 ///
-/// A value of 0 says that the voxel is outside the mask of that frame, and does
-/// not count. An average does not depend on the other groups. Groups that are
-/// done together share each read of `echo_1`, which takes most of the time.
+/// A voxel of a frame counts where its mask is above 0. An average does not depend
+/// on the other groups. Groups that are done together share each read of `echo_1`,
+/// which takes most of the time.
 ///
 /// Parameters
 /// ----------
 /// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
 ///     Frames to average. Pass a Fortran-ordered array to avoid a copy.
+/// masks : array_like of int8, shape (nx, ny, nz, n_frames)
+///     Mask of each frame. Pass a Fortran-ordered array to avoid a copy.
 /// members : array_like of bool, shape (n_frames, n_groups)
 ///     Whether each frame is in each group, as from :func:`correlated_frames`.
 ///
 /// Returns
 /// -------
 /// numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
-///     The average over each group; NaN where none of its frames has a value.
+///     The average over each group; NaN where none of its frames counts.
 ///
 /// Raises
 /// ------
@@ -221,11 +223,16 @@ pub fn correlated_frames<'py>(
 pub fn average_frame_groups<'py>(
     py: Python<'py>,
     echo_1: &Bound<'py, PyAny>,
+    masks: &Bound<'py, PyAny>,
     members: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
     let echo_1 = as_farray::<f32>(echo_1)?;
+    let masks = as_farray::<i8>(masks)?;
     let members = as_farray::<bool>(members)?;
     require_ndim(echo_1.shape(), 4, "echo_1")?;
+    if masks.shape() != echo_1.shape() {
+        return Err(PyValueError::new_err("masks must have the shape of echo_1"));
+    }
     require_ndim(members.shape(), 2, "members")?;
     if members.shape()[0] != echo_1.shape()[3] {
         return Err(PyValueError::new_err(
@@ -235,8 +242,8 @@ pub fn average_frame_groups<'py>(
     let mut shape = echo_1.shape().to_vec();
     shape[3] = members.shape()[1];
     let n_voxels = shape[..3].iter().product();
-    let (values, groups) = (data(&echo_1)?, data(&members)?);
-    let averages = py.detach(|| fieldmap::average_frame_groups(values, groups, n_voxels))?;
+    let (values, masks, groups) = (data(&echo_1)?, data(&masks)?, data(&members)?);
+    let averages = py.detach(|| fieldmap::average_frame_groups(values, masks, groups, n_voxels))?;
     to_farray(py, averages, &shape)
 }
 

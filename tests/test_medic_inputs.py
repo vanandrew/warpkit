@@ -672,9 +672,9 @@ def test_temporal_threshold_sets_which_frames_are_averaged(test_data, monkeypatc
     thresholds = []
     original = unwrap_module.FrameGroups
 
-    def record(echo_1, masks, threshold):
+    def record(echo_1, masks, brain_masks, threshold):
         thresholds.append(threshold)
-        return original(echo_1, masks, threshold)
+        return original(echo_1, masks, brain_masks, threshold)
 
     monkeypatch.setattr(unwrap_module, "FrameGroups", record)
     unwrap_phases(phase, mag, tes, frames=FRAMES)

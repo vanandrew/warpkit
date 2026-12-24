@@ -451,20 +451,26 @@ pub fn correlated_frames(
 
 /// Average groups of frames, voxel by voxel.
 ///
-/// `echo_1` is `(n_voxels, n_frames)`. A value of 0 says that the voxel is outside
-/// the mask of that frame, and does not count. Entry `f + g * n_frames` of
+/// `echo_1` and `masks` are `(n_voxels, n_frames)`. A voxel of a frame counts where
+/// its mask is above 0. Entry `f + g * n_frames` of
 /// `members` says whether frame `f` is in group `g`. Returns `(n_voxels,
-/// n_groups)`, with NaN where no frame of the group has a value. The values are
+/// n_groups)`, with NaN where no frame of the group counts. The values are
 /// added in float32 in the order of the frames, so an average does not depend on
 /// the other groups, and divided in float64. Groups done together share each read
 /// of `echo_1`.
-pub fn average_frame_groups(echo_1: &[f32], members: &[bool], n_voxels: usize) -> Result<Vec<f32>> {
+pub fn average_frame_groups(
+    echo_1: &[f32],
+    masks: &[i8],
+    members: &[bool],
+    n_voxels: usize,
+) -> Result<Vec<f32>> {
     if n_voxels == 0 || echo_1.is_empty() || echo_1.len() % n_voxels != 0 {
         return Err(Error::Value(
             "echo_1 must have at least one voxel and frame".into(),
         ));
     }
     let n_frames = echo_1.len() / n_voxels;
+    check_volumes(masks.len(), n_voxels, n_frames, "masks")?;
     if members.len() % n_frames != 0 {
         return Err(Error::Value(
             "members must have one row per frame of echo_1".into(),
@@ -478,12 +484,14 @@ pub fn average_frame_groups(echo_1: &[f32], members: &[bool], n_voxels: usize) -
         counts.fill(0);
         for f in 0..n_frames {
             let data = &echo_1[f * n_voxels..][block.clone()];
+            let mask = &masks[f * n_voxels..][block.clone()];
             for g in (0..n_groups).filter(|g| members[f + g * n_frames]) {
                 let sums = &mut averages[g * n_voxels..][block.clone()];
                 let counts = &mut counts[g * SUM_BLOCK..][..block.len()];
-                for ((sum, count), &value) in sums.iter_mut().zip(counts).zip(data) {
-                    *sum += value;
-                    *count += u32::from(value != 0.0);
+                let voxels = data.iter().zip(mask);
+                for ((sum, count), (&value, &mask)) in sums.iter_mut().zip(counts).zip(voxels) {
+                    *sum += if mask > 0 { value } else { 0.0 };
+                    *count += u32::from(mask > 0);
                 }
             }
         }
@@ -638,7 +646,7 @@ mod tests {
         let members = correlated_frames(&echo_1, 0, &[true; 4], 4, -2.0).unwrap();
         assert_eq!(members, [true; 3]);
         let inputs = TemporalFrame {
-            average: &average_frame_groups(&echo_1, &members, 4).unwrap(),
+            average: &average_frame_groups(&echo_1, &[1; 12], &members, 4).unwrap(),
             mask: &[true; 4],
             weights: &[1.0; 8],
             tes: &[1.0, 2.0],
@@ -653,15 +661,18 @@ mod tests {
 
     #[test]
     fn averages_leave_out_frames_without_the_voxel() {
-        // four voxels in three frames: 0 is outside the mask
+        // four voxels in three frames; a phase of 0 counts inside the mask
         let echo_1 = [
-            1.0, 0.0, 0.0, 4.0, 2.0, 5.0, 0.0, 0.0, 6.0, 7.0, 0.0, 0.0f32,
+            1.0, 0.0, 9.0, 4.0, 2.0, 5.0, 0.0, 0.0, 6.0, 7.0, 0.0, 0.0f32,
         ];
+        let masks = [1, 0, 0, 2, 1, 1, 0, 1, 1, 2, 0, 0];
         let members = [true, true, true, false, true, false, false, false, false];
-        let averages = average_frame_groups(&echo_1, &members, 4).unwrap();
+        let averages = average_frame_groups(&echo_1, &masks, &members, 4).unwrap();
         assert_eq!(averages[..2], [3.0, 6.0]);
-        assert_eq!(averages[3..6], [4.0, 2.0, 5.0]);
-        assert!(averages[2].is_nan() && averages[6..].iter().all(|a| a.is_nan()));
+        assert_eq!(averages[3..6], [2.0, 2.0, 5.0]);
+        assert_eq!(averages[7], 0.0);
+        assert!(averages[8..].iter().all(|a| a.is_nan()));
+        assert!(averages[2].is_nan() && averages[6].is_nan());
     }
 
     #[test]

@@ -6,6 +6,7 @@ import pytest
 from nibabel.arrayproxy import ArrayProxy
 from numpy.testing import assert_allclose
 
+import warpkit.unwrap as unwrap_module
 from warpkit import _phase_offset
 from warpkit._core import echo_turns, wrap_phase
 from warpkit._phase_offset import _branch_intercept_step, _select_branch
@@ -614,9 +615,9 @@ def _temporal_reference(unwrapped_data, unwrapped_echo_1, tes, mag, t, masks, th
     corr = np.corrcoef(unwrapped_echo_1[brain_mask, :], rowvar=False)[t]
     indices = np.where(corr > thr)[0]
     mask = masks[..., t] > 0
-    alike = unwrapped_echo_1[mask][:, indices]
-    # a frame is 0 where its mask leaves the voxel out
-    mean_voxels = alike.sum(axis=-1) / np.count_nonzero(alike, axis=-1)
+    inside = masks[mask][:, indices] > 0
+    alike = np.where(inside, unwrapped_echo_1[mask][:, indices], np.float32(0))
+    mean_voxels = alike.sum(axis=-1) / np.count_nonzero(inside, axis=-1)
     mean_voxels = mean_voxels.astype(np.float32)
     int_map = np.round((mean_voxels - unwrapped_echo_1[mask, t]) / (2 * np.pi))
     unwrapped_data[mask, 0, t] += 2 * np.pi * int_map.astype(int)
@@ -678,13 +679,13 @@ def test_temporal_consistency_matches_numpy_reference(
     unwrapped, tes, mag, masks = _temporal_data(n_echoes, mag_dtype)
     expected = unwrapped.copy()
     echo_1 = unwrapped[..., 0, :].copy()
-    echo_1_f = np.asfortranarray(echo_1)
+    echo_1_f, masks_f = np.asfortranarray(echo_1), np.asfortranarray(masks)
     frames = range(unwrapped.shape[-1])
     groups = {}
     if grouped:
         shortest = mag[0].dataobj
         packed = [pack_mask(create_brain_mask(shortest[..., t], -1)) for t in frames]
-        found = FrameGroups(echo_1_f, np.stack(packed, axis=-1), threshold)
+        found = FrameGroups(echo_1_f, masks_f, np.stack(packed, axis=-1), threshold)
         groups = {t: mean for b in found.batches() for t, mean in found.averages(b)}
         assert list(groups) == list(frames)
     for t in frames:
@@ -699,42 +700,48 @@ def test_temporal_consistency_matches_numpy_reference(
             masks[..., t],
             threshold=threshold,
             average=groups.get(t),
+            masks=masks_f,
         )
     assert not np.array_equal(expected, _temporal_data(n_echoes, mag_dtype)[0])
     np.testing.assert_array_equal(unwrapped, expected)
 
 
-def test_average_frame_groups_leaves_out_zeros():
+def test_average_frame_groups_goes_by_the_masks():
     from warpkit._core import average_frame_groups
 
     rng = np.random.default_rng(4)
     # more voxels than are added at a time
     data = rng.normal(0.0, 50.0, (40, 30, 7, 9)).astype(np.float32)
-    data[rng.random(data.shape) < 0.4] = 0
+    masks = rng.choice(np.array([0, 0, 1, 2], dtype=np.int8), size=data.shape)
+    # a phase of 0 counts inside a mask, and no phase does outside it
+    data[rng.random(data.shape) < 0.2] = 0
     members = rng.random((9, 5)) < 0.6
     members[:, 0], members[:, 1] = True, False
-    averages = average_frame_groups(data, members)
+    averages = average_frame_groups(data, masks, members)
     for group in range(members.shape[1]):
-        expected = _average(data[..., members[:, group]])
+        alike = members[:, group]
+        expected = _average(data[..., alike], masks[..., alike])
         np.testing.assert_array_equal(averages[..., group], expected)
     assert np.isnan(averages[..., 1]).all()
-    assert 0 < np.isnan(averages[..., 0]).sum() < 40
-    assert average_frame_groups(data, members[:, :0]).shape == (40, 30, 7, 0)
+    assert 0 < np.isnan(averages[..., 0]).sum() < 60
+    assert average_frame_groups(data, masks, members[:, :0]).shape == (40, 30, 7, 0)
     with pytest.raises(ValueError, match="must be 4D"):
-        average_frame_groups(data[..., 0], members)
+        average_frame_groups(data[..., 0], masks, members)
     with pytest.raises(ValueError, match="one row per frame"):
-        average_frame_groups(data, members[:4])
+        average_frame_groups(data, masks, members[:4])
+    with pytest.raises(ValueError, match="shape of echo_1"):
+        average_frame_groups(data, masks[..., :8], members)
     with pytest.raises(ValueError, match="at least one voxel and frame"):
-        average_frame_groups(data[..., :0], members[:0])
+        average_frame_groups(data[..., :0], masks[..., :0], members[:0])
 
 
-def _average(frames) -> np.ndarray:
-    """Average over the last axis of the values that are not 0, added in order."""
+def _average(frames, masks) -> np.ndarray:
+    """Average over the last axis of the values in the masks, added in order."""
     total = np.zeros(frames.shape[:3], dtype=np.float32)
     for f in range(frames.shape[-1]):
-        total += frames[..., f]
+        total += np.where(masks[..., f] > 0, frames[..., f], np.float32(0))
     with np.errstate(invalid="ignore"):
-        average = total / np.count_nonzero(frames, axis=-1)
+        average = total / np.count_nonzero(masks, axis=-1)
     return average.astype(np.float32)
 
 
@@ -766,7 +773,7 @@ def test_masks_that_differ_do_not_shift_a_voxel():
     assert ramp[edge] - echo_1[edge].mean() > np.pi
     packed = np.stack([pack_mask(brain)] * n_frames, axis=-1)
     mag = [nib.Nifti1Image(np.ones((*shape, n_frames), np.float32), np.eye(4))] * 2
-    groups = FrameGroups(echo_1, packed)
+    groups = FrameGroups(echo_1, np.asfortranarray(masks), packed)
     for batch in groups.batches():
         for t, average in groups.averages(batch):
             fixed = check_temporal_consistency_corr(
@@ -781,6 +788,63 @@ def test_masks_that_differ_do_not_shift_a_voxel():
             )
             expected = np.stack([ramp, 2 * ramp], axis=-1) * (masks[..., t, None] > 0)
             assert_allclose(fixed, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_phase_of_zero_inside_the_mask_counts(grouped):
+    """Frames of 0 and 4 rad average to 2, which moves neither by a turn."""
+    from warpkit._frame_groups import FrameGroups, pack_mask
+    from warpkit.unwrap import check_temporal_consistency_corr
+
+    shape = (12, 11, 9)
+    ramp = np.linspace(0.5, 4.5, int(np.prod(shape)), dtype=np.float32).reshape(shape)
+    echo_1 = np.stack([ramp, ramp], axis=-1).copy(order="F")
+    # outside the brain, where frames are not compared
+    voxel = (0, 5, 4)
+    echo_1[voxel] = 0, 4
+    masks = np.ones(echo_1.shape, dtype=np.int8, order="F")
+    mag_data = np.ones(echo_1.shape, np.float32)
+    mag_data[2:-2, 2:-2, 2:-2] = 100
+    mag = [nib.Nifti1Image(mag_data, np.eye(4))] * 2
+    averages: dict[int, np.ndarray] = {}
+    if grouped:
+        packed = np.stack([pack_mask(mag_data[..., 0] > 1)] * 2, axis=-1)
+        groups = FrameGroups(echo_1, masks, packed)
+        averages = {t: a for b in groups.batches() for t, a in groups.averages(b)}
+        assert averages[0][voxel] == 2
+    for t in range(2):
+        frame = np.stack([echo_1[..., t], 2 * echo_1[..., t]], axis=-1)
+        fixed = check_temporal_consistency_corr(
+            frame,
+            echo_1,
+            [10.0, 20.0],
+            mag,
+            t,
+            t,
+            masks[..., t],
+            average=averages.get(t),
+            masks=masks,
+        )
+        np.testing.assert_array_equal(fixed, frame)
+
+
+def test_whole_turns_between_echoes_are_removed(monkeypatch):
+    """An echo that ``echo_turns`` finds off is shifted inside the mask."""
+    shape = (12, 12, 10, 3)
+    tes = np.array([10.0, 20.0, 30.0], dtype=np.float32)
+    mag = np.zeros(shape, np.float32, order="F")
+    mag[2:-2, 2:-2, 2:-2] = 100
+    phase = np.broadcast_to(0.05 * tes, shape).astype(np.float32, order="F")
+    mask = mag[..., 0] > 0
+
+    def run():
+        return unwrap_module.unwrap_phase(phase.copy("F"), mag, tes, mask, False)[0]
+
+    expected = run()
+    monkeypatch.setattr(unwrap_module, "echo_turns", lambda *_: [0, 0, 2])
+    shift = run() - expected
+    assert not shift[..., :2].any() and not shift[~mask].any()
+    assert_allclose(shift[mask, 2], 4 * np.pi, atol=1e-5)
 
 
 def _many_frames(n_frames):
@@ -839,14 +903,17 @@ def test_frame_groups_do_not_depend_on_the_cpus(n_cpus, n_frames):
     from warpkit.concurrency import cpu_limit
 
     echo_1, masks, alike = _many_frames(n_frames)
+    inside = np.random.default_rng(1).integers(0, 3, echo_1.shape, dtype=np.int8)
+    inside = np.asfortranarray(inside)
     packed = np.stack([pack_mask(masks[..., t]) for t in range(n_frames)], axis=-1)
     with cpu_limit(n_cpus):
-        groups = FrameGroups(echo_1, packed)
+        groups = FrameGroups(echo_1, inside, packed)
         batches = groups.batches()
         assert [t for batch in batches for t in batch] == list(range(n_frames))
         for batch in batches:
             for t, average in groups.averages(batch):
-                expected = _average(echo_1[..., alike[:, t]])
+                like_t = alike[:, t]
+                expected = _average(echo_1[..., like_t], inside[..., like_t])
                 np.testing.assert_array_equal(average, expected)
 
 
