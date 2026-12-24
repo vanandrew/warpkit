@@ -163,7 +163,7 @@ jobs:
           for bin in "$BUNDLE"wk-*; do
             "$bin" --version
           done
-      - name: Smoke test (wk-unwrap-phase end-to-end)
+      - name: Smoke test (wk-unwrap-phase and wk-medic end-to-end)
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
           mkdir -p smoke-out
@@ -172,6 +172,12 @@ jobs:
             --phase tests/data/test_data/*part-phase_bold.nii.gz \
             --metadata tests/data/test_data/*part-mag_bold.json \
             --out-prefix smoke-out/unwrap
+          "$BUNDLE/wk-medic" \
+            --magnitude tests/data/test_data/*part-mag_bold.nii.gz \
+            --phase tests/data/test_data/*part-phase_bold.nii.gz \
+            --metadata tests/data/test_data/*part-mag_bold.json \
+            --compress \
+            --out-prefix smoke-out/medic
           ls smoke-out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -187,7 +193,9 @@ jobs:
     if: github.event.action != 'closed'
     # While the repository variable MACOS_RUNNER is set, this job goes to the
     # self-hosted runner with that label; without it, to GitHub's. Pull requests
-    # from forks always use GitHub's.
+    # from forks go to GitHub's, but a fork can change this file. What keeps them off
+    # the self-hosted runner is the repository setting that requires approval to run
+    # workflows for all external contributors: look at changes to .github/ first.
     runs-on: ${{ !github.event.pull_request.head.repo.fork && vars.MACOS_RUNNER || 'macos-latest' }}
     env:
       # the same versions as in wheels-build
@@ -249,7 +257,7 @@ jobs:
           for bin in "$BUNDLE"wk-*; do
             "$bin" --version
           done
-      - name: Smoke test (wk-unwrap-phase end-to-end)
+      - name: Smoke test (wk-unwrap-phase and wk-medic end-to-end)
         if: steps.filter.outputs.packaging == 'true'
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
@@ -259,6 +267,12 @@ jobs:
             --phase tests/data/test_data/*part-phase_bold.nii.gz \
             --metadata tests/data/test_data/*part-mag_bold.json \
             --out-prefix smoke-out/unwrap
+          "$BUNDLE/wk-medic" \
+            --magnitude tests/data/test_data/*part-mag_bold.nii.gz \
+            --phase tests/data/test_data/*part-phase_bold.nii.gz \
+            --metadata tests/data/test_data/*part-mag_bold.json \
+            --compress \
+            --out-prefix smoke-out/medic
           ls smoke-out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.filter.outputs.packaging == 'true'
