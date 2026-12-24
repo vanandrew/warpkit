@@ -1334,6 +1334,11 @@ def test_a_mask_of_single_voxels_is_unwrapped_through_the_signal_between():
     np.testing.assert_array_equal(found > 0, mask)
     assert not result[~mask].any()
     assert_allclose(result[mask], expected[mask], atol=1e-4)
+    # a voxel on its own has no neighbour to unwrap it against
+    alone = np.zeros(shape, dtype=bool)
+    alone[7, 7, 5] = True
+    result, found = unwrap_phase(wrapped.copy(), mag, tes, alone, automask=False)
+    assert not result.any() and not found.any()
     # signal next to the mask does not make up for none in it
     mag[mask] = 0
     result, found = unwrap_phase(wrapped.copy(), mag, tes, mask, automask=False)
