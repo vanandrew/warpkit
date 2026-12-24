@@ -53,16 +53,17 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
-      - name: Ruff check
-        run: uvx ruff check
-      - name: Ruff format check
-        run: uvx ruff format --check
       - name: Install dev dependencies
         # Pyright reads the extension's types from _core.pyi, so the
         # extension doesn't need to be built here.
         run: uv sync --group dev --no-install-project
+      # Through pre-commit, so that .pre-commit-config.yaml alone sets the versions.
+      - name: Ruff check
+        run: uv run --no-sync pre-commit run ruff-check --all-files --show-diff-on-failure
+      - name: Ruff format check
+        run: uv run --no-sync pre-commit run ruff-format --all-files --show-diff-on-failure
       - name: Pyright
-        run: uvx pyright
+        run: uv run --no-sync pre-commit run pyright --all-files
       - name: Install Rust
         # 1.85 is the crate's declared rust-version; checking against it keeps
         # that floor honest as dependencies move.
@@ -356,7 +357,7 @@ jobs:
   py-publish:
     name: Publish to PyPI
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [wheels-build, macos-build, sdist-build]
+    needs: [lint, wheels-build, macos-build, sdist-build, min-deps]
     runs-on: ubuntu-latest
     environment:
       name: release

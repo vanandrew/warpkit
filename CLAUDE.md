@@ -255,9 +255,9 @@ cargo test
 uv run coverage run && uv run coverage report -m
 
 # lint + types (matches pre-commit; never bypass with --no-verify)
-uvx ruff check
-uvx ruff format
-uvx pyright
+uv run pre-commit run --all-files ruff-check
+uv run pre-commit run --all-files ruff-format
+uv run pre-commit run --all-files pyright
 cargo fmt
 cargo clippy --all-targets -- -D warnings
 
@@ -366,4 +366,6 @@ between the per-frame calls Python dispatches. The lint job also runs
 sdist job also runs `uv run coverage run` then `coverage report -m` — keep
 coverage healthy when adding code (the `[tool.coverage.report]` config in
 `pyproject.toml` omits the test files). PyPI publish and the GHCR Docker
-image only run on a published GitHub release.
+image only run on a published GitHub release, and PyPI publish also waits for
+the lint and `min-deps` jobs. The lint job runs ruff and pyright through
+pre-commit, so `.pre-commit-config.yaml` alone sets their versions.
