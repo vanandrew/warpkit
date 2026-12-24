@@ -276,6 +276,21 @@ def test_every_output_name_is_compared(tmp_path, monkeypatch, ignores_case):
         check_distinct_paths(names)
 
 
+@pytest.mark.parametrize("existing", [("Foo.nii", "bar.nii"), ("Foo.nii",)])
+def test_names_of_existing_files_are_compared_without_writing(tmp_path, existing):
+    """The folder may be read-only although the files in it are not."""
+    for name in existing:
+        (tmp_path / name).touch()
+    tmp_path.chmod(0o555)
+    try:
+        assert not transforms._same_name(tmp_path / "Foo.nii", tmp_path / "bar.nii")
+        assert not transforms._same_name(tmp_path / "bar.nii", tmp_path / "Foo.nii")
+    finally:
+        tmp_path.chmod(0o755)
+    (tmp_path / "link.nii").hardlink_to(tmp_path / "Foo.nii")
+    assert transforms._same_name(tmp_path / "Foo.nii", tmp_path / "link.nii")
+
+
 def test_output_names_in_a_folder_that_does_not_exist(tmp_path):
     folder = tmp_path / "new"
     check_distinct_paths([folder / "Foo.nii", folder / "foo.nii"])

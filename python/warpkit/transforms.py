@@ -257,6 +257,10 @@ def _same_name(a: Path, b: Path) -> bool:
     """Whether two paths in one folder lead to the same file, which need not exist."""
     if a.name == b.name:
         return True
+    # a file answers to all of its names, and needs no writing to the folder
+    identities = _file_identity(a), _file_identity(b)
+    if identities != (None, None):
+        return identities[0] == identities[1]
     if not a.parent.is_dir():
         return False
     with tempfile.TemporaryDirectory(prefix=".tmp-", dir=a.parent) as folder:
