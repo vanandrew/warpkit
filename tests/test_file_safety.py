@@ -3,16 +3,20 @@
 import gzip
 import os
 import resource
+import shutil
 import stat
 import sys
 import zlib
+from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit._dataobj import FrameReader, _check_gzip
 from warpkit.debug import DebugOptions, DebugWriter
 from warpkit.scripts._frame_writer import _create_temporary
+from warpkit.scripts._metadata import ensure_image
 from warpkit.scripts._outputs import save_series
 from warpkit.scripts._warp_io import write_output
 from warpkit.scripts.apply_warp import apply_warp
@@ -424,3 +428,50 @@ def test_format_is_not_ignored_with_steps(tmp_path, monkeypatch, capsys):
         *("--step", "map", path, "axis=j", "--output", tmp_path / "out.nii"),
     )
     assert "--format do not apply to steps" in " ".join(capsys.readouterr().err.split())
+
+
+def _afni(folder, damage=False):
+    """Copy nibabel's AFNI series, whose data file is gzipped."""
+    source = Path(nib.__file__).parent / "tests" / "data" / "example4d+orig.HEAD"
+    shutil.copy(source, folder)
+    data = bytearray(source.with_suffix(".BRIK.gz").read_bytes())
+    data[-8] ^= damage  # the checksum
+    (folder / "example4d+orig.BRIK.gz").write_bytes(data)
+    return folder / source.name
+
+
+@pytest.mark.parametrize("check", [_check_gzip, FrameReader])
+def test_a_wrong_checksum_in_an_afni_file_is_an_error(tmp_path, check):
+    check(ensure_image(_afni(tmp_path)).dataobj)
+    with pytest.raises(gzip.BadGzipFile, match="is damaged"):
+        check(ensure_image(_afni(tmp_path, damage=True)).dataobj)
+
+
+def test_series_keep_the_units_of_their_format(tmp_path):
+    mgh = nib.MGHImage.from_image(_still((4, 4, 4, 3)))
+    mgh.header.set_zooms((2, 2, 2, 1500))
+    mgh.to_filename(tmp_path / "a.mgz")
+    for path, units, time in (
+        (tmp_path / "a.mgz", ("mm", "msec"), 1500),
+        (_afni(tmp_path), ("mm", "sec"), 3),
+    ):
+        header = ensure_image(path).header
+        assert header.get_xyzt_units() == units
+        assert np.asarray(header.get_zooms())[3] == time
+
+
+@pytest.mark.parametrize("name", ["folder", "folder/", "new/", ""])
+def test_the_name_of_a_folder_is_refused(tmp_path, monkeypatch, name):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "folder").mkdir()
+    img = _still((5, 5, 5))
+    with pytest.raises(ValueError, match="it is a folder"):
+        write_output([img], [name], "map")
+    with pytest.raises(ValueError, match="it is a folder"):
+        apply_warp(
+            input=img,
+            transform=[_still((5, 5, 5, 3))],
+            transform_type="field",
+            output=name,
+        )
+    assert [p.name for p in tmp_path.iterdir()] == ["folder"]

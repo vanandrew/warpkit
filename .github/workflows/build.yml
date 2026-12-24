@@ -491,10 +491,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
-          # a semver tag would add latest by itself, also for a prerelease
+          # latest is only for releases that are not prereleases
           flavor: latest=false
+          # the git tag as it is: v2.2.0rc1 is a Python version, but not a semver one
           tags: |
-            type=semver,pattern={{raw}}
+            type=ref,event=tag
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
       - name: Login to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0

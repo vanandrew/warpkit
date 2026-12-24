@@ -202,6 +202,39 @@ def test_read_git_state_looks_past_a_nearer_non_version_tag(repo):
 
 
 @needs_git
+@pytest.mark.parametrize("annotated", ["v2.2.0rc1", "v2.2.0", None])
+def test_the_highest_version_of_a_commit_is_taken(repo, annotated):
+    """git describe names an annotated tag rather than a lightweight one."""
+    for tag in ("v2.2.0", "v2.2.0rc1", "vnext"):
+        git(repo, "tag", *(["-a", "-m", tag] if tag == annotated else []), tag)
+    assert mgv.compute_version(repo) == "2.2.0"
+    (repo / "a.txt").write_text("a")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "two")
+    state = mgv.read_git_state(repo, "v")
+    assert (state.tag, state.distance) == ("2.2.0", 1)
+
+
+def test_versions_are_in_the_order_of_pep_440():
+    versions = [
+        "2.1.dev1",
+        "2.1a1.dev2",
+        "2.1a1",
+        "2.1a2",
+        "2.1b1",
+        "2.1rc1",
+        "2.1rc10",
+        "2.1.0",
+        "2.1.post1.dev1",
+        "2.1.post1",
+        "2.1.1.dev3",
+        "2.1.1",
+        "2.10",
+    ]
+    assert sorted(reversed(versions), key=mgv._version_key) == versions
+
+
+@needs_git
 def test_compute_version_override(repo, monkeypatch):
     monkeypatch.setenv(mgv.OVERRIDE_ENV, "9.9.9")
     assert mgv.compute_version(repo) == "9.9.9"

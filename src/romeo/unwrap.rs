@@ -54,7 +54,7 @@ fn global_shift(values: impl Iterator<Item = f32>) -> f32 {
 
 /// [`correct_global`] for each region on its own. The voxels in `others` belong to
 /// one region each, and the rest of the `visited` ones to the first. Voxels in no
-/// region are shifted with the first.
+/// region, which are still wrapped, are shifted with the first but do not count.
 fn correct_regions(wrapped: &mut [f32], visited: &[u8], others: &[Vec<u32>]) {
     let mut shifts = vec![f32::NAN; wrapped.len()];
     for region in others {
@@ -115,12 +115,7 @@ pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Resu
     }
     .run(opts.maxseeds);
 
-    if !opts.correct_global {
-        return Ok(());
-    }
-    if others.is_empty() {
-        correct_global(wrapped, opts.mask);
-    } else {
+    if opts.correct_global {
         correct_regions(wrapped, &visited, &others);
     }
     Ok(())

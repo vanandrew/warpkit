@@ -14,6 +14,7 @@ from warpkit.unwrap import (
     compute_field_maps,
     svd_filtering,
     unwrap_and_compute_field_maps,
+    unwrap_phase,
     unwrap_phases,
 )
 from warpkit.utilities import rescale_phase
@@ -1456,3 +1457,63 @@ def test_parts_of_a_mask_that_share_no_face_are_unwrapped_together(start):
     slopes = np.diff(result, axis=-1)[..., 0] * 1000 / (2 * np.pi * (tes[1] - tes[0]))
     error = (slopes - field)[mask]
     assert np.ptp(error) < 1  # the same number of turns everywhere
+
+
+def _object_on_zeros(inside, amplitudes, hz, tes, start, rng):
+    """Phase and magnitude of an object with noise, and zeros around it."""
+    phase, mag = [], []
+    for te, amplitude in zip(tes, amplitudes, strict=True):
+        noise = rng.normal(size=(2, *inside.shape)) * 20
+        signal = amplitude * np.exp(1j * (2 * np.pi * hz * te / 1000 + start))
+        signal = (signal + noise[0] + 1j * noise[1]) * inside
+        phase.append(np.angle(signal))
+        mag.append(np.abs(signal))
+    return (np.stack(x, axis=-1).astype(np.float32) for x in (phase, mag))
+
+
+def _median_field(unwrapped, tes, where):
+    turns = (unwrapped[..., 1] - unwrapped[..., 0])[where] / (2 * np.pi)
+    return np.median(turns) * 1000 / (tes[1] - tes[0])
+
+
+@pytest.mark.parametrize("blank", ["both", "phase", "phase at -pi"])
+@pytest.mark.parametrize("field", [-16.0, 8.0, 16.0])
+def test_the_automask_is_not_the_background_of_a_stripped_image(field, blank):
+    """The object has a rim of noise, as brains do.
+
+    The constant phase around it is of perfect quality, and has more voxels.
+    """
+    tes = np.array([14.2, 38.93, 63.66], np.float32)
+    grid = np.indices((44, 44, 44)) - 21.5
+    radius = np.sqrt((grid**2).sum(axis=0))
+    core, inside = radius < 13, radius < 16
+    hz = field + 0.3 * grid[0] + 2 * np.sin(grid[1] / 6)
+    amplitudes = [np.where(core, 1000 * np.exp(-te / 40), 0) for te in tes]
+    rng = np.random.default_rng(3)
+    phase, mag = _object_on_zeros(inside, amplitudes, hz, tes, 1, rng)
+    if blank != "both":
+        mag[~inside] = np.abs(rng.normal(size=(np.count_nonzero(~inside), 3))) * 20
+    if blank == "phase at -pi":
+        phase[~inside] = -np.pi
+    everywhere = np.ones(inside.shape, bool)
+    unwrapped, mask = unwrap_phase(phase, mag, tes, everywhere)
+    assert (mask[core] > 0).all()
+    assert np.mean(mask[~inside] > 0) < 0.2
+    expected = np.median(hz[core])
+    assert_allclose(_median_field(unwrapped, tes, core), expected, atol=0.2)
+
+
+def test_a_mask_that_reaches_into_zeros_gives_the_same_field():
+    """A field near the largest that can be told from one a turn away."""
+    tes = np.array([14.2, 38.93, 63.66], np.float32)
+    grid = np.indices((40, 40, 40)) - 19.5
+    inside = np.sqrt((grid**2).sum(axis=0)) < 10
+    hz = 18 + 0.5 * grid[0] + 2 * np.sin(grid[1] / 4)
+    amplitudes = 1000 * np.exp(-tes / 40)
+    everywhere = np.ones(inside.shape, bool)
+    for seed in range(8):
+        rng = np.random.default_rng(seed)
+        phase, mag = _object_on_zeros(inside, amplitudes, hz, tes, seed, rng)
+        unwrapped, _ = unwrap_phase(phase, mag, tes, everywhere, automask=False)
+        expected = np.median(hz[inside])
+        assert_allclose(_median_field(unwrapped, tes, inside), expected, atol=0.2)

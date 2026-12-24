@@ -422,3 +422,18 @@ def test_the_first_seed_is_inside_the_mask():
             phase, [14.0, 38.0], "romeo", mag, mask, correct_global=False, maxseeds=1
         )
         np.testing.assert_array_equal(unwrapped[~mask][:, 0], phase[~mask][:, 0])
+
+
+@pytest.mark.parametrize("turns", [-0.3, 0.24, 0.4])
+def test_voxels_without_signal_do_not_vote_on_the_global_turns(turns):
+    """They stay wrapped, and a background of them can outnumber the object."""
+    from warpkit._core import romeo_unwrap3d, wrap_phase
+
+    ramp = 2 * np.pi * (turns + 0.08 * (np.arange(20) - 9.5))
+    inside = np.zeros((20, 20, 20), bool)
+    inside[4:16, 4:16, 4:16] = True
+    truth = np.where(inside, ramp[:, None, None], 0).astype(np.float32)
+    mag = np.where(inside, 1000, 0).astype(np.float32)
+    for mask in (None, inside):
+        unwrapped = romeo_unwrap3d(wrap_phase(truth), "romeo", mag, mask)
+        np.testing.assert_allclose(unwrapped[inside], truth[inside], atol=1e-4)

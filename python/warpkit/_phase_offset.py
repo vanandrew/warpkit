@@ -193,7 +193,10 @@ def _evaluate_branch(
         )
     # what the offset of this branch adds to the first echo, less whole turns
     shift = float(np.remainder(n_wraps * te0 / (te1 - te0), 1)) * 2 * np.pi
-    unwrapped0 = romeo_correct_global(first_echo + np.float32(shift), mask)
+    # voxels without signal were not unwrapped, so they say nothing about the turns
+    unwrapped0 = romeo_correct_global(
+        first_echo + np.float32(shift), mask & (mag0 != 0)
+    )
     unwrapped_phases = romeo_unwrap_echoes(
         np.stack([unwrapped0, phase1 - offset], axis=-1),
         np.array([te0, te1], dtype=np.float32),

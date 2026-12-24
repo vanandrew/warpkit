@@ -261,11 +261,10 @@ impl<'a> Convergence<'a> {
         }
     }
 
-    /// Whether to take another step. A NaN mean ends the inversion.
+    /// Whether to take another step.
     fn begin_step(&mut self) -> bool {
-        let continuing = self.iteration < self.iterations
-            && self.max_error > Self::MAX_ERROR_TOLERANCE
-            && !self.mean_error.is_nan();
+        let continuing =
+            self.iteration < self.iterations && self.max_error > Self::MAX_ERROR_TOLERANCE;
         if continuing {
             if let Some(log) = self.log {
                 log(&format!(
@@ -367,7 +366,10 @@ pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inv
                             norm += squared;
                         }
                         let norm = f64::sqrt(norm);
-                        local_sum += norm;
+                        // a NaN in the field is not an error that more steps reduce
+                        if !norm.is_nan() {
+                            local_sum += norm;
+                        }
                         if local_max < norm {
                             local_max = norm;
                         }

@@ -54,7 +54,7 @@ from ._inputs import (
     _decompressed_inputs,
     _mask_series,
     _same_affine,
-    _warn_small_echo_times,
+    _warn_unlikely_echo_times,
 )
 from ._masks import (
     _binary_dilation,
@@ -176,6 +176,9 @@ def _unwrap_frame(
         )
 
         vq_mask = vq > _otsu_threshold(vq)
+        # a background that was set to a constant is of perfect quality
+        vq_mask &= mag_data[..., echo_idx] > 0
+        vq_mask &= ~_is_constant(phase_data[..., echo_idx])
         strel = generate_binary_structure(3, 2)
         vq_mask = fill_holes(vq_mask, strel)
         # get largest connected component
@@ -263,6 +266,17 @@ def _unwrap_frame(
     unwrapped[~mask_data] = 0
 
     return unwrapped, final_mask, within_mask(_finish_brain_mask(brain_mask_base, -1))
+
+
+def _is_constant(volume: npt.NDArray[Any]) -> npt.NDArray[np.bool_]:
+    """Return where a volume has the same value as in all voxels that share a face."""
+    constant = np.ones(volume.shape, dtype=np.bool_, order="F")
+    for axis in range(volume.ndim):
+        v, c = np.moveaxis(volume, axis, 0), np.moveaxis(constant, axis, 0)
+        same = v[1:] == v[:-1]
+        c[1:] &= same
+        c[:-1] &= same
+    return constant
 
 
 def _join_pieces(
@@ -693,7 +707,7 @@ def _unwrap_frames(
         frames,
         temporal_threshold,
     )
-    _warn_small_echo_times(tes)
+    _warn_unlikely_echo_times(tes)
 
     # convert tes to np array
     tes = np.array(tes)
@@ -1063,7 +1077,7 @@ def compute_field_maps(
         ``border_filt`` or ``svd_filt`` is not a whole number or less than 1, or if
         ``border_fwhm`` is negative.
     """
-    _warn_small_echo_times(tes)
+    _warn_unlikely_echo_times(tes)
     return _fit_unwrapped(
         unwrapped,
         masks,
