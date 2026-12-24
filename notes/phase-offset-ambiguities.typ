@@ -360,7 +360,7 @@ enough to it for ROMEO to choose wrongly on some frames:
 `ds006131/sub-<id>/ses-1/func/` \
 `sub-<id>_ses-1_task-bao_dir-AP_run-01_echo-{1..5}_part-{mag,phase}_bold.nii.gz` \
 #v(0.35em)
-MEDIC changes ROMEO's choice on 19 of 243 frames for sub-20828 and on 158 of 243 for
+MEDIC changes ROMEO's choice on 19 of 243 frames for sub-20828 and on 156 of 243 for
 sub-24630.
 ]
 
@@ -676,6 +676,14 @@ intercept than a mismatch of one. The cutoff is therefore half of $abs(W(2 pi k)
 of the largest intercept observed, whichever is smaller. With the first alone, the cutoff
 would be $1.34$ rad and the mismatched candidate in @tab:frame would be kept.
 
+If $k < 1 slash 2$, all three candidates can satisfy @eq:window and match. The largest
+intercept observed is then only rounding error, below $10^(-6)$ rad, and half of it would
+discard candidates at random, possibly the correct one. The cutoff is therefore never
+less than $epsilon = 10^(-3)$ rad, so that all three are kept and the smallest field
+decides. If $abs(W(2 pi k))$ is itself that small, half of it is used instead of
+$epsilon$, so that a mismatch of one is still discarded. In the reference data the cutoff
+is $0.47$ rad, and $epsilon$ plays no part.
+
 If $k$ is a whole number, then $W(2 pi k (N - M)) = 0$ for every $N$ and $M$, and the
 intercept carries no information. By @eq:offn the offset is then the same for every $N$ as
 well, so the choice has no effect on the output. An implementation can test for this case
@@ -697,7 +705,7 @@ $Omega_"c" subset.eq Omega$ for the medians.
 *Output.* The phase offset $hat(theta)$.
 
 *Constants.* $#dte = "TE"_1 - "TE"_0$, $quad k = "TE"_0 slash #dte$, $quad
-delta = abs(W(2 pi k))$.
+delta = abs(W(2 pi k))$, $quad epsilon = 10^(-3)$ rad.
 
 #v(0.5em)
 *1. Unwrap the phase difference.*
@@ -728,7 +736,9 @@ $c_N$ can be nonzero. The two can differ when $hat(f)_N$ does not satisfy @eq:wi
 $
   sigma = min(max_N c_N, delta),
   quad quad
-  cal(C) = {N : c_N < sigma slash 2}.
+  tau = max(sigma / 2, min(epsilon, delta / 2)),
+  quad quad
+  cal(C) = {N : c_N < tau}.
 $
 If $delta$ is zero, return $hat(theta)_0$. In that case $k$ is a whole number, so by
 @eq:offn the offset does not depend on $N$. Test for this within a tolerance, since
@@ -748,14 +758,15 @@ $
 *5. Return* $hat(theta)_(hat(N))$.
 ]
 
-Three details are easy to get wrong when implementing this. First, the two medians are
+Four details are easy to get wrong when implementing this. First, the two medians are
 different on purpose. Step 2 uses a plain median because it estimates a single global
 constant. Step 4 uses a median weighted by $m_1^2$ because it summarises a skewed
 distribution, as described in @sec:medic. Second, $sigma$ in step 3 is the smaller of
 $delta$, the intercept left by a mismatch of one candidate, and the largest intercept
 observed. Using $delta$ alone is not enough. In the reference data $delta slash 2$ is
 $1.34$ rad, and the mismatched choice in @tab:frame has an intercept of only $0.93$ rad,
-so it would survive. Third,
+so it would survive. Third, $tau$ must not fall to the size of rounding errors, which
+$sigma$ does when every candidate fits. Fourth,
 the cases in step 4 must be checked in order. An empty $cal(C)$ returns $0$ without
 consulting @eq:half, a single survivor is taken whatever its field, and only a tie is
 decided by @eq:half.

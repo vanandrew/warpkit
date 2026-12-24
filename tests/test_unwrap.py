@@ -9,7 +9,7 @@ from numpy.testing import assert_allclose
 import warpkit.unwrap as unwrap_module
 from warpkit import _phase_offset
 from warpkit._core import echo_turns, wrap_phase
-from warpkit._phase_offset import _branch_intercept_step, _select_branch
+from warpkit._phase_offset import _branch_intercept_step, _mcpc_3d_s, _select_branch
 from warpkit.unwrap import (
     compute_field_maps,
     svd_filtering,
@@ -379,14 +379,64 @@ def test_branch_selector_noop_when_all_candidates_tie(monkeypatch):
     assert best == 0
 
 
-def test_branch_selector_noop_when_every_candidate_fits_perfectly(monkeypatch):
-    """All intercepts are exactly 0, so every candidate is through-origin. The
-    observed scale collapses to 0, leaving no wrong-branch magnitude to calibrate
-    a cutoff against, so the selector bails before the consistency test runs at
-    all -- the field prior never gets to break this tie."""
-    _patch_scores(monkeypatch, {-1: 0.0, 0: 0.0, 1: 0.0})
-    best, _ = _sel()
-    assert best == 0
+@pytest.mark.parametrize(
+    "scores",
+    [
+        {-1: 0.0, 0: 0.0, 1: 0.0},
+        {-1: 0.0, 0: 5.96e-09, 1: 0.0},
+        {-1: 5.96e-09, 0: 0.0, 1: 0.0},
+        {-1: 7.7e-08, 0: 6.2e-07, 1: 0.0},
+    ],
+)
+@pytest.mark.parametrize("smallest", [-1, 0, 1])
+def test_rounding_does_not_choose_between_branches_that_all_fit(
+    monkeypatch, scores, smallest
+):
+    """Intercepts of 0 up to rounding rank nothing: the smallest field wins."""
+    fields = {n: 5.0 + 50 * (n - smallest) for n in (-1, 0, 1)}
+    _patch_scores(monkeypatch, scores, fields=fields)
+    best, _ = _sel(te0=8.0, te1=28.0)
+    assert best == smallest
+
+
+def test_a_small_intercept_of_a_wrong_branch_is_not_taken_for_rounding(monkeypatch):
+    """Near an integer te0/dTE, a wrong branch leaves little."""
+    te0, te1 = 20.0, 39.999
+    step = _branch_intercept_step(te0, te1)
+    assert 1e-4 < step < 1e-3
+    _patch_scores(
+        monkeypatch, {-1: step, 0: step, 1: 1e-7}, fields={-1: 1.0, 0: 1.0, 1: 40.0}
+    )
+    best, _ = _sel(te0=te0, te1=te1)
+    assert best == 1
+
+
+@pytest.mark.parametrize("tes", [(8.0, 28.0), (12.0, 42.0)])
+def test_field_is_right_with_a_first_echo_below_half_the_spacing(tes):
+    """All three branches fit there, and no frame must land on a wrong one."""
+    rng = np.random.default_rng(3)
+    grid = np.indices((16, 16, 16)) - 7.5
+    ball = (grid**2).sum(axis=0) < 7**2
+    te0, te1 = (np.float32(te) for te in tes)
+    # below this, all three fit
+    limit = 500 / tes[0] - 1000 / (tes[1] - tes[0])
+    for middle in np.linspace(-0.9 * limit, 0.9 * limit, 72):
+        field = middle + np.tensordot(rng.uniform(-0.1, 0.1, 3), grid, axes=1)
+        offset = rng.uniform(-3, 3) + np.sin(grid[1] / 9)
+        noise = rng.normal(0, 0.01, (2, 2, *ball.shape))
+        echoes = [
+            ball * np.exp(-te / 45 + 1j * (offset + 2 * np.pi * field * te / 1000))
+            + real
+            + 1j * imaginary
+            for te, (real, imaginary) in zip(tes, noise, strict=True)
+        ]
+        mag0, mag1 = (np.abs(echo).astype(np.float32) for echo in echoes)
+        phase0, phase1 = (np.angle(echo).astype(np.float32) for echo in echoes)
+        _, _, pair = _mcpc_3d_s(
+            mag0, mag1, phase0, phase1, te0, te1, ball, voxel_mask=ball
+        )
+        found = 1000 * (pair[..., 1] - pair[..., 0]) / (2 * np.pi * (te1 - te0))
+        assert abs(np.median((found - field)[ball])) < 1
 
 
 def test_branch_selector_noop_when_nothing_fits(monkeypatch):
