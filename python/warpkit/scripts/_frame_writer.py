@@ -29,6 +29,7 @@ from typing import IO, Any
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
+from isal import isal_zlib
 from nibabel.openers import ImageOpener
 
 from warpkit._dataobj import _data_dtype
@@ -68,7 +69,10 @@ class _GzipFile:
     def compress(data: bytes) -> EncodedFrame:
         """Compress a piece. Any thread may call this."""
         level = ImageOpener.default_compresslevel
-        compressor = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+        # ISA-L takes about a third of the time of zlib for files as small, but
+        # has no levels like zlib's higher ones
+        library = isal_zlib if level == 1 else zlib
+        compressor = library.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
         compressed = compressor.compress(data) + compressor.flush(zlib.Z_SYNC_FLUSH)
         return EncodedFrame(compressed, zlib.crc32(data))
 

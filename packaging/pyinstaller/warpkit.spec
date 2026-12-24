@@ -17,11 +17,12 @@ SCRIPTS = [
     "wk-compute-jacobian",
 ]
 
-# nibabel + indexed_gzip rely on string-based imports that PyInstaller's static
-# analysis misses; everything else (numpy/scipy) has a hook
-# shipped with PyInstaller.
+# nibabel + indexed_gzip rely on string-based imports, and isal imports from
+# compiled code, which PyInstaller's static analysis misses; everything else
+# (numpy/scipy) has a hook shipped with PyInstaller.
 HIDDEN_IMPORTS = [
     "indexed_gzip",
+    "isal.igzip_lib",
     "nibabel.streamlines",
     "nibabel.nifti1",
     "nibabel.nifti2",

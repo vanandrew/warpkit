@@ -12,6 +12,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 from nibabel.nifti1 import Nifti1Extension
+from nibabel.openers import ImageOpener
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit.scripts import apply_warp as apply_warp_module
@@ -81,9 +82,11 @@ def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_p
     assert written.header == expected.header
 
 
+@pytest.mark.parametrize("level", [1, 6])
 @pytest.mark.parametrize("shape", [(5, 4, 3), (5, 4, 3, 1), (40, 30, 20, 7)])
-def test_gzipped_file_is_one_valid_stream(shape, tmp_path):
+def test_gzipped_file_is_one_valid_stream(shape, level, tmp_path, monkeypatch):
     """Frames compressed on other threads, in any order, are written in order."""
+    monkeypatch.setattr(ImageOpener, "default_compresslevel", level)
     data = np.random.default_rng(0).normal(size=shape).astype(np.float32)
     data[2:4] = 0
     header = nib.Nifti1Image(data, AFFINE).header
