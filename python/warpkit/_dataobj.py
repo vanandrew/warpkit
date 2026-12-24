@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import gzip
 import os
-from collections.abc import Iterable
+import zlib
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from types import EllipsisType, SimpleNamespace
@@ -75,8 +77,36 @@ def _read_slice(
     -------
     numpy.ndarray
         The values, scaled as the header says, in the image's own dtype.
+
+    Raises
+    ------
+    ValueError
+        If the file is cut short.
     """
-    return dataobj[index]
+    try:
+        return dataobj[index]
+    except (ValueError, OSError) as error:
+        # For a file that is cut short, nibabel raises a ValueError that does not
+        # name it, or an OSError. Those of the operating system have a number.
+        path = _source_file(dataobj)
+        if path is None or getattr(error, "errno", None) is not None:
+            raise
+        raise ValueError(f"cannot read {path}: {error}") from error
+
+
+@contextmanager
+def _naming_damaged_gzip(path: os.PathLike[str] | str) -> Iterator[None]:
+    """Name the gzipped file ``path`` in the error if it is cut short or damaged.
+
+    Raises
+    ------
+    gzip.BadGzipFile
+        In place of the errors of ``gzip`` and ``zlib``, which do not name it.
+    """
+    try:
+        yield
+    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+        raise gzip.BadGzipFile(f"{path} is damaged or cut short ({error})") from error
 
 
 def _require_real(*images: nib.Nifti1Image | SimpleNamespace) -> None:
@@ -177,13 +207,13 @@ class FrameReader:
 
         Raises
         ------
-        EOFError or OSError
+        gzip.BadGzipFile
             If a gzipped file is cut short or damaged. Its checksum is compared
             when the last frame is read.
         """
         if self._source is None:
             return self._frame(self._dataobj, i)
-        with self._lock:
+        with self._lock, _naming_damaged_gzip(self._source[0]):
             if i in self._passed:
                 return self._passed.pop(i)
             if self._file is None:

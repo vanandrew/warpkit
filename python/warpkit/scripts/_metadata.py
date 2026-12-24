@@ -150,14 +150,21 @@ def load_acquisition_from_metadata(
     Raises
     ------
     ValueError
-        If any sidecar lacks ``EchoTime``, or if ``require_trt_pe`` is True
-        and the first sidecar lacks ``TotalReadoutTime`` or
-        ``PhaseEncodingDirection`` or has an invalid value for either.
+        If any sidecar is not a JSON object or lacks ``EchoTime``, or if
+        ``require_trt_pe`` is True and the first sidecar lacks
+        ``TotalReadoutTime`` or ``PhaseEncodingDirection`` or has an invalid value
+        for either.
     """
     metadatas: list[dict[str, Any]] = []
     for j in metadata_paths:
-        with open(j) as f:
-            metadatas.append(json.load(f))
+        try:
+            with open(j) as f:
+                metadata: Any = json.load(f)
+        except ValueError as e:
+            raise ValueError(f"metadata sidecar is not valid JSON: {e} ({j}).") from e
+        if not isinstance(metadata, dict):
+            raise ValueError(f"metadata sidecar is not a JSON object ({j}).")
+        metadatas.append(metadata)  # pyright: ignore[reportUnknownArgumentType]
     tes_ms = [
         _seconds(m, "EchoTime", path) * 1000
         for m, path in zip(metadatas, metadata_paths, strict=True)

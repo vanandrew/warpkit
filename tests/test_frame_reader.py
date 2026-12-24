@@ -2,6 +2,7 @@
 
 import gzip
 from concurrent.futures import ThreadPoolExecutor
+from gzip import BadGzipFile
 
 import nibabel as nib
 import numpy as np
@@ -94,7 +95,7 @@ def test_damaged_end_is_an_error(fault, tmp_path):
     reader = FrameReader(img.dataobj)
     for i in range(N_FRAMES - 1):
         reader.read(i)
-    with pytest.raises((EOFError, OSError)):
+    with pytest.raises(BadGzipFile, match=r"a\.nii\.gz is damaged"):
         reader.read(N_FRAMES - 1)
 
 
@@ -116,11 +117,24 @@ def test_loaded_image():
     assert_array_equal(reader.read(3), data[..., 3])
 
 
+def test_damaged_middle_is_an_error(tmp_path):
+    path = tmp_path / "a.nii.gz"
+    img = _save(path)
+    data = bytearray(path.read_bytes())
+    middle = len(data) // 2
+    data[middle : middle + 50] = bytes(50)
+    path.write_bytes(data)
+    reader = FrameReader(img.dataobj)
+    with pytest.raises(BadGzipFile, match=r"a\.nii\.gz is damaged"):
+        for i in range(N_FRAMES):
+            reader.read(i)
+
+
 def test_truncated_file_is_an_error(tmp_path):
     path = tmp_path / "a.nii.gz"
     img = _save(path)
     path.write_bytes(path.read_bytes()[:-400])
     reader = FrameReader(img.dataobj)
-    with pytest.raises((EOFError, OSError)):
+    with pytest.raises(BadGzipFile, match=r"a\.nii\.gz is damaged"):
         for i in range(N_FRAMES):
             reader.read(i)

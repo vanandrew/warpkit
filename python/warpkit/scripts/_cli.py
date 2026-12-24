@@ -97,8 +97,8 @@ def usage_errors(
 ) -> Iterator[None]:
     """Report errors about the arguments or input files as usage errors.
 
-    Covers every ``ValueError``, and files that are missing, may not be read or are
-    not images. Other exceptions pass through.
+    Covers every ``ValueError``, and files that are missing, damaged, may not be
+    read or are not images. Other exceptions pass through.
 
     Parameters
     ----------
@@ -112,12 +112,14 @@ def usage_errors(
         yield
     except ValueError as error:
         parser.error(reword(str(error)))
-    except (
-        FileNotFoundError,
-        IsADirectoryError,
-        PermissionError,
-        ImageFileError,
-    ) as error:
+    except ImageFileError as error:
+        parser.error(str(error))
+    except OSError as error:
+        # Errors about a damaged file have no number. Of those that have one, some
+        # are not about the inputs, such as a full disk.
+        about_input = (FileNotFoundError, IsADirectoryError, PermissionError)
+        if error.errno is not None and not isinstance(error, about_input):
+            raise
         parser.error(str(error))
 
 

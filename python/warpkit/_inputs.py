@@ -18,6 +18,7 @@ import numpy.typing as npt
 
 from ._dataobj import (
     _gzipped_source,
+    _naming_damaged_gzip,
     _read_from,
     _require_real,
     _Sliceable,
@@ -218,7 +219,11 @@ def _decompressed_inputs(
         def decompress(i: int) -> nib.Nifti1Image:
             source, proxy = gzipped[i]
             path = Path(tmp) / f"{i}.nii"
-            with gzip.open(source, "rb") as src, open(path, "wb") as dst:
+            with (
+                _naming_damaged_gzip(source),
+                gzip.open(source, "rb") as src,
+                open(path, "wb") as dst,
+            ):
                 shutil.copyfileobj(src, dst, 1 << 22)
             new_proxy = _read_from(str(path), proxy)
             return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)

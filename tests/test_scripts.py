@@ -16,12 +16,15 @@ import re
 import shlex
 import subprocess
 import sys
+from argparse import ArgumentParser
+from errno import ENOSPC
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit.scripts._cli import usage_errors
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.compute_jacobian import main as compute_jacobian_main
@@ -3068,7 +3071,7 @@ def test_apply_warp_starts_without_scipy_ndimage_and_io():
 _ACQUISITION = "--TEs 10 20 --total-readout-time 0.05 --phase-encoding-direction j"
 
 
-@pytest.mark.parametrize("bad", ["svd_filt.nii", "junk.nii"])
+@pytest.mark.parametrize("bad", ["svd_filt.nii", "junk.nii", "cut.nii", "cut.nii.gz"])
 @pytest.mark.parametrize(
     "main, arguments",
     [
@@ -3101,10 +3104,16 @@ _ACQUISITION = "--TEs 10 20 --total-readout-time 0.05 --phase-encoding-direction
 def test_unreadable_input_is_a_usage_error(
     main, arguments, bad, argv, capsys, tmp_path, monkeypatch
 ):
-    """A missing file or one that is no image is named, without a traceback."""
+    """A missing or damaged file is reported without a traceback."""
+    if main is convert_affine_main and bad.startswith("cut"):
+        pytest.skip("only the header is read")
     monkeypatch.chdir(tmp_path)
     _write_nifti("ok.nii", (4, 4, 4))
     Path("junk.nii").write_text("not an image")
+    noise = np.random.default_rng(0).random((4, 4, 4), dtype=np.float32)
+    for name in ("cut.nii", "cut.nii.gz"):
+        nib.Nifti1Image(noise, np.eye(4)).to_filename(name)
+        Path(name).write_bytes(Path(name).read_bytes()[:-100])
     np.savetxt("ok.mat", np.eye(4))
     if main in (medic_main, unwrap_phase_main, compute_fieldmap_main):
         output = "--out-prefix out"
@@ -3114,7 +3123,16 @@ def test_unreadable_input_is_a_usage_error(
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 2
-    assert bad in capsys.readouterr().err
+    # nibabel names a cut file only if it is not compressed
+    assert ("damaged" if bad == "cut.nii.gz" else bad) in capsys.readouterr().err
+
+
+def test_full_disk_is_not_a_usage_error():
+    with (
+        pytest.raises(OSError, match="No space left"),
+        usage_errors(ArgumentParser()),
+    ):
+        raise OSError(ENOSPC, "No space left on device")
 
 
 def test_missing_sidecar_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
@@ -3140,3 +3158,31 @@ def test_missing_sidecar_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
         medic_main()
     assert exc.value.code == 2
     assert "a.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["{nope", "[1, 2]"])
+def test_unusable_sidecar_is_named(text, argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("a.json").write_text(text)
+    argv(
+        [
+            "wk-medic",
+            "--phase",
+            "ok.nii",
+            "ok.nii",
+            "--magnitude",
+            "ok.nii",
+            "ok.nii",
+            "--metadata",
+            "a.json",
+            "a.json",
+            "--out-prefix",
+            "out",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    err = " ".join(capsys.readouterr().err.split())
+    assert "metadata sidecar is not" in err and "(a.json)" in err
