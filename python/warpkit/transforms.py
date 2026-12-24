@@ -29,7 +29,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ._dataobj import _file_identity
-from ._warp_formats import _check_warp, _finish_warp
+from ._warp_formats import _check_fsl_handedness, _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
 
 # the names WARP_ITK_FLIPS uses for displacement fields; "itk" and "ants" are the
@@ -165,7 +165,10 @@ def write_affines(
         If the format is unknown, an image it needs is missing or has a
         contradictory header, a matrix is not an affine that can be inverted, the
         number of paths is wrong, a path is given twice, a name does not suit the
-        format, or a folder has matrices of a longer series in it. Nothing is written then.
+        format, or a folder has matrices of a longer series in it. Nothing is
+        written then.
+    FileNotFoundError
+        If a folder to write in does not exist. Nothing is written then either.
 
     Notes
     -----
@@ -226,6 +229,9 @@ def write_affines(
             f"{paths[0]}: an ITK .mat file holds one transform; save "
             f"{len(matrices)} as .txt, or give a path for each"
         )
+    for p in paths:
+        if not p.parent.is_dir():
+            raise FileNotFoundError(f"the output folder does not exist: {p.parent}")
     for p, group in zip(paths, groups, strict=True):
         write(p, group)
     return paths
@@ -546,22 +552,6 @@ def _write_mcflirt_folder(path: Path, matrices: npt.NDArray[np.float64]) -> None
     path.mkdir(exist_ok=True)
     for name, matrix in zip(names, matrices, strict=True):
         _write_fsl(path / name, matrix[None])
-
-
-def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
-    """Raise ValueError if an image's header is contradictory about left and right."""
-    header = img.header
-    # FSL's x axis depends on the handedness, so the two orientations must agree
-    right_handed = {
-        bool(np.linalg.det(np.asarray(form)[:3, :3]) > 0)
-        for form in (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
-        if form is not None
-    }
-    if len(right_handed) > 1:
-        raise ValueError(
-            "cannot use FSL transforms with an image whose sform and qform disagree "
-            "about left and right; correct its header first"
-        )
 
 
 def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:

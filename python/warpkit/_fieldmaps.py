@@ -13,7 +13,7 @@ import numpy.typing as npt
 from nibabel.arrayproxy import ArrayLike
 
 from ._dataobj import _read_slice, _require_real
-from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _store_as_float, _voxel_sizes
+from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _as_new_data, _voxel_sizes
 from ._warp_kernels import _invert_maps
 from .concurrency import limits_cpus
 
@@ -125,7 +125,7 @@ def field_maps_to_displacement_maps(
     -------
     nibabel.Nifti1Image
         Displacement maps in mm along the phase-encoding voxel axis, with the
-        same shape, affine and header as ``field_maps``.
+        same shape, affine and grid as ``field_maps``.
     """
     _require_real(field_maps)
     voxel_size = _signed_pe_voxel_size(field_maps, phase_encoding_direction)
@@ -138,7 +138,7 @@ def field_maps_to_displacement_maps(
         new_data *= -1
 
     result = nib.Nifti1Image(new_data, field_maps.affine, field_maps.header)
-    _store_as_float(result)
+    _as_new_data(result)
     return result
 
 
@@ -169,7 +169,7 @@ def displacement_maps_to_field_maps(
     Returns
     -------
     nibabel.Nifti1Image
-        Field maps in Hz, with the same shape, affine and header as
+        Field maps in Hz, with the same shape, affine and grid as
         ``displacement_maps``.
     """
     _require_real(displacement_maps)
@@ -184,7 +184,7 @@ def displacement_maps_to_field_maps(
     result = nib.Nifti1Image(
         new_data, displacement_maps.affine, displacement_maps.header
     )
-    _store_as_float(result)
+    _as_new_data(result)
     return result
 
 

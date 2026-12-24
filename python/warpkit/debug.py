@@ -18,7 +18,8 @@ import numpy as np
 import numpy.typing as npt
 
 from ._dataobj import _first_among, _source_file
-from ._warp_formats import _store_as_float
+from ._warp_formats import _as_new_data, _forget_old_data
+from .scripts._frame_writer import complete_path, save_image
 
 # Intermediate images that can be saved, with the names of their files.
 _FILE_NAMES = {
@@ -169,7 +170,8 @@ class DebugWriter:
         img = nib.Nifti1Image(np.asarray(data), self._affine, self._header)
         # the header is an input's: its data type does not suit these images
         if np.issubdtype(data.dtype, np.integer):
+            _forget_old_data(img.header)
             img.set_data_dtype(np.uint8)  # masks, with values up to 2
         else:
-            _store_as_float(img)
-        img.to_filename(path)
+            _as_new_data(img)
+        save_image(img, complete_path(path))

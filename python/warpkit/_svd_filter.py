@@ -25,6 +25,14 @@ def _check_filter_settings(
     Keeping no components would set the field maps to 0, not leave them
     unfiltered.
     """
+    if len(border_filt) != 2:
+        raise ValueError(
+            f"border_filt must have 2 numbers, one for each pass; got {len(border_filt)}"
+        )
+    given: list[tuple[str, object]] = [("border_filt", k) for k in border_filt]
+    for name, value in (*given, ("svd_filt", svd_filt)):
+        if not isinstance(value, int | np.integer):
+            raise ValueError(f"{name} must be a whole number; got {value}")
     if min(border_filt) < 1:
         listed = ", ".join(str(k) for k in border_filt)
         raise ValueError(f"border_filt must be at least 1 in both passes; got {listed}")

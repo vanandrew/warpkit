@@ -219,8 +219,8 @@ def _otsu_threshold(image: npt.NDArray[Any]) -> np.number:
     Returns
     -------
     numpy.number
-        Threshold; voxels above it are foreground. The value itself for a
-        constant image.
+        Threshold; voxels above it are foreground. The highest value for an image
+        that is constant, or so nearly that it cannot be divided into 256 bins.
     """
     values = image.reshape(-1)
     if np.all(values == values[0]):
@@ -230,7 +230,13 @@ def _otsu_threshold(image: npt.NDArray[Any]) -> np.number:
         counts = np.bincount(values.astype(np.int64) - low)
         centers = np.arange(low, high + 1)
     else:
-        counts, edges = np.histogram(values, bins=256)
+        try:
+            counts, edges = np.histogram(values, bins=256)
+        except ValueError:
+            if not np.isfinite(values).all():
+                raise
+            # too close together for 256 bins: as good as constant
+            return values.max()
         centers = (edges[:-1] + edges[1:]) / 2.0
     counts = counts.astype(np.float32)
 

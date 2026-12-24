@@ -337,10 +337,7 @@ def test_field_maps_keep_the_rounding_of_the_header_voxel_size():
 @pytest.mark.parametrize("to_type", ["map", "field"])
 @pytest.mark.parametrize("locked", ["file", "folder"])
 def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
-    """A series of maps replaces a file, and one of fields is written into it.
-
-    A write-protected file is left alone either way.
-    """
+    """An old file is replaced, but not if it is write-protected."""
     path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
     folder = tmp_path / "out"
     folder.mkdir()
@@ -356,11 +353,61 @@ def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
     before = target.stat().st_mode
     target.chmod(mode)
     try:
-        if to_type == "field" and locked == "folder":
+        with pytest.raises(ValueError, match="no permission to write"):
             convert()
-            assert output.stat().st_size > 352
-        else:
-            with pytest.raises(ValueError, match="no permission to write"):
-                convert()
     finally:
         target.chmod(before)
+    convert()
+    assert output.stat().st_size > 352
+
+
+def test_jacobian_of_an_fsl_field_between_two_orientations(tmp_path):
+    """Without the image it leads to, the turned axes count as a change of volume."""
+    sagittal = np.array([[0, 0, 2.0, -9], [2, 0, 0, -9], [0, 2, 0, -9], [0, 0, 0, 1]])
+    source = nib.Nifti1Image(np.zeros((10, 10, 10), np.float32), sagittal)
+    warp = nib.Nifti1Image(
+        np.zeros((*SHAPE, 3), np.float32),
+        np.array([[-2.0, 0, 0, 11], [0, 2, 0, -13], [0, 0, 2, -9], [0, 0, 0, 1]]),
+    )
+    fsl = transforms.field_from_itk(warp, "fsl", source)
+    out = tmp_path / "jacobian.nii"
+    options: dict[str, Any] = {"from_type": "field", "from_format": "fsl"}
+    compute_jacobian(input=[fsl], output=[out], source=source, **options)
+    jacobian = nib.Nifti1Image.from_filename(out).get_fdata()
+    np.testing.assert_allclose(jacobian, 1.0, atol=1e-6)
+    with pytest.raises(ValueError, match="source does not apply"):
+        compute_jacobian(
+            input=[_map_image()], output=[out], from_type="map", axis="j", source=source
+        )
+
+
+def _map_image(affine=None) -> nib.Nifti1Image:
+    return nib.Nifti1Image(_map(), np.eye(4) if affine is None else affine)
+
+
+@pytest.mark.parametrize("invert", [False, True])
+def test_another_grid_is_found_before_any_frame_is_processed(
+    tmp_path, monkeypatch, invert
+):
+    moved = np.eye(4)
+    moved[0, 3] = 5
+    maps = [_map_image(), _map_image(), _map_image(moved)]
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("a frame was processed")
+
+    monkeypatch.setattr("warpkit.scripts.convert_warp.displacement_map_to_field", fail)
+    monkeypatch.setattr("warpkit.scripts.convert_warp.invert_displacement_maps", fail)
+    options: dict[str, Any] = {"from_type": "map", "to_type": "field", "axis": "j"}
+    one = [tmp_path / "all.nii"]
+    each = [tmp_path / f"{i}.nii" for i in range(3)]
+    with pytest.raises(ValueError, match="same grid"):
+        convert_warp(input=maps, output=one, invert=invert, **options)
+    if invert:
+        with pytest.raises(ValueError, match="same grid"):
+            convert_warp(input=maps, output=each, invert=True, **options)
+    monkeypatch.undo()
+    if not invert:
+        convert_warp(input=maps, output=each, **options)
+        # one of them alone is no series
+        convert_warp(input=maps, output=one, frame=2, **options)

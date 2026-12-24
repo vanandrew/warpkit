@@ -16,6 +16,7 @@ from pathlib import Path
 
 import nibabel as nib
 
+from warpkit._dataobj import _check_gzip
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DebugOptions
 from warpkit.unwrap import unwrap_phases
@@ -201,6 +202,8 @@ def unwrap_phase(
         [*echo_stems, masks_stem], compress, [*mag_data, *phase_data, mask_img]
     )
 
+    if mask_img is not None:
+        _check_gzip(mask_img.dataobj)
     frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
     log_inputs(phase_data, frames)
 
@@ -218,13 +221,9 @@ def unwrap_phase(
         temporal_threshold=temporal_threshold,
     )
 
-    return UnwrapPhaseResult(
-        unwrapped=[
-            save_series(img, stem, compress)
-            for img, stem in zip(unwrapped_imgs, echo_stems, strict=True)
-        ],
-        masks=save_series(masks_img, masks_stem, compress),
-    )
+    images = [*zip(unwrapped_imgs, echo_stems, strict=True), (masks_img, masks_stem)]
+    *unwrapped_paths, masks_path = save_series(images, compress)
+    return UnwrapPhaseResult(unwrapped=unwrapped_paths, masks=masks_path)
 
 
 def main() -> None:

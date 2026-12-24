@@ -19,7 +19,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import FrameReader, _read_slice
+from warpkit._dataobj import FrameReader, _check_gzip, _read_slice
 from warpkit._warp_formats import _map_to_vectors
 from warpkit.transforms import AFFINE_FORMATS, field_to_itk, read_affines, same_grid
 from warpkit.utilities import (
@@ -421,6 +421,9 @@ def build_transform_getter(
         any of them is not 4D with 3 channels; if ``phase_encoding_axis`` is
         missing for a map; or if a map is not 3D/4D or a field is not
         ``(X, Y, Z, 3)`` or ``(X, Y, Z, T, 3)``.
+    gzip.BadGzipFile
+        If a gzipped transform is damaged or cut short. A map series is checked as
+        its frames are read.
     """
     transforms = ensure_images(sources)
     # Single-frame transforms are converted to ITK once, up front. The frames of
@@ -428,9 +431,9 @@ def build_transform_getter(
     if len(transforms) > 1:
         if transform_type != "field":
             raise ValueError(
-                "transform_type='map' is incompatible with a multi-file "
-                "transform series (each file must be a 3-channel field). "
-                "Pass a single 4D map series or use transform_type='field'."
+                "displacement maps must be in a single file, 3D or 4D; only "
+                f"3-channel fields can have one file per frame (got {len(transforms)} "
+                "files)"
             )
         for t in transforms:
             # (X,Y,Z,1,3) is a single field in the ANTs and AFNI conventions
@@ -439,6 +442,9 @@ def build_transform_getter(
                     "when transform is a series, each file must be a 4D "
                     f"3-channel field (X,Y,Z,3); got shape {t.shape}"
                 )
+
+        for t in transforms:
+            _check_gzip(t.dataobj)
 
         def get_series(i: int) -> nib.Nifti1Image:
             # Load the file again rather than reading through transforms[i],
@@ -459,6 +465,8 @@ def build_transform_getter(
                 "1-channel displacement map."
             )
         axis = phase_encoding_axis
+        if t.shape[3:] in ((), (1,)):
+            _check_gzip(t.dataobj)
         if t.ndim == 3:
             cached = displacement_map_to_field(t, axis=axis, format="itk", frame=0)
             return 1, "map", lambda _i: cached
@@ -483,6 +491,8 @@ def build_transform_getter(
         )
 
     # field
+    if t.ndim in (4, 5) and t.shape[-1] == 3:
+        _check_gzip(t.dataobj)
     if t.ndim == 4 and t.shape[-1] == 3:
         cached = field_to_itk(t, in_format, moving)
         return 1, "field", lambda _i: cached

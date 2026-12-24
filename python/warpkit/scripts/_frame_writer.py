@@ -15,10 +15,11 @@ import io
 import math
 import os
 import secrets
+import stat
 import struct
 import zlib
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -40,11 +41,13 @@ _GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
 _GZIP_LAST_BLOCK = b"\x03\x00"
 
 
-def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
-    """Return the path that nibabel saves an image to when given ``path``.
+def complete_path(path: PathLike[str] | str) -> Path:
+    """Return the absolute path that nibabel saves an image to when given ``path``.
 
-    ``.nii`` is added if there is no extension. ``replace`` says that an existing file
-    is replaced by a new one, as :class:`FrameWriter` does, rather than written to.
+    ``.nii`` is added if there is no extension. If the path is a link, it is returned
+    as such, because its name decides the format and not that of the file it leads to.
+    An existing file is replaced by a new one, not written to, so the user must be able
+    to write in its folder.
 
     Raises
     ------
@@ -54,25 +57,95 @@ def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
     """
     try:
         file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
+        filename = file_map["image"].filename
+        assert filename is not None  # made from a path
+        completed = Path(filename)
+        completed = completed.parent.resolve() / completed.name
+        if completed.suffix.lower() == ".zst":
+            raise ImageFileError("needs a package that may not be installed")
     except ImageFileError:
         raise ValueError(
             f"cannot write output {path}: the name must end in .nii or .nii.gz"
         ) from None
-    filename = file_map["image"].filename
-    assert filename is not None  # made from a path
-    completed = Path(filename)
     if completed.is_dir():
         raise ValueError(f"cannot write output {completed}: it is a folder")
-    if not completed.parent.is_dir():
-        raise ValueError(f"the output folder does not exist: {completed.parent}")
-    exists = completed.exists()
+    target = _follow_link(completed)
+    if not target.parent.is_dir():
+        raise ValueError(f"the output folder does not exist: {target.parent}")
     # replacing a file takes no permission for the file itself, but one that is
     # write-protected is not to be lost
-    if (exists and not os.access(completed, os.W_OK)) or (
-        (replace or not exists) and not os.access(completed.parent, os.W_OK)
+    if (target.exists() and not os.access(target, os.W_OK)) or not os.access(
+        target.parent, os.W_OK
     ):
         raise ValueError(f"no permission to write output {completed}")
     return completed
+
+
+def _follow_link(path: Path) -> Path:
+    """Return the file that is replaced when an image is saved to ``path``."""
+    return path.resolve() if path.is_symlink() else path
+
+
+def _create_temporary(path: Path) -> tuple[Path, Path]:
+    """Create an empty file, to replace the one at ``path`` when complete.
+
+    Returns its path and that of the file to replace, which is in the same folder. It
+    gets the permissions and, if possible, the group of an existing file.
+    """
+    target = _follow_link(path)
+    # The extension selects the compression. The rest of the name is left out, or a
+    # long one would exceed what the file system allows.
+    extension = "".join(path.suffixes[-2:]) if path.suffix.lower() != ".nii" else ".nii"
+    temporary = target.with_name(f".tmp-{secrets.token_hex(8)}{extension}")
+    try:
+        old = target.stat()
+    except FileNotFoundError:
+        old = None
+    # O_EXCL makes this a new file: never another writer's, nor a link to
+    # somewhere else. Unlike tempfile's, it gets the usual permissions.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    file = os.open(temporary, flags, 0o666 if old is None else 0o600)
+    try:
+        if old is not None:
+            _copy_permissions(old, file)
+    finally:
+        os.close(file)
+    return temporary, target
+
+
+def _copy_permissions(old: os.stat_result, file: int) -> None:
+    """Give an open file the group and permissions of another."""
+    mode = stat.S_IMODE(old.st_mode) & 0o777
+    if os.fstat(file).st_gid != old.st_gid:
+        try:
+            os.fchown(file, -1, old.st_gid)
+        except OSError:
+            # its own group may do no more than everybody else
+            mode = mode & ~0o070 | (mode & 0o007) << 3
+    # some file systems have no permissions for each file
+    with suppress(OSError):
+        os.fchmod(file, mode)
+
+
+def save_image(img: nib.Nifti1Image, path: Path) -> None:
+    """Save an image that is in memory, as :class:`FrameWriter` does.
+
+    An existing file is replaced once the new one is complete, and left as it was if
+    that fails.
+
+    Parameters
+    ----------
+    img : nibabel.Nifti1Image
+        Image to save.
+    path : pathlib.Path
+        Output path, from :func:`complete_path`.
+    """
+    temporary, target = _create_temporary(path)
+    try:
+        img.to_filename(str(temporary))
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,7 +239,7 @@ class FrameWriter:
     Attributes
     ----------
     path : pathlib.Path
-        Path of the finished file.
+        Absolute path of the finished file, or of the link to it.
     """
 
     def __init__(
@@ -178,7 +251,7 @@ class FrameWriter:
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
-        self.path = complete_path(path, replace=True)
+        self.path = complete_path(path)
         # nibabel gives the shapes of some formats as int32, which sizes overflow
         shape = tuple(int(n) for n in shape)
         self._frame_shape = shape[:3]
@@ -201,20 +274,13 @@ class FrameWriter:
         start = io.BytesIO()
         self._header.write_to(start)
         start.write(bytes(self._header.get_data_offset() - start.tell()))
-        # the name must keep its extension, which selects the compression
-        self._temporary = self.path.with_name(
-            f".tmp-{secrets.token_hex(8)}-{self.path.name}"
-        )
-        # O_EXCL makes this a new file: never another writer's, nor a link to
-        # somewhere else. Unlike tempfile's, it gets the usual permissions.
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-        os.close(os.open(self._temporary, flags, 0o666))
-        self._file: _GzipFile | ImageOpener
-        if self._is_gzip:
-            self._file = _GzipFile(open(self._temporary, "wb"))
-        else:
-            self._file = ImageOpener(str(self._temporary), "wb")
+        self._file: _GzipFile | ImageOpener | None = None
+        self._temporary, self._target = _create_temporary(self.path)
         try:
+            if self._is_gzip:
+                self._file = _GzipFile(open(self._temporary, "wb"))
+            else:
+                self._file = ImageOpener(str(self._temporary), "wb")
             self._append(self._encode(start.getvalue()), len(start.getvalue()))
         except BaseException:
             self._discard()
@@ -276,6 +342,7 @@ class FrameWriter:
         if isinstance(self._file, _GzipFile):
             self._file.append(piece, size)
         else:
+            assert self._file is not None  # opened by __enter__
             self._file.write(piece.data)
 
     def __exit__(
@@ -295,16 +362,18 @@ class FrameWriter:
         """Complete the temporary file."""
         if self._frames_left:
             raise ValueError(f"{self._frames_left} frame(s) were not written")
+        assert self._file is not None  # opened by __enter__
         self._file.close()
 
     def _publish(self) -> None:
         """Put the finished file in place."""
-        os.replace(self._temporary, self.path)
+        os.replace(self._temporary, self._target)
 
     def _discard(self) -> None:
         """Close and remove the temporary file, if it is still there."""
         try:
-            self._file.close()
+            if self._file is not None:
+                self._file.close()
         finally:
             self._temporary.unlink(missing_ok=True)
 

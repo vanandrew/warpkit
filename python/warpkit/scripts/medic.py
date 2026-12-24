@@ -15,6 +15,7 @@ from os import PathLike
 
 import nibabel as nib
 
+from warpkit._dataobj import _check_gzip
 from warpkit.concurrency import limits_cpus
 from warpkit.debug import DEBUG_STAGES, DebugOptions
 from warpkit.distortion import medic as _medic_distortion
@@ -206,6 +207,8 @@ def medic(
         medic_stems(out_prefix), compress, [*mag_data, *phase_data, mask_img]
     )
 
+    if mask_img is not None:
+        _check_gzip(mask_img.dataobj)
     frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
     log_inputs(phase_data, frames)
 

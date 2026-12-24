@@ -30,11 +30,12 @@ classifiers = [
 ]
 urls = { github = "https://github.com/vanandrew/warpkit", paper = "https://doi.org/10.1162/IMAG.a.1262", issues = "https://github.com/vanandrew/warpkit/issues" }
 # warpkit itself is under WashU's non-commercial license (LICENSE); the vendored
-# ROMEO port under src/romeo/ is MIT. Both notices travel with the
+# ROMEO port under src/romeo/ is MIT, and THIRD_PARTY_LICENSES.txt has the notices of
+# the Rust crates that are linked in. All of them travel with the
 # sdist and (via PEP 639 license-files) get bundled into wheels under
 # *.dist-info/licenses/.
 license = "LicenseRef-WashU-NonCommercial AND MIT"
-license-files = ["LICENSE", "src/romeo/LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt", "src/romeo/LICENSE"]
 dynamic = ["version"]
 dependencies = [
   "nibabel >= 5.0.0",

@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 
 from nibabel.filebasedimages import ImageFileError
+from nibabel.spatialimages import HeaderDataError
 
 from warpkit import __version__
 from warpkit.debug import DEBUG_IMAGES, DebugOptions
@@ -98,8 +99,8 @@ def usage_errors(
 ) -> Iterator[None]:
     """Report errors about the arguments or input files as usage errors.
 
-    Covers every ``ValueError``, and files that are missing, damaged, may not be
-    read or are not images. Other exceptions pass through.
+    Covers every ``ValueError``, files that are missing, damaged, may not be read or
+    are not images, and images that do not fit in a NIfTI header. Other exceptions pass through.
 
     Parameters
     ----------
@@ -113,7 +114,7 @@ def usage_errors(
         yield
     except ValueError as error:
         parser.error(reword(str(error)))
-    except ImageFileError as error:
+    except (ImageFileError, HeaderDataError) as error:
         parser.error(str(error))
     except OSError as error:
         # Errors about a damaged file have no number. Of those that have one, some

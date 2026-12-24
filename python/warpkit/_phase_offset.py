@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 # everything reachable in practice.
 BRANCH_CANDIDATES = (-1, 0, 1)
 
+# Intercepts below this, in radians, count as zero. Rounding leaves less than 1e-6,
+# and at usual echo times a wrong branch leaves 0.1 or more.
+_ZERO_INTERCEPT = 1e-3
+
 
 # what _evaluate_branch returns: intercept, offset, field map, unwrapped phases
 type _Branch = tuple[
@@ -290,11 +294,12 @@ def _select_branch(
     Each candidate in ``BRANCH_CANDIDATES`` is scored with
     :func:`_evaluate_branch`. Candidates whose intercept score is below half
     of a calibration scale (the smaller of the largest observed score and
-    :func:`_branch_intercept_step`) are considered consistent with the data.
+    :func:`_branch_intercept_step`), or too small to tell from rounding, are
+    considered consistent with the data.
     If exactly one candidate is consistent it is selected. If several are,
     the one whose field map has the smallest absolute ``mag1**2``-weighted
-    median over ``score_mask`` is selected. If none are, or if the
-    calibration scale is not a positive finite number, 0 is returned.
+    median over ``score_mask`` is selected. If none are, or if the echo times
+    make every candidate the same, 0 is returned.
 
     Parameters
     ----------
@@ -375,11 +380,10 @@ def _select_branch(
     scores = {n: e[0] for n, e in evaluated.items()}
     # Calibrate "how big is a wrong branch" two ways and take the stricter.
     # The analytic scale is the intercept of an offset and field one branch
-    # apart. It depends only on the TEs, so it still calibrates when every
-    # candidate happens to fit. The observed scale is needed because an offset
-    # and field two branches apart can leave a smaller intercept than one branch
-    # apart (0.93 against 2.68 rad at TEs of 14.2 and 38.93 ms), which half the
-    # analytic scale would let through. Taking the minimum makes the consistency
+    # apart. It depends only on the TEs. The observed scale is needed because an
+    # offset and field two branches apart can leave a smaller intercept than one
+    # branch apart (0.93 against 2.68 rad at TEs of 14.2 and 38.93 ms), which half
+    # the analytic scale would let through. Taking the minimum makes the consistency
     # test harder to pass, which biases toward doing nothing.
     step = _branch_intercept_step(te0, te1)
     if step <= 0:
@@ -387,13 +391,14 @@ def _select_branch(
         # every candidate returns the same result and there is nothing to pick.
         return 0, scores
     scale = min(max(scores.values()), step)
-    if not np.isfinite(scale) or scale <= 0:
-        return 0, scores
     # Matched candidates have intercepts near 0 and mismatched ones near
     # ``scale`` or above, so the boundary is the midpoint. Not a tuned threshold
     # -- the two clusters are separated by 6-9 orders of magnitude on measured
     # data, so any boundary well inside (0, scale) gives the same answer.
-    cutoff = scale / 2
+    # When every candidate fits, which takes a first echo shorter than dTE/2, the
+    # observed scale is itself only rounding. The lower limit then keeps them all. It
+    # is at most half the analytic scale, so as not to keep one that is a branch off.
+    cutoff = max(scale / 2, min(_ZERO_INTERCEPT, step / 2))
     consistent = [n for n, s in scores.items() if s < cutoff]
     if not consistent:
         # nothing fits; a failed fit is not evidence for any branch

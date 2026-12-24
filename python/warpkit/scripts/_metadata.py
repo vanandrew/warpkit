@@ -27,6 +27,8 @@ from os import PathLike
 from typing import Any
 
 import nibabel as nib
+from nibabel.spatialimages import HeaderDataError
+from nibabel.tripwire import TripWireError
 
 from warpkit import __version__
 from warpkit._core import thread_count
@@ -54,12 +56,17 @@ def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
     Raises
     ------
     ValueError
-        If the image has fewer than 3 dimensions or no valid affine.
+        If the image has fewer than 3 dimensions or no valid affine, or if its header
+        or compression is not supported.
     """
-    img = x if isinstance(x, nib.Nifti1Image) else nib.load(str(x))
-    if not isinstance(img, nib.Nifti1Image):
-        # another format (a .hdr/.img pair, MGH) becomes NIfTI-1 with the same data
-        img = nib.Nifti1Image.from_image(img)
+    try:
+        img = x if isinstance(x, nib.Nifti1Image) else nib.load(str(x))
+        if not isinstance(img, nib.Nifti1Image):
+            # another format (a .hdr/.img pair, MGH) becomes NIfTI-1 with the same data
+            img = nib.Nifti1Image.from_image(img)
+    except (HeaderDataError, TripWireError) as error:
+        name = "an image" if isinstance(x, nib.Nifti1Image) else x
+        raise ValueError(f"cannot read {name}: {error}") from error
     _require_grid(img)
     return img
 
@@ -157,11 +164,13 @@ def load_acquisition_from_metadata(
     Raises
     ------
     ValueError
-        If any sidecar is not a JSON object or lacks ``EchoTime``, or if
+        If no sidecar is given, if any is not a JSON object or lacks ``EchoTime``, or if
         ``require_trt_pe`` is True and the first sidecar lacks
         ``TotalReadoutTime`` or ``PhaseEncodingDirection`` or has an invalid value
         for either.
     """
+    if not metadata_paths:
+        raise ValueError("no metadata sidecar given")
     metadatas: list[dict[str, Any]] = []
     for j in metadata_paths:
         try:

@@ -24,16 +24,29 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _first_among, _read_slice, _require_real
+from warpkit._dataobj import (
+    _check_gzip,
+    _first_among,
+    _frame_time,
+    _read_slice,
+    _require_real,
+)
 from warpkit._warp_formats import (
-    _store_as_float,
+    _as_new_data,
+    _forget_old_data,
     convert_warp,
     displacement_map_to_field,
 )
-from warpkit.transforms import check_distinct_paths, same_grid
+from warpkit.transforms import check_distinct_paths, field_to_itk, same_grid
 
-from ._frame_writer import FrameWriter, complete_path
+from ._frame_writer import FrameWriter, complete_path, save_image
 from ._metadata import ensure_image
+
+# for an FSL field given without the image it is applied to
+SOURCE_WARNING = (
+    "The image this warp is applied to is taken to be on the warp's grid. If it is on "
+    "another, as for a T1w-to-template warp, give that image as --source"
+)
 
 
 def check_choice(name: str, value: str, choices: Iterable[str]) -> None:
@@ -109,11 +122,12 @@ class FrameSeries:
 def read_input_frames(
     inputs: Sequence[PathLike[str] | str | nib.Nifti1Image],
     from_type: str,
+    one_grid: bool = False,
 ) -> FrameSeries:
     """Split displacement maps or fields into single-frame images.
 
-    Frames are in input order, and within each input in frame order. Only the
-    headers are read here.
+    Frames are in input order, and within each input in frame order. The data is
+    read later, but gzipped files are checked for damage here.
 
     Parameters
     ----------
@@ -127,6 +141,8 @@ def read_input_frames(
         Input type: ``"map"`` for 1-channel displacement maps; any other
         value (normally ``"field"``) is treated as a 3-channel displacement
         field.
+    one_grid : bool, default False
+        Whether the frames will form a series, and so must all have the same grid.
 
     Returns
     -------
@@ -139,11 +155,15 @@ def read_input_frames(
     ------
     ValueError
         If an input does not have one of the accepted shapes for
-        ``from_type``.
+        ``from_type``, or if ``one_grid`` is True and their grids differ.
+    gzip.BadGzipFile
+        If a gzipped input is damaged or cut short.
     """
+    first: nib.Nifti1Image | None = None
     getters: list[Callable[[], nib.Nifti1Image]] = []
     files: list[Path] = []
     zooms_t: set[float] = set()
+    checks: list[Callable[[], None]] = []
 
     def read(img: nib.Nifti1Image, index: tuple[Any, ...]) -> nib.Nifti1Image:
         data = np.asarray(_read_slice(img.dataobj, index))
@@ -171,8 +191,15 @@ def read_input_frames(
                 )
             # ANTs/AFNI single = (X, Y, Z, 1, 3); series = (X, Y, Z, T, 3)
             series = img.ndim == 5
+        checks.append(partial(_check_gzip, img.dataobj))
+        if one_grid:
+            if first is None:
+                # its grid alone, so that no file is kept open
+                empty = np.broadcast_to(np.float32(0), img.shape)
+                first = nib.Nifti1Image(empty, img.affine)
+            check_same_grid(first, img)
         if series:
-            zooms_t.add(float(np.asarray(img.header.get_zooms())[3]))
+            zooms_t.add(_frame_time(img))
             last = () if from_type == "map" else (slice(None),)
             getters += [
                 partial(read, img, (..., i, *last)) for i in range(img.shape[3])
@@ -181,6 +208,9 @@ def read_input_frames(
             # opened again when it is needed: an open compressed file has a
             # buffer of several MB, and there can be one file per frame
             getters.append(partial(ensure_image, source))
+    # last, because each takes as long as decompressing the file
+    for check in checks:
+        check()
     zoom_t = zooms_t.pop() if len(zooms_t) == 1 else None
     return FrameSeries(len(getters), lambda i: getters[i](), files, zoom_t)
 
@@ -219,6 +249,7 @@ def frame_to_itk_field(
     in_type: str,
     in_format: str,
     axis: str | None,
+    source: nib.Nifti1Image | None = None,
 ) -> nib.Nifti1Image:
     """Convert a single displacement frame to an ITK-format displacement field.
 
@@ -234,6 +265,8 @@ def frame_to_itk_field(
     axis : str or None
         Axis the map is along (a key of :data:`warpkit.utilities.AXIS_MAP`).
         Required when ``in_type`` is ``"map"``.
+    source : nib.Nifti1Image or None, optional
+        Image a field leads to. None stands for one on the grid of ``img``.
 
     Returns
     -------
@@ -246,14 +279,17 @@ def frame_to_itk_field(
         return displacement_map_to_field(img, axis=axis, format="itk", frame=0)
     if in_format == "itk":
         return img
+    if source is not None:
+        return field_to_itk(img, in_format, source)
     return convert_warp(img, in_type=in_format, out_type="itk")
 
 
 def check_same_grid(first: nib.Nifti1Image, frame: nib.Nifti1Image) -> None:
     """Raise a :class:`ValueError` if a frame cannot be in a series with the first."""
-    if frame.shape != first.shape:
+    shapes = first.shape[:3], frame.shape[:3]
+    if shapes[0] != shapes[1]:
         raise ValueError(
-            f"all frames must have the same shape; got {first.shape} and {frame.shape}"
+            f"all frames must have the same shape; got {shapes[0]} and {shapes[1]}"
         )
     if not same_grid(frame, first):
         raise ValueError(
@@ -304,7 +340,7 @@ def bundle_frames_to_field_series(
     out.header.set_intent("vector", (), "")
     if (zoom_t := _zoom_t(frames)) is not None:
         out.header.set_zooms((*out.header.get_zooms()[:3], zoom_t, 1.0))
-    _store_as_float(out)
+    _as_new_data(out)
     return out
 
 
@@ -326,7 +362,7 @@ def _write_map_series(
         path,
         (*first.shape, len(frames)),
         np.asarray(first.affine),
-        _without_intent(first.header),
+        _map_header(first.header),
         np.float32,
         zoom_t=_zoom_t(frames),
     )
@@ -337,14 +373,16 @@ def _write_map_series(
             writer.write(np.asarray(frame.dataobj))
 
 
-def _without_intent(header: nib.Nifti1Header) -> nib.Nifti1Header:
-    """Return a copy of a header with its intent code set to none.
+def _map_header(header: nib.Nifti1Header) -> nib.Nifti1Header:
+    """Return a copy of a header for a map, with its intent code set to none.
 
-    Maps may have inherited a vector intent from an upstream field operation,
-    and other tools would misread them as a field.
+    What it says about the values of the image it came from is left out. Maps may have
+    inherited a vector intent from an upstream field operation, and other tools would
+    misread them as a field.
     """
     header = header.copy()
     header.set_intent("none", (), "")
+    _forget_old_data(header)
     return header
 
 
@@ -391,9 +429,7 @@ def check_outputs(
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
-    # only a series of maps is written with a FrameWriter
-    replace = n_out < n and out_type == "map"
-    completed = [complete_path(Path(path).resolve(), replace) for path in out_paths]
+    completed = [complete_path(path) for path in out_paths]
     check_distinct_paths(completed)
     return completed
 
@@ -410,7 +446,8 @@ def write_output(
     frames, frame ``i`` is written to ``out_paths[i]``. Maps have their header
     intent code set to none. Everything is saved as floating point.
 
-    Each frame is read once and let go when it is written, except that a series
+    A file is written under a temporary name in the same folder and put in place when
+    it is complete. Each frame is read once and let go when it is written, except that a series
     of fields is put together in memory, and that everything is read before
     anything is written if a frame's file replaces an input.
 
@@ -436,19 +473,19 @@ def write_output(
         if out_type == "map":
             _write_map_series(frames, str(out_paths[0]))
         else:
-            bundle_frames_to_field_series(frames).to_filename(str(out_paths[0]))
+            save_image(bundle_frames_to_field_series(frames), out_paths[0])
         return
 
     if _overwrites_input(frames, out_paths):
-        # copies: an uncompressed file is mapped into memory, and
-        # the data of a mapped file is gone once the file is opened for writing
+        # a frame that is read later may be in a file that is replaced by then
         frames = [
+            # a copy, because an array that is mapped from a file keeps it open
             nib.Nifti1Image(np.asarray(img.dataobj).copy(), img.affine, img.header)
             for img in frames
         ]
     for path, img in zip(out_paths, frames, strict=True):
-        header = _without_intent(img.header) if out_type == "map" else img.header
+        header = _map_header(img.header) if out_type == "map" else img.header
         # a copy: the frame may be the caller's own image
         img = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, header)
-        _store_as_float(img)
-        img.to_filename(str(path))
+        _as_new_data(img)
+        save_image(img, path)

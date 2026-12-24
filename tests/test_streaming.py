@@ -184,7 +184,7 @@ def test_writer_does_not_follow_a_link_at_its_temporary_name(tmp_path, monkeypat
     monkeypatch.setattr("secrets.token_hex", lambda _n: "known")
     victim = tmp_path / "victim"
     victim.write_text("keep")
-    (tmp_path / ".tmp-known-out.nii").symlink_to(victim)
+    (tmp_path / ".tmp-known.nii").symlink_to(victim)
     with pytest.raises(FileExistsError), _writer(tmp_path / "out.nii"):
         pass
     assert victim.read_text() == "keep"

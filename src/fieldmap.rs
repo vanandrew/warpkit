@@ -349,7 +349,7 @@ pub fn correlated_frames(
     }
     let n_frames = echo_1.len() / n_voxels;
     let n_batch = brain_masks.len() / n_voxels;
-    if first + n_batch > n_frames {
+    if first.saturating_add(n_batch) > n_frames {
         return Err(Error::Value("the batch goes past the last frame".into()));
     }
     let frame = |f: usize| &echo_1[f * n_voxels..(f + 1) * n_voxels];

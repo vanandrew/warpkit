@@ -81,13 +81,19 @@ impl GrowRegion<'_> {
             .sum()
     }
 
-    /// The first seed: the last of the voxels with the best rank, as it would
-    /// leave [`Self::seed_queue`] first.
+    /// The first seed: of the voxels with an edge, the last with the best rank, as it
+    /// would leave [`Self::seed_queue`] first.
     fn best_seed(&self) -> Option<usize> {
         // `rev` because `min_by_key` returns the first of equal elements
         (0..self.visited.len())
             .rev()
+            .filter(|&vox| self.has_edge(vox))
             .min_by_key(|&vox| self.seed_rank(vox))
+    }
+
+    /// Whether an edge starts at a voxel. None does outside the mask.
+    fn has_edge(&self, vox: usize) -> bool {
+        self.weights[3 * vox..3 * vox + 3] != [0; 3]
     }
 
     /// Every voxel as a seed candidate, best first.
@@ -151,7 +157,7 @@ impl GrowRegion<'_> {
             let mut candidates = self.seed_queue();
             while !candidates.is_empty() {
                 let vox = candidates.dequeue() as usize;
-                if self.visited[vox] == 0 && self.weights[3 * vox..3 * vox + 3] != [0; 3] {
+                if self.visited[vox] == 0 && self.has_edge(vox) {
                     let mut region = vec![vox as u32];
                     self.grow(vox, 1, |new| region.push(new));
                     others.push(region);
@@ -176,7 +182,7 @@ impl GrowRegion<'_> {
                 let mut next = None;
                 while next.is_none() && !candidates.is_empty() {
                     let vox = candidates.dequeue() as usize;
-                    next = (self.visited[vox] == 0).then_some(vox);
+                    next = (self.visited[vox] == 0 && self.has_edge(vox)).then_some(vox);
                 }
                 new_seed_thresh = match next {
                     Some(seed) => {

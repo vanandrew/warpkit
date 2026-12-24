@@ -4,7 +4,7 @@ import importlib.util
 # import graph (`from ._core import *` in warpkit/__init__.py), but only when
 # the resolved warpkit package directory has the .so right next to
 # __init__.py, which holds for a wheel install (site-packages/warpkit/) and
-# for an editable install (setuptools-rust builds the .so into
+# for an editable install (maturin builds the .so into
 # python/warpkit/). Resolve the .so explicitly via importlib.util so the hook
 # works regardless of install layout.
 binaries = []

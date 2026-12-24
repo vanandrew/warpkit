@@ -6,10 +6,11 @@
 //! WarpImageFilter with a Lanczos WindowedSincInterpolateImageFunction,
 //! DisplacementFieldJacobianDeterminantFilter, HausdorffDistanceImageFilter).
 //! Each follows the corresponding ITK algorithm step for step, including its
-//! boundary handling, with two exceptions that change the rounding: the Lanczos
+//! boundary handling, with three exceptions. Two change the rounding: the Lanczos
 //! interpolation sums the same terms in another order, and a displacement map
-//! along one voxel axis is inverted line by line. All are checked against outputs
-//! recorded from the ITK build (tests/test_itk_reference.py).
+//! along one voxel axis is inverted line by line. The third is when an inversion
+//! stops (see [`Convergence`]). All are checked against outputs recorded from the
+//! ITK build (tests/test_itk_reference.py).
 //!
 //! Conventions: every image is a Fortran-ordered buffer whose first three
 //! axes are voxel indices (i, j, k); a vector field has a trailing axis of 3
@@ -47,7 +48,7 @@ impl VectorField<'_> {
     /// the two share a geometry (within ITK's default 1e-6 tolerances) and the
     /// field is at least as large.
     fn covers(&self, grid: &Grid) -> bool {
-        grid.same_geometry(self.grid, 1e-6 * grid.spacing[0], 1e-6)
+        grid.same_geometry(self.grid, 1e-6 * grid.spacing[0].abs(), 1e-6)
             && (0..3).all(|d| grid.size[d] <= self.grid.size[d])
     }
 }
@@ -219,6 +220,9 @@ fn fmt_g(x: f64) -> String {
     }
 }
 
+/// Takes the messages of a kernel, one line at a time. None for no messages.
+pub type Log<'a> = Option<&'a (dyn Fn(&str) + Sync)>;
+
 /// How near a limit, in voxels, a value may be before rounding could put it on
 /// either side. Far above the rounding errors of an inversion that converges.
 const CLOSE_CALL: f64 = 1e-9;
@@ -228,29 +232,29 @@ const CLOSE_CALL: f64 = 1e-9;
 ///
 /// The mean residual does not count: most of a volume is background without any,
 /// so the mean can be tiny while voxels in the head are far off.
-struct Convergence {
-    iterations: i64,
-    verbose: bool,
+struct Convergence<'a> {
+    iterations: usize,
+    log: Log<'a>,
     /// steps begun so far
-    iteration: i64,
+    iteration: usize,
     max_error: f64,
     mean_error: f64,
 }
 
-impl Convergence {
+impl<'a> Convergence<'a> {
     const MAX_ERROR_TOLERANCE: f64 = 0.01;
 
-    fn new(iterations: i64, verbose: bool) -> Self {
-        if verbose {
-            println!("Maximum number of iterations: {iterations}");
-            println!(
+    fn new(iterations: usize, log: Log<'a>) -> Self {
+        if let Some(log) = log {
+            log(&format!("Maximum number of iterations: {iterations}"));
+            log(&format!(
                 "Max error tolerance threshold: {}",
                 fmt_g(Self::MAX_ERROR_TOLERANCE)
-            );
+            ));
         }
         Convergence {
             iterations,
-            verbose,
+            log,
             iteration: 0,
             max_error: f64::MAX,
             mean_error: f64::MAX,
@@ -263,13 +267,13 @@ impl Convergence {
             && self.max_error > Self::MAX_ERROR_TOLERANCE
             && !self.mean_error.is_nan();
         if continuing {
-            if self.verbose {
-                println!(
+            if let Some(log) = self.log {
+                log(&format!(
                     "Iteration {}: mean error norm = {}, max error norm = {}",
                     self.iteration,
                     fmt_g(self.mean_error),
                     fmt_g(self.max_error)
-                );
+                ));
             }
             self.iteration += 1;
         }
@@ -309,13 +313,7 @@ impl Convergence {
 ///
 /// `field` is the forward field and `inverse` the output, both
 /// component-major with `3 * grid.num_voxels()` values.
-pub fn invert_field(
-    field: &[f64],
-    grid: &Grid,
-    iterations: i64,
-    verbose: bool,
-    inverse: &mut [f64],
-) {
+pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inverse: &mut [f64]) {
     let n = grid.num_voxels();
     inverse.fill(0.0);
     if n == 0 {
@@ -324,10 +322,12 @@ pub fn invert_field(
     let mut composed = vec![0.0; 3 * n];
     let mut scaled_norm = vec![0.0; n];
 
-    let mut inverse_spacing = [0.0; 3];
-    for d in 0..3 {
-        inverse_spacing[d] = 1.0 / grid.spacing[d];
-    }
+    // ITK takes the voxel sizes in the order of the physical axes, and its steps
+    // depend on that. On a grid whose axes are swapped or tilted these are not voxels,
+    // which the error that ends the inversion is in.
+    let inverse_spacing = grid.spacing.map(|size| 1.0 / size);
+    let aligned = (0..3).all(|r| (0..3).all(|c| r == c || grid.direction[r][c] == 0.0));
+    let to_voxels = (!aligned).then_some(&grid.physical_to_index);
 
     let forward = VectorField { data: field, grid };
 
@@ -335,8 +335,10 @@ pub fn invert_field(
     let slab_size = n / num_slabs;
     // sum and largest value of the residual norm in each slab
     let mut slabs = vec![(0.0, 0.0); num_slabs];
+    // largest residual in voxels in each slab, if that is not the same
+    let mut slab_errors = vec![0.0; num_slabs];
 
-    let mut convergence = Convergence::new(iterations, verbose);
+    let mut convergence = Convergence::new(iterations, log);
     while convergence.begin_step() {
         // residual of the current estimate: composed = estimate o forward
         let estimate = VectorField {
@@ -350,10 +352,12 @@ pub fn invert_field(
             let composed = SharedMut::new(&mut composed);
             let scaled_norm = SharedMut::new(&mut scaled_norm);
             let slabs = SharedMut::new(&mut slabs);
+            let slab_errors = SharedMut::new(&mut slab_errors);
             parallel_for(num_slabs, |begin, end| {
                 for s in begin..end {
                     let mut local_sum = 0.0;
                     let mut local_max = 0.0;
+                    let mut local_error = 0.0;
                     for v in s * slab_size..(s + 1) * slab_size {
                         let mut norm = 0.0;
                         for d in 0..3 {
@@ -367,17 +371,27 @@ pub fn invert_field(
                         if local_max < norm {
                             local_max = norm;
                         }
+                        if let Some(matrix) = to_voxels {
+                            // SAFETY: as above.
+                            let residual = [0, 1, 2].map(|d| unsafe { composed.get(v + d * n) });
+                            let [i, j, k] = mul(matrix, &residual);
+                            local_error = f64::max(local_error, (i * i + j * j + k * k).sqrt());
+                        }
                         unsafe { scaled_norm.set(v, norm) };
                         for d in 0..3 {
                             unsafe { composed.set(v + d * n, -composed.get(v + d * n)) };
                         }
                     }
                     unsafe { slabs.set(s, (local_sum, local_max)) };
+                    unsafe { slab_errors.set(s, local_error) };
                 }
             });
         }
         let epsilon = convergence.measured(&slabs, n);
         let max_error = convergence.max_error;
+        if to_voxels.is_some() {
+            convergence.max_error = slab_errors.iter().copied().fold(0.0, f64::max);
+        }
 
         // step the estimate
         let composed = &composed;
@@ -437,8 +451,8 @@ fn invert_along_axis(
     grid: &Grid,
     (along, voxels_per_mm): (usize, f64),
     inverse_spacing: f64,
-    iterations: i64,
-    verbose: bool,
+    iterations: usize,
+    log: Log,
 ) -> Option<Vec<f64>> {
     let n = grid.num_voxels();
     let mut inverse = vec![0.0; n];
@@ -463,7 +477,7 @@ fn invert_along_axis(
     let mut residual = vec![0.0; n];
     let mut slabs = vec![(0.0, 0.0); nz];
     let close_call = AtomicBool::new(false);
-    let mut convergence = Convergence::new(iterations, verbose);
+    let mut convergence = Convergence::new(iterations, log);
     while convergence.begin_step() {
         // residual(x) = w(x) + map(x + w(x)), for the current estimate w, with
         // map taken as zero where x + w(x) leaves the grid
@@ -977,7 +991,8 @@ fn distance_map(image: &[f64], g: &Grid) -> Vec<f64> {
                     // along one axis are disjoint.
                     line[q] = unsafe { d2s.get(start + q * stride[axis]) };
                 }
-                distance_transform_1d(&line, g.spacing[axis], &mut result, &mut v, &mut z);
+                let spacing = g.spacing[axis].abs();
+                distance_transform_1d(&line, spacing, &mut result, &mut v, &mut z);
                 for q in 0..len {
                     unsafe { d2s.set(start + q * stride[axis], result[q]) };
                 }
@@ -1026,27 +1041,27 @@ pub fn invert_displacement_map(
     map: &[f64],
     grid: &Grid,
     axis: usize,
-    iterations: i64,
-    verbose: bool,
+    iterations: usize,
+    log: Log,
 ) -> Vec<f64> {
     // How far a NaN or inf spreads depends on which neighbours rounding gives a tiny
     // weight, so only the field inversion says.
     let moved = voxel_axis_of(grid, axis).filter(|_| map.iter().all(|v| v.is_finite()));
     if let Some(moved) = moved {
-        let inverse_spacing = 1.0 / grid.spacing[axis];
-        let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, verbose);
+        let inverse_spacing = 1.0 / grid.spacing[moved.0];
+        let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, log);
         if let Some(inverse) = inverse {
             return inverse;
         }
-        if verbose {
-            println!("A value is too close to a limit; starting again as a 3D field");
+        if let Some(log) = log {
+            log("A value is too close to a limit; starting again as a 3D field");
         }
     }
     let n = grid.num_voxels();
     let mut field = vec![0.0; 3 * n];
     field[axis * n..(axis + 1) * n].copy_from_slice(map);
     let mut inverse = vec![0.0; 3 * n];
-    invert_field(&field, grid, iterations, verbose, &mut inverse);
+    invert_field(&field, grid, iterations, log, &mut inverse);
     // A fresh vector, not truncate/drain: those keep the full 3n capacity,
     // and the returned buffer becomes the NumPy array's storage as it is.
     inverse[axis * n..(axis + 1) * n].to_vec()
@@ -1056,11 +1071,11 @@ pub fn invert_displacement_map(
 pub fn invert_displacement_field(
     field: &[f64],
     grid: &Grid,
-    iterations: i64,
-    verbose: bool,
+    iterations: usize,
+    log: Log,
 ) -> Vec<f64> {
     let mut inverse = vec![0.0; 3 * grid.num_voxels()];
-    invert_field(field, grid, iterations, verbose, &mut inverse);
+    invert_field(field, grid, iterations, log, &mut inverse);
     inverse
 }
 
@@ -1288,7 +1303,8 @@ where
 /// Average Hausdorff distance between the nonzero voxels of two images on the
 /// same grid: the mean of the two directed average distances, in mm.
 pub fn compute_hausdorff_distance(a: &[f64], grid1: &Grid, b: &[f64], grid2: &Grid) -> Result<f64> {
-    if grid1.size != grid2.size || !grid1.same_geometry(grid2, 1e-6 * grid1.spacing[0], 1e-6) {
+    if grid1.size != grid2.size || !grid1.same_geometry(grid2, 1e-6 * grid1.spacing[0].abs(), 1e-6)
+    {
         return Err(Error::Runtime(
             "Inputs do not occupy the same physical space!".into(),
         ));
@@ -1456,7 +1472,7 @@ mod tests {
         .unwrap();
         let map = vec![0.1; 4 * 5 * 6];
         for axis in 0..3 {
-            let out = super::invert_displacement_map(&map, &grid, axis, 5, false);
+            let out = super::invert_displacement_map(&map, &grid, axis, 5, None);
             assert_eq!(out.len(), map.len());
             assert_eq!(out.capacity(), map.len());
         }

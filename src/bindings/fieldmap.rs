@@ -151,8 +151,9 @@ pub fn echo_turns<'py>(
 /// Parameters
 /// ----------
 /// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-///     Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
-///     array to avoid a copy on every call.
+///     Unwrapped first-echo phase of every frame. All values must be finite,
+///     also those outside the masks. Pass a Fortran-ordered array to avoid a copy
+///     on every call.
 /// first : int
 ///     Index in `echo_1` of the first frame of the batch.
 /// brain_masks : array_like of bool, shape (nx, ny, nz, n_batch)

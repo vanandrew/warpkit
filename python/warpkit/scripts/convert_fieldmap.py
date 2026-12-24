@@ -103,8 +103,9 @@ def convert_fieldmap(
     output : Sequence[PathLike[str] or str]
         Output paths. Give one path per frame, or one path to bundle several
         frames into a single file (4D for maps and field maps, 5D for fields).
-        A lone frame is written in its per-frame shape (3D for a map or field
-        map, 4D ``(X, Y, Z, 3)`` for a field), not as a one-frame series.
+        A lone frame is written in its per-frame shape: 3D for a map or field map,
+        and for a field ``(X, Y, Z, 3)``, or ``(X, Y, Z, 1, 3)`` if it is ``"ants"``
+        or ``"afni"``.
     from_type : str
         Input type: ``"map"`` (1-channel, mm), ``"field"`` (3-channel, mm) or
         ``"fieldmap"`` (1-channel, Hz).
@@ -182,7 +183,8 @@ def convert_fieldmap(
     # _warp_io.read_input_frames knows about map/field only; remap "fieldmap"
     # to "map" since on disk a Hz field map is shaped like a 1-channel map.
     from_io = "map" if from_type == "fieldmap" else from_type
-    frames = select_frame(read_input_frames(list(input), from_io), frame)
+    one_grid = frame is None and len(output) == 1
+    frames = select_frame(read_input_frames(list(input), from_io, one_grid), frame)
 
     logger.info(
         f"{count_of(len(frames), 'frames')}: "

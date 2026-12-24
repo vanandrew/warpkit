@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
-from types import EllipsisType, SimpleNamespace
+from types import EllipsisType, SimpleNamespace, TracebackType
 from typing import Any, Protocol
 
 import nibabel as nib
@@ -142,6 +142,12 @@ def _require_grid(*images: nib.Nifti1Image) -> None:
             )
 
 
+def _frame_time(img: nib.Nifti1Image) -> float:
+    """Return the time between the frames of a series, or 0 if its header has none."""
+    # nibabel refuses to write a negative one; 0 also replaces NaN
+    return max(0.0, float(np.asarray(img.header.get_zooms())[3]))
+
+
 def _source_file(dataobj: object) -> Path | None:
     """Return the file that ``img.dataobj`` reads, or None for other data."""
     if type(dataobj) is not ArrayProxy:
@@ -183,6 +189,24 @@ def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:
     return file_like, dataobj
 
 
+def _check_gzip(dataobj: object) -> None:
+    """Read a gzipped file that ``img.dataobj`` reads to its end, to compare its checksum.
+
+    nibabel stops at the last voxel, which is before the checksum. Does nothing for
+    other data. :class:`FrameReader` compares it by itself.
+
+    Raises
+    ------
+    gzip.BadGzipFile
+        If the file is damaged or cut short.
+    """
+    if (source := _gzipped_source(dataobj)) is None:
+        return
+    with _naming_damaged_gzip(source[0]), gzip.GzipFile(source[0], "rb") as file:
+        while file.read(1 << 20):
+            pass
+
+
 def _read_from(file: str | gzip.GzipFile, proxy: _FileData) -> ArrayProxy:
     """Return a proxy that reads what ``proxy`` does from another copy of its file."""
     spec = (proxy.shape, proxy.dtype, proxy.offset, proxy.slope, proxy.inter)
@@ -198,8 +222,9 @@ class FrameReader:
     to end, and sets aside frames that it passes on the way to the one asked for.
 
     Any thread may read. While one decompresses, others that need the same file
-    wait. Use it as a context manager, or call :meth:`close`, to close the file if
-    not every frame may be read.
+    wait. Use it as a context manager if not every frame may be read: when the block
+    ends without an error, the rest of the file is read to compare its checksum. Or
+    call :meth:`close`, which only closes the file.
 
     Parameters
     ----------
@@ -228,7 +253,7 @@ class FrameReader:
         ------
         gzip.BadGzipFile
             If a gzipped file is cut short or damaged. Its checksum is compared
-            when the last frame is read.
+            when the last frame is read, or else at the end of the ``with`` block.
         """
         if self._source is None:
             return self._frame(self._dataobj, i)
@@ -245,10 +270,7 @@ class FrameReader:
             frame = self._frame(self._dataobj, i)
             self._next = max(self._next, i + 1)
             if self._next == self._n_frames:
-                # the checksum is only compared at the end of the file
-                while self._file.read(1 << 20):
-                    pass
-                self._close_file()
+                self._read_to_end()
             return frame
 
     def close(self) -> None:
@@ -258,6 +280,13 @@ class FrameReader:
             self._passed.clear()
             self._next = 0
 
+    def _read_to_end(self) -> None:
+        """Read the rest of the file, where its checksum is compared, and close it."""
+        if self._file is not None:
+            while self._file.read(1 << 20):
+                pass
+        self._close_file()
+
     def _close_file(self) -> None:
         if self._file is not None:
             self._file.close()
@@ -266,8 +295,18 @@ class FrameReader:
     def __enter__(self) -> FrameReader:
         return self
 
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            if exc_type is None and self._source is not None:
+                with self._lock, _naming_damaged_gzip(self._source[0]):
+                    self._read_to_end()
+        finally:
+            self.close()
 
     def _frame(self, dataobj: _Sliceable, i: int) -> npt.NDArray[Any]:
         return np.asarray(_read_slice(dataobj, (..., i) if self._is_series else ...))

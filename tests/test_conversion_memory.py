@@ -114,20 +114,13 @@ def test_the_same_output_twice_is_refused(tmp_path, command):
     assert not output.exists()
 
 
-def test_saved_frames_do_not_depend_on_the_file_they_replace(tmp_path, monkeypatch):
-    """Data mapped from a file is lost, or a crash, when the file is truncated."""
-    path = _save(_maps(1, (8, 7, 6))[..., 0], tmp_path / "map.nii")
-    mapped = []
-
-    def to_filename(img, _filename):
-        base = img.dataobj
-        while base is not None and not isinstance(base, np.memmap):
-            base = getattr(base, "base", None)
-        mapped.append(base is not None)
-
-    monkeypatch.setattr(nib.Nifti1Image, "to_filename", to_filename)
+def test_saved_frames_do_not_depend_on_the_file_they_replace(tmp_path):
+    """An uncompressed input is mapped into memory while it is replaced."""
+    data = _maps(1, (8, 7, 6))[..., 0]
+    path = _save(data, tmp_path / "map.nii")
     unchanged(input=[path], output=[path])
-    assert mapped == [False]
+    out = nib.Nifti1Image.from_filename(path)
+    np.testing.assert_array_equal(np.asarray(out.dataobj), data.astype(np.float32))
 
 
 @pytest.mark.parametrize("command", [to_hz, to_ants, invert])

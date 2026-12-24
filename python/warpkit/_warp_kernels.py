@@ -19,12 +19,13 @@ from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
     _apply_orientation,
+    _as_new_data,
     _finish_warp,
+    _forget_old_data,
     _ras_grid,
     _RasGrid,
     _reorient,
-    _split_affine,
-    _store_as_float,
+    _split_grid,
     get_ras_orient_transform,
 )
 from .concurrency import limits_cpus, run_executor
@@ -133,7 +134,7 @@ def _invert_maps(
     data = maps_ras.dataobj
 
     # split affine into components
-    translations, rotations, zooms = _split_affine(maps_ras.affine)
+    translations, rotations, zooms = _split_grid(maps_ras.affine, maps_ras.shape)
 
     # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame the map is composed along, not the physical orientation
@@ -185,7 +186,7 @@ def _invert_maps(
         nib.Nifti1Image(new_data, maps_ras.affine, maps_ras.header),
         from_canonical,
     )
-    _store_as_float(inv_displacement_maps)
+    _as_new_data(inv_displacement_maps)
 
     # return inverted maps
     return inv_displacement_maps
@@ -234,7 +235,9 @@ def invert_displacement_field(
     data = displacement_field_ras.get_fdata(caching="unchanged")
 
     # split affine into components
-    translations, rotations, zooms = _split_affine(displacement_field_ras.affine)
+    translations, rotations, zooms = _split_grid(
+        displacement_field_ras.affine, displacement_field_ras.shape
+    )
 
     # invert in data space: drop the affine's rotation so the inverter works in the
     # voxel grid frame rather than the physical orientation
@@ -257,7 +260,7 @@ def invert_displacement_field(
         ),
         from_canonical,
     )
-    _store_as_float(inv_displacement_field)
+    _as_new_data(inv_displacement_field)
 
     # return inverted maps
     return inv_displacement_field
@@ -408,8 +411,10 @@ def compose_transforms(
     """
     to_canonical, from_canonical = get_ras_orient_transform(reference_image)
     # only the grid matters, so do not reorient (and read) the data
-    shape = np.zeros(3)
-    shape[np.asarray(to_canonical)[:, 0].astype(int)] = reference_image.shape[:3]
+    shape = [0, 0, 0]
+    ras_axes = np.asarray(to_canonical)[:, 0]
+    for size, ras_axis in zip(reference_image.shape[:3], ras_axes, strict=True):
+        shape[int(ras_axis)] = size
     affine = reference_image.affine @ nib.orientations.inv_ornt_aff(
         to_canonical, reference_image.shape[:3]
     )
@@ -426,10 +431,11 @@ def compose_transforms(
             chain.append((transform[:3, :3], transform[:3, 3]))
         else:
             chain.append(_kernel_field(transform))
-    origin, rotations, zooms = _split_affine(affine)
+    origin, rotations, zooms = _split_grid(affine, tuple(shape))
     field = _reorient(
         nib.Nifti1Image(
-            _core.compose_transforms(shape, origin, rotations, zooms, chain), affine
+            _core.compose_transforms(np.array(shape), origin, rotations, zooms, chain),
+            affine,
         ),
         from_canonical,
     )
@@ -513,9 +519,10 @@ def resample_image(
     # The header comes from the reference: its data type may not hold integer
     # labels, and saving floats to an integer type would rescale them.
     if keep_integers:
+        _forget_old_data(resampled_image.header)
         resampled_image.set_data_dtype(in_dtype)
     else:
-        _store_as_float(resampled_image)
+        _as_new_data(resampled_image)
     return resampled_image
 
 
@@ -551,8 +558,12 @@ def compute_hausdorff_distance(
     image2_data = image2_ras.get_fdata(caching="unchanged")
 
     # split affine into components
-    image1_origin, image1_rotations, image1_zooms = _split_affine(image1_ras.affine)
-    image2_origin, image2_rotations, image2_zooms = _split_affine(image2_ras.affine)
+    image1_origin, image1_rotations, image1_zooms = _split_grid(
+        image1_ras.affine, image1_ras.shape
+    )
+    image2_origin, image2_rotations, image2_zooms = _split_grid(
+        image2_ras.affine, image2_ras.shape
+    )
 
     # compute hausdorff distance
     hausdorff_distance = _core.compute_hausdorff_distance(
@@ -597,7 +608,9 @@ def compute_jacobian_determinant(
     data = displacement_field_ras.get_fdata(caching="unchanged")
 
     # split affine into components
-    origin, rotations, zooms = _split_affine(displacement_field_ras.affine)
+    origin, rotations, zooms = _split_grid(
+        displacement_field_ras.affine, displacement_field_ras.shape
+    )
 
     # compute jacobian determinant
     jacobian_determinant = _core.compute_jacobian_determinant(
@@ -613,7 +626,7 @@ def compute_jacobian_determinant(
         ),
         from_canonical,
     )
-    _store_as_float(jacobian_determinant_image)
+    _as_new_data(jacobian_determinant_image)
     # the field's header may say that it holds vectors
     jacobian_determinant_image.header.set_intent("none", (), "")
 

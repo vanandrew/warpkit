@@ -320,8 +320,9 @@ def correlated_frames(
     Parameters
     ----------
     echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-        Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
-        array to avoid a copy on every call.
+        Unwrapped first-echo phase of every frame. All values must be finite,
+        also those outside the masks. Pass a Fortran-ordered array to avoid a copy
+        on every call.
     first : int
         Index in `echo_1` of the first frame of the batch.
     brain_masks : array_like of bool, shape (nx, ny, nz, n_batch)
@@ -383,7 +384,7 @@ def invert_displacement_field(
     origin: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     direction: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     spacing: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
-    iterations: typing.SupportsInt | typing.SupportsIndex = 50,
+    iterations: typing.SupportsIndex = 50,
     verbose: bool = False,
 ) -> numpy.typing.NDArray[numpy.float64]:
     """
@@ -417,6 +418,11 @@ def invert_displacement_field(
         Displacements on the outermost voxels are fixed to 0, so pad the input
         if the edges matter.
 
+    Raises
+    ------
+    ValueError
+        If `iterations` is negative.
+
     See Also
     --------
     invert_displacement_map : Invert a single-axis displacement map.
@@ -428,8 +434,8 @@ def invert_displacement_map(
     origin: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     direction: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     spacing: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
-    axis: typing.SupportsInt | typing.SupportsIndex = 1,
-    iterations: typing.SupportsInt | typing.SupportsIndex = 50,
+    axis: typing.SupportsIndex = 1,
+    iterations: typing.SupportsIndex = 50,
     verbose: bool = False,
 ) -> numpy.typing.NDArray[numpy.float64]:
     """
@@ -471,7 +477,7 @@ def invert_displacement_map(
     Raises
     ------
     ValueError
-        If `axis` is not 0, 1 or 2.
+        If `axis` is not 0, 1 or 2, or `iterations` is negative.
 
     See Also
     --------
@@ -604,6 +610,8 @@ def compose_transforms(
     ValueError
         If a transform is not one of the two kinds of tuple, or an array has the
         wrong shape.
+    MemoryError
+        If the output does not fit in memory.
 
     See Also
     --------
@@ -677,6 +685,8 @@ def resample(
     ValueError
         If `interpolation` is not one of the names above, or an array has the
         wrong shape.
+    MemoryError
+        If the output does not fit in memory.
 
     See Also
     --------
@@ -722,7 +732,7 @@ def romeo_unwrap3d(
     mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
     mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
-    maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
+    maxseeds: typing.SupportsIndex = 1,
     merge_regions: bool = False,
     correct_regions: bool = False,
 ) -> numpy.typing.NDArray[numpy.float32]:
@@ -770,6 +780,9 @@ def romeo_unwrap3d(
         If `weights` is not ``"romeo"``, if `merge_regions` or `correct_regions`
         is True, if `phase` is not 3D, or if a non-empty `mag` or `mask` does not
         match `phase`.
+    RuntimeError
+        If there is nothing to unwrap: no two neighbouring voxels in the mask have
+        signal.
 
     See Also
     --------
@@ -794,7 +807,7 @@ def romeo_unwrap4d(
     mag: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None,
     mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_] | None,
     correct_global: bool = True,
-    maxseeds: typing.SupportsInt | typing.SupportsIndex = 1,
+    maxseeds: typing.SupportsIndex = 1,
     merge_regions: bool = False,
     correct_regions: bool = False,
 ) -> numpy.typing.NDArray[numpy.float32]:
@@ -842,6 +855,9 @@ def romeo_unwrap4d(
         is True, if `phase` is not 4D or has fewer than 2 echoes, if `tes` does
         not have one entry per echo, or if a non-empty `mag` or `mask` has the
         wrong shape.
+    RuntimeError
+        If there is nothing to unwrap: no two neighbouring voxels in the mask have
+        signal.
 
     See Also
     --------
@@ -863,7 +879,7 @@ def romeo_unwrap4d(
 def romeo_unwrap_echoes(
     phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    start_echo: typing.SupportsInt | typing.SupportsIndex = 1,
+    start_echo: typing.SupportsIndex = 1,
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Unwrap the later echoes of multi-echo phase voxel by voxel.
@@ -1054,7 +1070,8 @@ def thread_count(default: int | None = None) -> int:
     Returns
     -------
     int
-        Number of threads, at least 1.
+        Number of threads, at least 1. A limit above the number of CPUs is returned
+        as it is, though the kernels use no more threads than there are CPUs.
     """
 
 def wrap_phase(

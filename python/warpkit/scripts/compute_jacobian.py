@@ -33,7 +33,9 @@ from ._cli import (
     start_logging,
     usage_errors,
 )
+from ._metadata import ensure_image
 from ._warp_io import (
+    SOURCE_WARNING,
     check_choice,
     check_outputs,
     frame_to_itk_field,
@@ -73,6 +75,7 @@ def compute_jacobian(
     from_format: str = "itk",
     axis: str | None = None,
     frame: int | None = None,
+    source: PathLike[str] | str | nib.Nifti1Image | None = None,
     n_cpus: int | None = None,
 ) -> ComputeJacobianResult:
     """Compute the Jacobian determinant of each frame of a displacement warp.
@@ -104,6 +107,11 @@ def compute_jacobian(
         ``"map"``.
     frame : int or None, optional
         0-based index of a single frame to process. Defaults to all frames.
+    source : PathLike[str] or str or nib.Nifti1Image or None, optional
+        Image the warp is applied to, such as the T1w image for a T1w-to-template
+        warp. Only its grid is used. Needed for ``"fsl"`` or ``"afni"`` fields if
+        that image is on another grid than the warp: by default the two grids are
+        taken to be the same.
     n_cpus : int or None, optional
         Most CPUs to use, for everything (default: all available).
 
@@ -115,9 +123,9 @@ def compute_jacobian(
     Raises
     ------
     ValueError
-        If ``from_type``, ``from_format`` or ``axis`` is not an accepted
-        value; if ``frame`` is out of range; if ``axis`` is missing for a map
-        input; if an input has an unsupported shape; or if the number of
+        If ``from_type``, ``from_format`` or ``axis`` is not an accepted value; if
+        ``frame`` is out of range; if ``axis`` is missing for a map input; if ``source``
+        is given for one; if an input has an unsupported shape; or if the number of
         output paths is neither 1 nor the number of frames.
     """
     if from_type not in ("map", "field"):
@@ -126,10 +134,18 @@ def compute_jacobian(
     if axis is not None:
         check_choice("axis", axis, AXIS_MAP)
 
-    frames = select_frame(read_input_frames(list(input), from_type), frame)
+    one_grid = frame is None and len(output) == 1
+    frames = select_frame(read_input_frames(list(input), from_type, one_grid), frame)
 
     if from_type == "map" and not axis:
         raise ValueError("--axis is required when the input is a displacement map.")
+
+    source_img = None if source is None else ensure_image(source)
+    if source_img is None:
+        if from_type == "field" and from_format == "fsl":
+            logger.warning(SOURCE_WARNING)
+    elif from_type == "map":
+        raise ValueError("--source does not apply to displacement maps")
 
     in_fmt_label = from_format if from_type == "field" else "n/a"
     logger.info(
@@ -140,7 +156,9 @@ def compute_jacobian(
     with Stage("Computing Jacobians", len(frames)) as stage:
 
         def jacobian(img: nib.Nifti1Image) -> nib.Nifti1Image:
-            field_itk = frame_to_itk_field(img, from_type, from_format, axis)
+            field_itk = frame_to_itk_field(
+                img, from_type, from_format, axis, source_img
+            )
             result = compute_jacobian_determinant(field_itk)
             stage.step()
             return result
@@ -214,6 +232,14 @@ def main() -> None:
         type=int,
         help="Optional: compute the Jacobian of a single 0-indexed frame from the input.",
     )
+    parser.add_argument(
+        "--source",
+        help=(
+            "Image the warp is applied to, such as the T1w image for a "
+            "T1w-to-template warp. Needed for fsl and afni fields if that image is "
+            "on another grid than the warp. Only its grid is used."
+        ),
+    )
     add_n_cpus_arg(parser)
     add_verbose_arg(parser)
 
@@ -228,5 +254,6 @@ def main() -> None:
             from_format=args.from_format,
             axis=args.axis,
             frame=args.frame,
+            source=args.source,
             n_cpus=args.n_cpus,
         )

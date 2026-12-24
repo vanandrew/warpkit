@@ -12,12 +12,14 @@ pub mod warps;
 
 use numpy::ndarray::{Array, IxDyn, ShapeBuilder};
 use numpy::{
-    Element, IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+    Element, IntoPyArray, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyModule};
+use std::sync::Mutex;
 
 use crate::error::Error;
 use crate::geometry::{Grid, Mat3, Vec3};
@@ -54,7 +56,17 @@ pub fn as_farray<'py, T: Element>(obj: &Bound<'py, PyAny>) -> PyResult<PyReadonl
     let array = numpy.call_method("asarray", (obj,), Some(&kwargs))?;
     let kwargs = PyDict::new(py);
     kwargs.set_item("requirements", "FA")?;
-    let array = numpy.call_method("require", (array,), Some(&kwargs))?;
+    let mut array = numpy.call_method("require", (array,), Some(&kwargs))?;
+    let bool_type = numpy::dtype::<bool>(py);
+    if numpy::dtype::<T>(py).is_equiv_to(&bool_type) {
+        // NumPy takes every byte but 0 for true, and a view can hold any, but a
+        // Rust `bool` must be 0 or 1
+        let bytes = array.call_method1("view", (numpy::dtype::<u8>(py),))?;
+        let view = bytes.cast::<PyArrayDyn<u8>>()?.readonly();
+        if data(&view)?.iter().any(|&byte| byte > 1) {
+            array = numpy.call_method1("not_equal", (&bytes, 0))?;
+        }
+    }
     Ok(array.cast_into::<PyArrayDyn<T>>()?.readonly())
 }
 
@@ -143,6 +155,35 @@ pub fn grid_from(
         direction,
         spacing,
     )?)
+}
+
+/// Prints the messages of a kernel that runs with the GIL released through
+/// Python's `print`, so that they go to `sys.stdout`.
+#[derive(Default)]
+pub struct Printer {
+    error: Mutex<Option<PyErr>>,
+}
+
+impl Printer {
+    /// Print a line, unless printing has failed before.
+    pub fn print(&self, line: &str) {
+        let mut error = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        if error.is_none() {
+            *error = Python::attach(|py| {
+                py.import("builtins")?.call_method1("print", (line,))?;
+                Ok(())
+            })
+            .err();
+        }
+    }
+
+    /// The error of the first line that could not be printed, if any.
+    pub fn finish(self) -> PyResult<()> {
+        match self.error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Run every lazy one-time initialisation the bindings depend on: the NumPy
