@@ -5,12 +5,14 @@ import gzip
 import tracemalloc
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 import pytest
+from indexed_gzip import IndexedGzipFile
 from nibabel.nifti1 import Nifti1Extension
 from nibabel.openers import ImageOpener
 from numpy.testing import assert_allclose, assert_array_equal
@@ -593,8 +595,13 @@ def test_interrupted_run_leaves_no_output(monkeypatch, tmp_path):
     [(1, (4, 24), 2), (3, (12, 132), 20)],
 )
 def test_memory_does_not_grow_with_the_series(
-    n_cpus, lengths, allowed, transform, extension, tmp_path
+    n_cpus, lengths, allowed, transform, extension, tmp_path, monkeypatch
 ):
+    # nibabel's reader of gzipped files has a buffer of 4 MiB, as much as 25 frames.
+    # Threads that first read a file at the same moment each open it, so the number
+    # of buffers varies by chance.
+    small_buffer = partial(IndexedGzipFile, buffer_size=1 << 16)
+    monkeypatch.setattr("nibabel._compression.IndexedGzipFile", small_buffer)
     shape = (32, 32, 20)
     frame_bytes = int(np.prod(shape)) * 8
     peaks = []
