@@ -1,8 +1,8 @@
 //! PyO3 bindings: argument conversion and validation around the kernels.
 //!
 //! Array arguments are converted with `numpy.asarray(x, dtype=..., order="F")`
-//! (copying only when the dtype or layout differs), the same coercion the
-//! pybind11 bindings applied. Kernels run with the GIL released.
+//! (copying only when the dtype or layout differs). Kernels run with the GIL
+//! released.
 
 pub mod fieldmap;
 pub mod morphology;

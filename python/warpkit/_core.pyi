@@ -1,7 +1,8 @@
 """
 Compiled core of warpkit: ROMEO phase unwrapping, warp operations
-(displacement inversion, resampling, Jacobian determinant, Hausdorff distance)
-and binary morphology on 3D masks.
+(displacement inversion, resampling, Jacobian determinant, Hausdorff distance),
+binary morphology on 3D masks, and MEDIC's per-frame field-map fit and
+temporal-consistency correction.
 
 These are low-level functions that operate on plain NumPy arrays. Most users
 should call the NIfTI-aware wrappers in :mod:`warpkit.unwrap` and
@@ -522,9 +523,10 @@ def phase_slopes(
     weighting each echo by ``weights``: ``slope = sum(w x * w y) / sum((w
     x)**2)`` with ``x`` the echo times, as
     :func:`warpkit.model.weighted_regression` does. A voxel whose weights are
-    all 0 gets a slope of 0. The sums add the echoes in order; ``wx_float32``
-    and ``wy_float32`` round the products ``w * x`` and ``w * y`` to float32,
-    for results identical to ``weighted_regression`` on float32 operands.
+    all 0 gets a slope of 0. The sums add the echoes in the order numpy does,
+    which is pairwise for some of them from 8 echoes on. ``wx_float32`` and
+    ``wy_float32`` round the products ``w * x`` and ``w * y`` to float32, for
+    results identical to ``weighted_regression`` on float32 operands.
 
     Parameters
     ----------
@@ -1061,11 +1063,11 @@ def wrap_phase(
     Wrap phase into [-pi, pi] with plain arithmetic.
 
     Gives ``x - 2*pi*round(x / (2*pi))`` (rounding half to even) for every
-    value, computed in float64 and rounded once to float32. It replaces
-    ``np.angle(np.exp(1j * x))``, which it matches up to the last bits, and
-    unlike it gives the same result on every platform: numpy hands complex
-    ``exp`` and ``arctan2`` to the platform's maths library. Phase already in
-    [-pi, pi] comes back unchanged; a non-finite value gives NaN.
+    value, computed in float64 and rounded once to float32. It matches
+    ``np.angle(np.exp(1j * x))`` up to the last bits, but gives the same result
+    on every platform: numpy hands complex ``exp`` and ``arctan2`` to the
+    platform's maths library. Phase already in [-pi, pi] comes back unchanged; a
+    non-finite value gives NaN.
 
     Parameters
     ----------

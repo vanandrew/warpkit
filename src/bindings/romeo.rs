@@ -208,8 +208,8 @@ pub fn romeo_voxelquality<'py>(
 /// weights : str
 ///     Edge-weight preset. Only ``"romeo"`` is supported.
 /// mag : array_like of float32, shape (nx, ny, nz)
-///     Magnitude image, used to weight edges. Pass an empty array to unwrap
-///     from phase alone.
+///     Magnitude image, used to weight edges. Pass ``None`` or an empty array
+///     to unwrap from phase alone.
 /// mask : array_like of bool, shape (nx, ny, nz)
 ///     Voxels to unwrap. Voxels outside the mask are not unwrapped. Pass an empty
 ///     array to unwrap every voxel.

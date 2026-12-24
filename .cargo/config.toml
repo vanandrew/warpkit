@@ -1,4 +1,4 @@
-# Architecture baseline, as the CMake build set it. x86_64 targets the v2
+# Architecture baseline. x86_64 targets the v2
 # microarch level (Nehalem 2008: SSE3/SSE4.1/SSE4.2/popcnt), universal in
 # anything that can install a current Linux distro; Linux aarch64 targets
 # ARMv8.2-A; Apple silicon already defaults to apple-m1. An explicit RUSTFLAGS

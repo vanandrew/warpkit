@@ -172,9 +172,8 @@ def get_largest_connected_component(
         # touching voxels with different nonzero values are kept apart, so
         # another dtype (e.g. a label map) goes the way below
         return _core.largest_connected_component(mask_data, connectivity=3)
-    # as scikit-image's label() did, which this replaced: values are truncated
-    # to integers, and components of equal size rank by their first voxel in C
-    # order
+    # as scikit-image's label() does: values are truncated to integers, and
+    # components of equal size rank by their first voxel in C order
     values = np.asarray(mask_data).astype(np.intp)
     structure = generate_binary_structure(values.ndim, values.ndim)
     largest: npt.NDArray[np.bool_] = np.zeros(values.shape, dtype=np.bool_)

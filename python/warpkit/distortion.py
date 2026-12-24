@@ -61,8 +61,10 @@ def medic(
         ``(x, y, z, n_frames)``; a 3D image is treated as a single frame. All
         echoes must share the same shape and affine. Values may be in radians
         or any linear scaling of them (for example scanner integer units):
-        they are linearly rescaled to [-pi, pi] using the minimum and maximum
-        of the first processed frame, unless ``phase_in_radians`` is True.
+        they are linearly rescaled to [-pi, pi], unless ``phase_in_radians`` is
+        True. The values that stand for -pi and pi are the most common minimum and
+        maximum across echoes of the first requested frame that is not constant and
+        has finite values in every echo.
     mag : list[nibabel.Nifti1Image]
         Magnitude images, one per echo and in the same order as ``phase``, with
         the same shape and affine as the phase images.
@@ -149,10 +151,11 @@ def medic(
         time, if ``frames`` is empty or out of range, if ``border_filt`` or
         ``svd_filt`` is less than 1, if ``border_fwhm`` or
         ``automask_dilation`` is negative, if ``temporal_threshold`` is out of
-        range, if ``mask`` does not fit the images, if it is 3D and empty, if the
-        phase of the first requested frame has no finite values, or if
-        ``phase_in_radians`` is True but the phase spans more than 2*pi. All
-        but the last three are checked before any processing.
+        range, if ``mask`` does not fit the images, if it is 3D and empty, if no
+        requested frame has finite phase values in every echo, if
+        ``phase_in_radians`` is True but the phase spans more than 2*pi, or if no
+        frame has any signal inside its mask. All but the last four are checked
+        before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.

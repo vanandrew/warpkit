@@ -23,7 +23,7 @@ mod warps;
 use pyo3::prelude::*;
 
 /// Compiled core of warpkit: ROMEO phase unwrapping, warp operations
-/// (displacement inversion, resampling, Jacobian determinant, Hausdorff distance)
+/// (displacement inversion, resampling, Jacobian determinant, Hausdorff distance),
 /// binary morphology on 3D masks, and MEDIC's per-frame field-map fit and
 /// temporal-consistency correction.
 ///

@@ -493,7 +493,7 @@ def displacement_map_to_field(
     convert_warp : Conversion between warp conventions.
     """
     # select the frame before anything else: reorienting a 4D image reads all of
-    # it, which made converting a series frame by frame quadratic in its length
+    # it, so converting a series frame by frame would be quadratic in its length
     if displacement_map.ndim == 4:
         displacement_map = nib.Nifti1Image(
             np.asarray(_read_slice(displacement_map.dataobj, (..., frame))),
