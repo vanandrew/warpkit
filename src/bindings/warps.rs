@@ -33,8 +33,10 @@ fn require_not_empty(shape: &[usize], name: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// The output grid of a kernel, whose shape is given as an array.
+/// The output grid of a kernel, whose shape is given as an array. The output has
+/// `components` values per voxel.
 fn output_grid_from(
+    components: usize,
     shape: &Bound<'_, PyAny>,
     origin: &Bound<'_, PyAny>,
     direction: &Bound<'_, PyAny>,
@@ -55,7 +57,7 @@ fn output_grid_from(
         *n = value as isize;
     }
     // ask for the memory first: a kernel that does not get it ends the process
-    let values = size.iter().try_fold(3usize, |product, &n| {
+    let values = size.iter().try_fold(components, |product, &n| {
         product.checked_mul(usize::try_from(n).unwrap_or(0))
     });
     let fits = |n| Vec::<f64>::new().try_reserve_exact(n).is_ok();
@@ -330,6 +332,7 @@ pub fn compose_transforms<'py>(
     }
 
     let output_grid = output_grid_from(
+        3,
         output_shape,
         output_origin,
         output_direction,
@@ -484,6 +487,7 @@ pub fn resample<'py>(
         transform_spacing,
     )?;
     let output_grid = output_grid_from(
+        1,
         output_shape,
         output_origin,
         output_direction,

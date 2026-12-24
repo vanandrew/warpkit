@@ -72,7 +72,7 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
   an image that takes its header from another needs `_as_new_data`, or it keeps that
   image's data type, description and AFNI extension. Kernels take grids without
-  shear: `_ras_grid` warns about others),
+  shear: `_ras_grid` and `_split_grid` warn about others),
   `_warp_kernels.py` (inversion, composition, resampling, Jacobian) and
   `_fieldmaps.py` (Hz to mm and back). A new public helper needs a line in
   its `__all__`. Inside the package, import private names from the module that

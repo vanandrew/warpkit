@@ -241,6 +241,48 @@ def _split_affine(
     return affine[:3, 3], directions, np.array([size_x, size_y, size_z])
 
 
+def _split_grid(
+    affine: npt.NDArray[np.floating[Any]] | None, shape: tuple[int, ...]
+) -> tuple[
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+    npt.NDArray[np.floating[Any]],
+]:
+    """Split an affine with :func:`_split_affine`, with a warning if it is sheared.
+
+    ``affine`` and ``shape`` are those the kernels are given, in RAS order: which
+    voxels a dropped shear moves depends on the order of the axes. ``shape`` may have
+    more than three axes.
+    """
+    parts = _split_affine(affine)
+    given = np.asarray(affine, dtype=np.float64)
+    _warn_if_sheared(given.tobytes(), (shape[0], shape[1], shape[2]))
+    return parts
+
+
+# remembered, so that a grid gives one warning and not one for each frame
+@functools.lru_cache(maxsize=32)
+def _warn_if_sheared(affine_bytes: bytes, shape: tuple[int, int, int]) -> None:
+    """Log a warning if :func:`_split_affine` moves voxels of a grid noticeably."""
+    affine = np.frombuffer(affine_bytes, dtype=np.float64).reshape(4, 4)
+    origin, directions, spacing = _split_affine(affine)
+    corners = (
+        np.indices((2, 2, 2)).reshape(3, -1)
+        * (np.maximum(np.array(shape) - 1, 0)[:, np.newaxis])
+    )
+    given = affine[:3, :3] @ corners + affine[:3, 3:]
+    used = (directions * spacing) @ corners + origin[:, np.newaxis]
+    moved = np.linalg.norm(given - used, axis=0).max()
+    if moved > 0.05 * np.abs(spacing).min():
+        logger.warning(
+            "The affine of an image of shape %s (in RAS order) is sheared, which is "
+            "not supported: its voxels are taken to be up to %.2g mm from where the "
+            "affine puts them. Resample the image to a grid without shear first",
+            shape,
+            moved,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _RasGrid:
     """A grid with its axes reordered and flipped to RAS, as the kernels take it.
@@ -279,13 +321,12 @@ def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGr
     ras = nib.orientations.axcodes2ornt("RAS")
     to_ras = _ornt_transform(stored, ras)
     from_ras = _ornt_transform(ras, stored)
-    origin, directions, spacing = _split_affine(
-        affine @ nib.orientations.inv_ornt_aff(to_ras, shape)
-    )
-    _warn_if_sheared(affine, shape)
     ras_shape = [0, 0, 0]
     for size, axis in zip(shape, to_ras[:, 0], strict=True):
         ras_shape[int(axis)] = size
+    origin, directions, spacing = _split_grid(
+        affine @ nib.orientations.inv_ornt_aff(to_ras, shape), tuple(ras_shape)
+    )
     for array in (to_ras, from_ras, origin, directions, spacing):
         array.setflags(write=False)
     return _RasGrid(
@@ -298,38 +339,16 @@ def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGr
     )
 
 
-def _warn_if_sheared(
-    affine: npt.NDArray[np.floating[Any]], shape: tuple[int, int, int]
-) -> None:
-    """Log a warning if :func:`_split_affine` moves voxels of a grid noticeably."""
-    origin, directions, spacing = _split_affine(affine)
-    corners = (
-        np.indices((2, 2, 2)).reshape(3, -1)
-        * (np.maximum(np.array(shape) - 1, 0)[:, np.newaxis])
-    )
-    given = affine[:3, :3] @ corners + affine[:3, 3:]
-    used = (directions * spacing) @ corners + origin[:, np.newaxis]
-    moved = np.linalg.norm(given - used, axis=0).max()
-    if moved > 0.05 * np.abs(spacing).min():
-        logger.warning(
-            "The affine of an image of shape %s is sheared, which is not supported: "
-            "its voxels are taken to be up to %.2g mm from where the affine puts them. "
-            "Resample the image to a grid without shear first",
-            shape,
-            moved,
-        )
-
-
 def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
     """Raise ValueError if an image's header is contradictory about left and right."""
     header = img.header
-    # FSL's x axis depends on the handedness, so the two orientations must agree
-    right_handed = {
-        bool(np.linalg.det(np.asarray(form)[:3, :3]) > 0)
-        for form in (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
-        if form is not None
-    }
-    if len(right_handed) > 1:
+    sform = header.get_sform(coded=True)[0]
+    if sform is None or int(header["qform_code"]) == 0:
+        return
+    # FSL's x axis depends on the handedness, so the two orientations must agree. That
+    # of the qform is the sign of pixdim[0], also if its rotation is not valid.
+    sform_right_handed = np.linalg.det(np.asarray(sform)[:3, :3]) > 0
+    if sform_right_handed != (float(header["pixdim"][0]) >= 0):
         raise ValueError(
             "cannot use FSL transforms with an image whose sform and qform disagree "
             "about left and right; correct its header first"

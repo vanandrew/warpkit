@@ -1427,15 +1427,18 @@ def test_inversion_refuses_a_negative_number_of_iterations():
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("kind", ["map", "field"])
-def test_inversion_is_accurate_on_uneven_grids_with_swapped_axes(kind, axis):
+@pytest.mark.parametrize("tilt", [0, 15, 30, 44, 60])
+def test_inversion_is_accurate_on_uneven_grids_with_swapped_axes(kind, axis, tilt):
     """The residual is in voxels of the axis it is along."""
     shape, spacing = (30, 32, 28), np.array([10.0, 1.0, 1.0])
     # voxel axis 0 runs along physical axis 1, and the other way round
     direction = np.array([[0.0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    c, s = np.cos(np.radians(tilt)), np.sin(np.radians(tilt))
+    direction = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]) @ direction
     offset = np.moveaxis(np.indices(shape), 0, -1) - np.array(shape) / 2
     field = np.zeros((*shape, 3))
     # up to two voxels
-    size = direction[axis] @ spacing
+    size = 1 / np.abs(direction[axis] / spacing).max()
     field[..., axis] = 2 * size * np.exp(-(offset**2).sum(-1) / 50)
     geometry = (np.zeros(3), direction, spacing)
     if kind == "map":

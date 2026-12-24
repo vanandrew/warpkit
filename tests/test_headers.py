@@ -7,13 +7,22 @@ import numpy as np
 import pytest
 from nibabel.nifti1 import Nifti1Extension
 
+from warpkit._warp_formats import _warn_if_sheared
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.compute_jacobian import compute_jacobian
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
 from warpkit.scripts.convert_warp import convert_warp
 from warpkit.unwrap import compute_field_maps
+from warpkit.utilities import (
+    compose_transforms,
+    compute_hausdorff_distance,
+    compute_jacobian_determinant,
+    displacement_map_to_field,
+    invert_displacement_field,
+    invert_displacement_maps,
+    resample_image,
+)
 from warpkit.utilities import convert_warp as convert_field
-from warpkit.utilities import displacement_map_to_field, resample_image
 
 SHAPE = (8, 9, 7)
 AFFINE = np.diag([2.0, 2.0, 2.0, 1.0])
@@ -180,6 +189,60 @@ def test_a_sheared_affine_gives_a_warning(caplog):
     turn = np.array([[0.8, -0.6, 0, 1], [0.6, 0.8, 0, 2], [0, 0, 1, 3], [0, 0, 0, 1]])
     for affine in (turn @ AFFINE, turn @ np.diag([-2, 2, 3, 1]), AFFINE):
         assert not warnings(affine.astype(np.float32))
+
+
+@pytest.mark.parametrize(
+    ("shape", "warns"), [((200, 20, 9), True), ((20, 200, 9), False)]
+)
+def test_the_shear_warning_is_about_the_grid_used(caplog, shape, warns):
+    """The first voxel axis leads anterior: which voxels move depends on the order."""
+    affine = np.array([[0, 2, 0, 0], [2, 0.004, 0, 0], [0, 0, 2, 0], [0, 0, 0, 1.0]])
+    img = nib.Nifti1Image(np.zeros(shape, np.float32), affine)
+    still = nib.Nifti1Image(np.zeros((*shape, 3), np.float32), affine)
+    # an image of x positions shows where the voxels are taken to be
+    x = np.arange(-20.0, 440, 2)
+    corner = np.diag([2.0, 2, 2, 1])
+    corner[:3, 3] = -20
+    ramp = np.broadcast_to(x[:, None, None], (230, 230, 30)).astype(np.float32)
+    _warn_if_sheared.cache_clear()
+    with caplog.at_level(logging.WARNING):
+        sampled = resample_image(img, nib.Nifti1Image(ramp, corner), still, "linear")
+    moved = np.abs(sampled.get_fdata() - 2 * np.arange(shape[1])[:, None]).max()
+    # the limit is 0.05 voxel
+    assert (moved > 0.1) == warns
+    assert bool(caplog.records) == warns
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        lambda field, img: invert_displacement_maps(field, "j"),
+        lambda field, img: invert_displacement_field(field),
+        lambda field, img: compute_jacobian_determinant(field),
+        lambda field, img: compose_transforms(img, [np.eye(4)]),
+        lambda field, img: compute_hausdorff_distance(img, img),
+    ],
+)
+def test_all_kernels_warn_about_shear_once(caplog, use):
+    affine = AFFINE.copy()
+    affine[0, 1] = 0.4
+    field = nib.Nifti1Image(np.zeros((*SHAPE, 3), np.float32), affine)
+    img = nib.Nifti1Image(np.ones(SHAPE, np.float32), affine)
+    _warn_if_sheared.cache_clear()
+    with caplog.at_level(logging.WARNING):
+        use(field, img)
+        use(field, img)
+    assert ["sheared" in r.getMessage() for r in caplog.records] == [True]
+
+
+def test_fsl_fields_do_not_need_a_valid_unused_qform():
+    img = nib.Nifti1Image(MAP, AFFINE)
+    img.header["qform_code"] = 1
+    img.header["quatern_b"] = img.header["quatern_c"] = 0.8
+    displacement_map_to_field(img, format="fsl")
+    img.header["pixdim"][0] = -1
+    with pytest.raises(ValueError, match="disagree about left and right"):
+        displacement_map_to_field(img, format="fsl")
 
 
 @pytest.mark.parametrize("to_field", [True, False])

@@ -303,20 +303,6 @@ impl<'a> Convergence<'a> {
     }
 }
 
-/// What scales a residual along each physical axis to voxels: one over the voxel
-/// size along the voxel axis nearest to it.
-fn voxels_per_mm(grid: &Grid) -> Vec3 {
-    grid.direction.map(|cosines| {
-        let mut nearest = 0;
-        for d in 1..3 {
-            if cosines[d].abs() > cosines[nearest].abs() {
-                nearest = d;
-            }
-        }
-        1.0 / grid.spacing[nearest]
-    })
-}
-
 /// Iteratively invert a displacement field (the fixed-point scheme of
 /// itk::InvertDisplacementFieldImageFilter, as modified for warpkit).
 ///
@@ -337,10 +323,11 @@ pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inv
     let mut scaled_norm = vec![0.0; n];
 
     // ITK takes the voxel sizes in the order of the physical axes, and its steps
-    // depend on that. On a grid whose axes are swapped these are not voxels, which
-    // the error that ends the inversion is in.
+    // depend on that. On a grid whose axes are swapped or tilted these are not voxels,
+    // which the error that ends the inversion is in.
     let inverse_spacing = grid.spacing.map(|size| 1.0 / size);
-    let to_voxels = Some(voxels_per_mm(grid)).filter(|scale| *scale != inverse_spacing);
+    let aligned = (0..3).all(|r| (0..3).all(|c| r == c || grid.direction[r][c] == 0.0));
+    let to_voxels = Some(&grid.physical_to_index).filter(|_| !aligned);
 
     let forward = VectorField { data: field, grid };
 
@@ -384,14 +371,11 @@ pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inv
                         if local_max < norm {
                             local_max = norm;
                         }
-                        if let Some(scale) = &to_voxels {
-                            let mut squares = 0.0;
-                            for d in 0..3 {
-                                // SAFETY: as above.
-                                let scaled = unsafe { composed.get(v + d * n) } * scale[d];
-                                squares += scaled * scaled;
-                            }
-                            local_error = f64::max(local_error, squares.sqrt());
+                        if let Some(matrix) = to_voxels {
+                            // SAFETY: as above.
+                            let residual = [0, 1, 2].map(|d| unsafe { composed.get(v + d * n) });
+                            let [i, j, k] = mul(matrix, &residual);
+                            local_error = f64::max(local_error, (i * i + j * j + k * k).sqrt());
                         }
                         unsafe { scaled_norm.set(v, norm) };
                         for d in 0..3 {
@@ -1063,7 +1047,7 @@ pub fn invert_displacement_map(
     // weight, so only the field inversion says.
     let moved = voxel_axis_of(grid, axis).filter(|_| map.iter().all(|v| v.is_finite()));
     if let Some(moved) = moved {
-        let inverse_spacing = voxels_per_mm(grid)[axis];
+        let inverse_spacing = 1.0 / grid.spacing[moved.0];
         let inverse = invert_along_axis(map, grid, moved, inverse_spacing, iterations, log);
         if let Some(inverse) = inverse {
             return inverse;
