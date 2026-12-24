@@ -1,6 +1,9 @@
 """Damaged and unsupported inputs, and outputs that cannot be completed."""
 
 import gzip
+import os
+import resource
+import stat
 import sys
 import zlib
 
@@ -8,6 +11,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit.scripts._frame_writer import _create_temporary
 from warpkit.scripts._outputs import save_series
 from warpkit.scripts._warp_io import write_output
 from warpkit.scripts.apply_warp import apply_warp
@@ -118,6 +122,44 @@ def test_a_wrong_checksum_in_a_mask_is_an_error(damaged, tmp_path, command):
         command(magnitude=series, tes=[10.0, 20.0], out_prefix=tmp_path / "x", **images)
 
 
+@pytest.mark.parametrize("damaged_input", ["magnitude", "unwrapped"])
+def test_a_wrong_checksum_in_an_echo_is_an_error(damaged, tmp_path, damaged_input):
+    series = [_still((*GRID, 2))] * 2
+    with_damage = [series[0], damaged["maps"]]
+    with pytest.raises(gzip.BadGzipFile, match="is damaged"):
+        compute_fieldmap(
+            magnitude=with_damage if damaged_input == "magnitude" else series,
+            unwrapped=with_damage if damaged_input == "unwrapped" else series,
+            masks=series[0],
+            tes=[10.0, 20.0],
+            total_readout_time=0.05,
+            phase_encoding_direction="j",
+            out_prefix=tmp_path / "x",
+        )
+
+
+@pytest.mark.parametrize("command", [medic, unwrap_phase])
+@pytest.mark.parametrize("damaged_input", ["magnitude", "phase"])
+@pytest.mark.parametrize("kind", ["map", "maps"])
+def test_a_wrong_checksum_is_an_error_if_not_all_is_used(
+    damaged, tmp_path, command, damaged_input, kind
+):
+    """In a series, the last frame is noise; in a single volume, there is no series."""
+    # without a signal, there would be nothing to unwrap
+    signal = np.zeros(GRID if kind == "map" else (*GRID, 2), np.float32)
+    signal[40:50, 40:50, 40:50] = 1
+    good = nib.Nifti1Image(signal, AFFINE)
+    images = {"phase": [good, good], "magnitude": [good, good]}
+    images[damaged_input] = [good, damaged[kind]]
+    options = {"noise_frames": 0 if kind == "map" else 1, "phase_in_radians": True}
+    if command is medic:
+        options |= {"total_readout_time": 0.05, "phase_encoding_direction": "j"}
+        options["decompress"] = False
+    with pytest.raises(gzip.BadGzipFile, match="is damaged"):
+        command(**images, tes=[10.0, 20.0], out_prefix=tmp_path / "x", **options)
+    assert list(tmp_path.iterdir()) == []
+
+
 def _fails_after_some_bytes(self, filename, **_options):
     with open(filename, "wb") as file:
         file.write(b"part")
@@ -181,6 +223,84 @@ def test_outputs_can_replace_inputs_in_another_order(tmp_path):
     )
     values = [nib.Nifti1Image.from_filename(p).get_fdata()[0, 0, 0] for p in paths]
     assert values == [1, 0]
+
+
+def test_many_files_can_be_replaced(tmp_path):
+    """The files that are read first are not kept open."""
+    limits = resource.getrlimit(resource.RLIMIT_NOFILE)
+    n_open = len(os.listdir("/dev/fd"))
+    paths = [tmp_path / f"{i}.nii" for i in range(60)]
+    for path in paths:
+        _still((5, 5, 5)).to_filename(path)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (n_open + 40, limits[1]))
+    try:
+        convert_warp(
+            input=paths, output=paths, from_type="map", to_type="map", axis="j"
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, limits)
+    assert sorted(tmp_path.iterdir()) == sorted(paths)
+
+
+def _write_with(writer, path):
+    if writer == "frames":
+        save_series([(_still((5, 5, 5, 2)), str(path).removesuffix(".nii"))], False)
+    else:
+        write_output([_still((5, 5, 5))], [path], "map")
+
+
+@pytest.mark.parametrize("writer", ["frames", "image"])
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o664])
+def test_a_replaced_file_keeps_its_permissions(tmp_path, writer, mode):
+    path = tmp_path / "out.nii"
+    path.touch()
+    path.chmod(mode)
+    groups = [g for g in os.getgroups() if g != path.stat().st_gid]
+    if groups:
+        os.chown(path, -1, groups[0])
+    before = path.stat()
+    _write_with(writer, path)
+    after = path.stat()
+    assert after.st_size > 352
+    assert (stat.S_IMODE(after.st_mode), after.st_gid) == (mode, before.st_gid)
+
+
+def test_a_group_that_cannot_be_kept_gives_no_access_to_another(tmp_path, monkeypatch):
+    path = tmp_path / "out.nii"
+    path.touch()
+    path.chmod(0o664)
+
+    def refuse(*_args):
+        raise PermissionError(1, "Operation not permitted")
+
+    real = os.fstat
+
+    def in_another_group(file):
+        return os.stat_result(
+            [*real(file)[:5], path.stat().st_gid + 1, *real(file)[6:10]]
+        )
+
+    monkeypatch.setattr(os, "fchown", refuse)
+    monkeypatch.setattr(os, "fstat", in_another_group)
+    temporary = _create_temporary(path)
+    assert stat.S_IMODE(temporary.stat().st_mode) == 0o644
+
+
+@pytest.mark.parametrize("writer", ["frames", "image"])
+def test_output_names_can_be_as_long_as_the_file_system_allows(tmp_path, writer):
+    path = tmp_path / ("x" * 251 + ".nii")
+    _write_with(writer, path)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("name", ["link.nii", "link"])
+def test_a_link_is_followed(tmp_path, name):
+    target = tmp_path / "target.nii"
+    target.touch()
+    (tmp_path / "link.nii").symlink_to(target)
+    write_output([_still((5, 5, 5))], [tmp_path / name], "map")
+    assert (tmp_path / "link.nii").is_symlink()
+    assert target.stat().st_size > 352
 
 
 def _run(monkeypatch, main, *arguments):

@@ -479,7 +479,8 @@ def write_output(
     if _overwrites_input(frames, out_paths):
         # a frame that is read later may be in a file that is replaced by then
         frames = [
-            nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
+            # a copy, because an array that is mapped from a file keeps it open
+            nib.Nifti1Image(np.asarray(img.dataobj).copy(), img.affine, img.header)
             for img in frames
         ]
     for path, img in zip(out_paths, frames, strict=True):

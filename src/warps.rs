@@ -327,7 +327,7 @@ pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inv
     // which the error that ends the inversion is in.
     let inverse_spacing = grid.spacing.map(|size| 1.0 / size);
     let aligned = (0..3).all(|r| (0..3).all(|c| r == c || grid.direction[r][c] == 0.0));
-    let to_voxels = Some(&grid.physical_to_index).filter(|_| !aligned);
+    let to_voxels = (!aligned).then_some(&grid.physical_to_index);
 
     let forward = VectorField { data: field, grid };
 

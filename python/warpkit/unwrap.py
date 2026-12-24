@@ -35,7 +35,13 @@ from ._core import (
     temporal_consistency,
     thread_count,
 )
-from ._dataobj import FrameReader, _read_slice, _require_real, _zero_non_finite
+from ._dataobj import (
+    FrameReader,
+    _check_gzip,
+    _read_slice,
+    _require_real,
+    _zero_non_finite,
+)
 from ._frame_groups import FrameGroups, pack_mask
 from ._inputs import (
     _as_series,
@@ -694,6 +700,8 @@ def _unwrap_frames(
 
     # check if data is 4D or 3D
     if len(phase[0].shape) == 3:
+        for img in (*phase, *mag):
+            _check_gzip(img.dataobj)
         # convert data to 4D
         phase = [
             nib.Nifti1Image(

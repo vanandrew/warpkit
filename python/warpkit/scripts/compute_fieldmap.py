@@ -162,7 +162,7 @@ def compute_fieldmap(
     check_series_outputs(
         medic_stems(out_prefix), compress, [*mag_imgs, *unwrapped_imgs, masks_img]
     )
-    for img in (*unwrapped_imgs, masks_img):
+    for img in (*unwrapped_imgs, *mag_imgs, masks_img):
         _check_gzip(img.dataobj)
     log_inputs(unwrapped_imgs)
 

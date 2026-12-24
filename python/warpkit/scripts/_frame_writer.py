@@ -15,10 +15,11 @@ import io
 import math
 import os
 import secrets
+import stat
 import struct
 import zlib
 from collections.abc import Generator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
@@ -43,8 +44,9 @@ _GZIP_LAST_BLOCK = b"\x03\x00"
 def complete_path(path: PathLike[str] | str) -> Path:
     """Return the path that nibabel saves an image to when given ``path``.
 
-    ``.nii`` is added if there is no extension. An existing file is replaced by a new
-    one, not written to, so the user must be able to write in its folder.
+    ``.nii`` is added if there is no extension, and a link is followed. An existing file
+    is replaced by a new one, not written to, so the user must be able to write in its
+    folder.
 
     Raises
     ------
@@ -57,6 +59,8 @@ def complete_path(path: PathLike[str] | str) -> Path:
         filename = file_map["image"].filename
         assert filename is not None  # made from a path
         completed = Path(filename)
+        if completed.is_symlink():
+            completed = completed.resolve()
         if completed.suffix.lower() == ".zst":
             raise ImageFileError("needs a package that may not be installed")
     except ImageFileError:
@@ -77,14 +81,42 @@ def complete_path(path: PathLike[str] | str) -> Path:
 
 
 def _create_temporary(path: Path) -> Path:
-    """Create an empty file next to ``path``, to replace it when complete."""
-    # the name must keep its extension, which selects the compression
-    temporary = path.with_name(f".tmp-{secrets.token_hex(8)}-{path.name}")
+    """Create an empty file next to ``path``, to replace it when complete.
+
+    It gets the permissions and, if possible, the group of an existing ``path``.
+    """
+    # The extension selects the compression. The rest of the name is left out, or a
+    # long one would exceed what the file system allows.
+    extension = "".join(path.suffixes[-2:]) if path.suffix.lower() != ".nii" else ".nii"
+    temporary = path.with_name(f".tmp-{secrets.token_hex(8)}{extension}")
+    try:
+        old = path.stat()
+    except FileNotFoundError:
+        old = None
     # O_EXCL makes this a new file: never another writer's, nor a link to
     # somewhere else. Unlike tempfile's, it gets the usual permissions.
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    os.close(os.open(temporary, flags, 0o666))
+    file = os.open(temporary, flags, 0o666 if old is None else 0o600)
+    try:
+        if old is not None:
+            _copy_permissions(old, file)
+    finally:
+        os.close(file)
     return temporary
+
+
+def _copy_permissions(old: os.stat_result, file: int) -> None:
+    """Give an open file the group and permissions of another."""
+    mode = stat.S_IMODE(old.st_mode) & 0o777
+    if os.fstat(file).st_gid != old.st_gid:
+        try:
+            os.fchown(file, -1, old.st_gid)
+        except OSError:
+            # its own group may do no more than everybody else
+            mode = mode & ~0o070 | (mode & 0o007) << 3
+    # some file systems have no permissions for each file
+    with suppress(OSError):
+        os.fchmod(file, mode)
 
 
 def save_image(img: nib.Nifti1Image, path: Path) -> None:

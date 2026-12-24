@@ -104,8 +104,8 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
 - `python/warpkit/scripts/_outputs.py` — `save_series` writes the images of
   `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap` through `FrameWriter`,
   and replaces older ones when all are complete. With `--compress`, a file must
-  decompress to the same bytes as the `.nii`. No command writes to an output under
-  its final name: use `FrameWriter`, or `save_image` for an image in memory.
+  decompress to the same bytes as the `.nii`. No command writes an output image
+  under its final name: use `FrameWriter`, or `save_image` for an image in memory.
 - Damaged gzipped inputs must be an error, but nibabel stops reading before the
   checksum. `FrameReader` compares it; before reading in any other way, a command
   calls `_dataobj._check_gzip`.
