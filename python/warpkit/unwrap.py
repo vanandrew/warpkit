@@ -200,7 +200,9 @@ def _unwrap_frame(
         # let mask_data be the dilated version
         mask_data = unwrap_mask = final_mask > 0
 
-    if not _can_unwrap(mask_data, mag_data[..., 0] * mag_data[..., 1]):
+    signal = mag_data[..., 0] * mag_data[..., 1]
+    # the way between the voxels of a sparse mask may lie outside it
+    if not (signal[mask_data].any() and _can_unwrap(unwrap_mask, signal)):
         # a constant frame is like no other in the temporal-consistency check
         everywhere = np.ones_like(mask_data)
         return np.zeros_like(phase_data), np.zeros_like(final_mask), everywhere

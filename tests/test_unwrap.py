@@ -1318,6 +1318,28 @@ def test_a_mask_in_pieces_gives_the_field_maps_of_a_whole_one(test_data, empty_g
         assert wrong[cut[piece]].mean() < 0.02
 
 
+def test_a_mask_of_single_voxels_is_unwrapped_through_the_signal_between():
+    from warpkit.unwrap import unwrap_phase
+
+    tes = np.array([10.0, 25.0, 40.0], np.float32)
+    shape = (16, 16, 12)
+    # the last echo wraps at both ends
+    expected = 0.04 * (np.indices(shape)[0][..., np.newaxis] - 7.5) * tes
+    wrapped = np.angle(np.exp(1j * expected)).astype(np.float32)
+    mag = np.full((*shape, 3), 1, np.float32)
+    mag[2:-2, 2:-2, 2:-2] = 100
+    mask = np.zeros(shape, dtype=bool)
+    mask[3:-3:2, 3:-3:2, 3:-3:2] = True
+    result, found = unwrap_phase(wrapped.copy(), mag, tes, mask, automask=False)
+    np.testing.assert_array_equal(found > 0, mask)
+    assert not result[~mask].any()
+    assert_allclose(result[mask], expected[mask], atol=1e-4)
+    # signal next to the mask does not make up for none in it
+    mag[mask] = 0
+    result, found = unwrap_phase(wrapped.copy(), mag, tes, mask, automask=False)
+    assert not result.any() and not found.any()
+
+
 def test_only_masks_in_pieces_are_grown():
     from warpkit.unwrap import _join_pieces
 
