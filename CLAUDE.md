@@ -54,8 +54,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   (`run_executor(in_order=True)`, at most two frames per CPU in memory). A call
   handles frame `i` of every input, with one displacement field for
   all whose grid and header are exactly the same (`_grid_key`), and also
-  encodes it (`FrameWriter.encode`): compressing a `.nii.gz` takes longer than
-  resampling, so it must not be left to the thread that writes. Read
+  encodes it (`FrameWriter.encode`): compressing a `.nii.gz` takes about as long as
+  resampling, so it must not be left to the thread that writes. It is compressed
+  with `isal`, which takes a third of the time of `zlib`; reading with it is
+  slower than with `gzip` on macOS. Read
   frames through `_dataobj.FrameReader`: threads share it, and it decompresses a
   `.nii.gz` once from start to end with `gzip`, which takes less than half the
   time of the `indexed_gzip` that nibabel uses. Slice the frame out of `dataobj`
@@ -76,16 +78,31 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
 - `python/warpkit/unwrap.py` — the MEDIC steps up to the native field maps.
   Its parts are `_phase_offset.py` (MCPC-3D-S and branch selection),
   `_svd_filter.py` and `_inputs.py` (affine checks, frame selection,
-  decompression). Frames run on threads (`concurrency.run_executor`).
+  decompression). Frames run on threads (`concurrency.run_executor`), which also
+  read them: with `decompress=False`, `FrameReader` shares the work of
+  decompressing among them. `_binary_dilation` with `iterations=0` floods the
+  volume, so a dilation of 0 must skip it. A frame that ROMEO cannot unwrap
+  (`_can_unwrap`) becomes 0 with an empty mask, which no later stage lets affect
+  other frames: the SVD filter leaves such frames out and does not count them.
   Memory: a run of 10,000 frames must fit, so MEDIC may hold about one float32
   series per echo and no more. `_correct_and_fit` therefore corrects and fits
-  a frame in one go and puts its field map where its last echo was; the SVD
+  a frame in one go and puts its field map where its last echo was; brain masks
+  wait for the temporal check in one bit per voxel; the SVD
   filter collects only voxels in the masks; Hz and mm are converted a frame
   at a time (`_fieldmaps.py`). No `get_fdata()` on a series there: it caches
   a float64 copy. Freed arrays count too: macOS keeps them with the process.
   `tests/test_memory.py` measures the peak per frame.
 - `scipy.ndimage` and `scipy.io` are slow to import. `_masks.py` and `transforms.py`
   import them inside functions, so that `wk-apply-warp` starts without them.
+- `python/warpkit/_frame_groups.py` — which frames the temporal check averages.
+  Every frame is compared with every other, so this decides the time of a long
+  run. Frames go in batches that share each read of the first echo. Rounding
+  depends on the batch, so the batches for the comparison are fixed; those for the
+  averages, which do not depend on it, follow the number of CPUs.
+- `python/warpkit/scripts/_outputs.py` — `save_series` writes the images of
+  `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`. With `--compress` it
+  goes through `FrameWriter`; the file must decompress to the same bytes as the
+  `.nii`.
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving
@@ -180,9 +197,11 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   (echo sums in numpy's order: pairwise from 8 terms over a contiguous axis,
   one at a time over an outer one, both from +0.0; float32 products where
   numpy's promotion makes them; round half to even), so the fit is unchanged
-  bit for bit at any echo count; the inter-frame correlation is float64
-  (the float32 BLAS dot it replaced varied by platform) and only compared
-  with a float32 threshold. Keep that order when editing.
+  bit for bit at any echo count; `average_frame_groups` adds in frame order,
+  and leaves out the frames whose mask does not hold the voxel (a phase of 0
+  inside the mask counts). Keep that order when editing. The inter-frame correlation (`correlated_frames`) is
+  float64, in 8 running sums that vectorize, and only compared with a float32
+  threshold. `echo_turns` finds the whole turns between echoes with the same fit.
 - `src/phase.rs` — `wrap_phase`, which MCPC-3D-S and branch selection use
   in place of `np.angle(np.exp(1j * x))`. numpy takes complex `exp` and
   `arctan2` from the platform's maths library, so their last bits differ

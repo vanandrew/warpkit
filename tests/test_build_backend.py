@@ -148,6 +148,15 @@ def test_read_git_state_outside_a_repository(tmp_path):
 
 
 @needs_git
+def test_read_git_state_in_the_repository_of_another_project(repo):
+    git(repo, "tag", "v9.9.9")
+    inside = repo / "vendor" / "warpkit"
+    inside.mkdir(parents=True)
+    assert mgv.read_git_state(inside, "v").node is None
+    assert mgv.read_git_state(repo, "v").tag == "9.9.9"
+
+
+@needs_git
 def test_read_git_state_without_tags(repo):
     state = mgv.read_git_state(repo, "v")
     assert (state.tag, state.distance, state.dirty) == (None, 1, False)

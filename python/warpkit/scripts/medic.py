@@ -21,24 +21,32 @@ from warpkit.distortion import medic as _medic_distortion
 
 from . import epilog
 from ._cli import (
+    add_compress_arg,
     add_debug_args,
     add_n_cpus_arg,
     add_phase_in_radians_arg,
     add_svd_args,
     add_trt_pe_args,
+    add_unwrap_args,
     add_verbose_arg,
     add_version_arg,
     debug_from_args,
-    name_svd_flags,
+    name_flags,
     start_logging,
 )
 from ._metadata import (
+    ensure_image,
     ensure_images,
     frames_without_noise,
     log_inputs,
     resolve_acquisition,
 )
-from ._outputs import MedicResult, write_medic_outputs
+from ._outputs import (
+    MedicResult,
+    check_series_outputs,
+    medic_stems,
+    write_medic_outputs,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +68,11 @@ def medic(
     border_filt: tuple[int, int] = (1, 5),
     svd_filt: int = 10,
     border_fwhm: float = 4.0,
+    mask: PathLike[str] | str | nib.Nifti1Image | None = None,
+    automask_dilation: int = 3,
+    temporal_threshold: float = 0.98,
+    decompress: bool = True,
+    compress: bool = False,
 ) -> MedicResult:
     """Run the full MEDIC pipeline and write the three output NIfTIs.
 
@@ -116,6 +129,24 @@ def medic(
         Width (FWHM) in mm of the Gaussian that smooths the field maps for the
         border filter. 0 turns the smoothing off. Converted to voxels with the
         voxel size along the first axis.
+    mask : PathLike[str] or str or nib.Nifti1Image or None, optional
+        Mask of the voxels to unwrap, those that are not 0, on the grid of the
+        phase: 3D for all frames, or 4D with as many frames. By default a mask is
+        made from the data of each frame. A mask given here has no border region,
+        so the border filter has nothing to do.
+    automask_dilation : int, default 3
+        Number of voxels by which the mask made for each frame is grown into its
+        border region; 0 for no border. Not used with ``mask``.
+    temporal_threshold : float, default 0.98
+        Minimum correlation, over the brain, between the first echo of a frame
+        and of another for the temporal consistency step to average them. At
+        least -1 and below 1.
+    decompress : bool, default True
+        Whether to decompress ``.nii.gz`` inputs to temporary files first. If
+        False, they are read as they are, which is slower but takes no disk
+        space. The results are the same.
+    compress : bool, default False
+        Whether to write ``.nii.gz`` files instead of ``.nii``.
 
     Returns
     -------
@@ -124,17 +155,20 @@ def medic(
         field maps in Hz (``<out_prefix>_fieldmaps_native.nii``), the
         displacement maps in mm (``<out_prefix>_displacementmaps.nii``) and
         the undistorted-space field maps in Hz (``<out_prefix>_fieldmaps.nii``).
+        With ``compress`` they end in ``.nii.gz``.
 
     Raises
     ------
     ValueError
-        If the numbers of phase images, magnitude images and echo times
+        If the outputs cannot be written or would overwrite an input;
+        if the numbers of phase images, magnitude images and echo times
         differ; if ``metadata`` is combined with any of ``tes``,
         ``total_readout_time`` or ``phase_encoding_direction``, or neither
         source is complete; if a sidecar lacks a required key; if
         ``noise_frames`` is negative or incompatible with the image shapes; if
-        ``border_filt`` or ``svd_filt`` is less than 1; if ``border_fwhm`` is
-        negative; or if ``phase_in_radians`` is True but the phase spans more
+        ``border_filt`` or ``svd_filt`` is less than 1; if ``border_fwhm`` or
+        ``automask_dilation`` is negative; if ``temporal_threshold`` is out of
+        range; if ``mask`` does not fit the images or is 3D and empty; or if ``phase_in_radians`` is True but the phase spans more
         than 2*pi.
 
     See Also
@@ -166,6 +200,11 @@ def medic(
     mag_data = ensure_images(magnitude)
     phase_data = ensure_images(phase)
 
+    mask_img = None if mask is None else ensure_image(mask)
+    check_series_outputs(
+        medic_stems(out_prefix), compress, [*mag_data, *phase_data, mask_img]
+    )
+
     frames = frames_without_noise([*phase_data, *mag_data], noise_frames)
     log_inputs(phase_data, frames)
 
@@ -182,9 +221,13 @@ def medic(
         border_filt=border_filt,
         svd_filt=svd_filt,
         border_fwhm=border_fwhm,
+        mask=mask_img,
+        automask_dilation=automask_dilation,
+        temporal_threshold=temporal_threshold,
+        decompress=decompress,
     )
 
-    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
+    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps, compress)
 
 
 def main() -> None:
@@ -229,9 +272,21 @@ def main() -> None:
     parser.add_argument(
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
+    add_compress_arg(parser)
+    add_unwrap_args(parser)
     add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_phase_in_radians_arg(parser)
+    parser.add_argument(
+        "--no-decompress",
+        dest="decompress",
+        action="store_false",
+        help=(
+            "Read .nii.gz inputs as they are. By default they are first "
+            "decompressed to temporary files, which is faster but takes disk "
+            "space."
+        ),
+    )
     add_verbose_arg(parser)
     add_debug_args(parser, DEBUG_STAGES)
 
@@ -254,7 +309,11 @@ def main() -> None:
             border_filt=(args.border_filt[0], args.border_filt[1]),
             svd_filt=args.svd_filt,
             border_fwhm=args.border_fwhm,
+            mask=args.mask,
+            automask_dilation=args.automask_dilation,
+            temporal_threshold=args.temporal_threshold,
+            decompress=args.decompress,
+            compress=args.compress,
         )
     except ValueError as e:
-        message = str(e).replace("phase_in_radians", "--phase-in-radians")
-        parser.error(name_svd_flags(message))
+        parser.error(name_flags(str(e)))

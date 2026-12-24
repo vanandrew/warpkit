@@ -20,7 +20,6 @@ import zlib
 from collections.abc import Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from itertools import combinations
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
@@ -29,6 +28,8 @@ from typing import IO, Any
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
+from isal import isal_zlib
+from nibabel.filebasedimages import ImageFileError
 from nibabel.openers import ImageOpener
 
 from warpkit._dataobj import _data_dtype
@@ -37,6 +38,41 @@ from warpkit._dataobj import _data_dtype
 _GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
 # an empty deflate block marked as the last
 _GZIP_LAST_BLOCK = b"\x03\x00"
+
+
+def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
+    """Return the path that nibabel saves an image to when given ``path``.
+
+    ``.nii`` is added if there is no extension. ``replace`` says that an existing file
+    is replaced by a new one, as :class:`FrameWriter` does, rather than written to.
+
+    Raises
+    ------
+    ValueError
+        If the name has another extension than a NIfTI file, if it is a folder's, if
+        the folder it is in does not exist, or if the user may not write there.
+    """
+    try:
+        file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
+    except ImageFileError:
+        raise ValueError(
+            f"cannot write output {path}: the name must end in .nii or .nii.gz"
+        ) from None
+    filename = file_map["image"].filename
+    assert filename is not None  # made from a path
+    completed = Path(filename)
+    if completed.is_dir():
+        raise ValueError(f"cannot write output {completed}: it is a folder")
+    if not completed.parent.is_dir():
+        raise ValueError(f"the output folder does not exist: {completed.parent}")
+    exists = completed.exists()
+    # replacing a file takes no permission for the file itself, but one that is
+    # write-protected is not to be lost
+    if (exists and not os.access(completed, os.W_OK)) or (
+        (replace or not exists) and not os.access(completed.parent, os.W_OK)
+    ):
+        raise ValueError(f"no permission to write output {completed}")
+    return completed
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +104,10 @@ class _GzipFile:
     def compress(data: bytes) -> EncodedFrame:
         """Compress a piece. Any thread may call this."""
         level = ImageOpener.default_compresslevel
-        compressor = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+        # ISA-L takes about a third of the time of zlib for files as small, but
+        # has no levels like zlib's higher ones
+        library = isal_zlib if level == 1 else zlib
+        compressor = library.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
         compressed = compressor.compress(data) + compressor.flush(zlib.Z_SYNC_FLUSH)
         return EncodedFrame(compressed, zlib.crc32(data))
 
@@ -122,7 +161,7 @@ class FrameWriter:
     Raises
     ------
     ValueError
-        If ``path`` is a folder.
+        If ``path`` cannot be written; see :func:`complete_path`.
 
     Attributes
     ----------
@@ -139,12 +178,9 @@ class FrameWriter:
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
-        file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
-        filename = file_map["image"].filename
-        assert filename is not None  # made from a path
-        self.path = Path(filename)
-        if self.path.is_dir():
-            raise ValueError(f"cannot write output {self.path}: it is a folder")
+        self.path = complete_path(path, replace=True)
+        # nibabel gives the shapes of some formats as int32, which sizes overflow
+        shape = tuple(int(n) for n in shape)
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 
@@ -265,15 +301,6 @@ class FrameWriter:
         """Put the finished file in place."""
         os.replace(self._temporary, self.path)
 
-    def _is_same_file(self, other: FrameWriter) -> bool:
-        """Whether two open writers have the same output, however it is spelled.
-
-        Some file systems ignore case. The temporary file shows what this one does:
-        it is only found under the other's name if the two names are the same.
-        """
-        prefix = self._temporary.name.removesuffix(self.path.name)
-        return os.path.lexists(other.path.with_name(prefix + other.path.name))
-
     def _discard(self) -> None:
         """Close and remove the temporary file, if it is still there."""
         try:
@@ -292,20 +319,18 @@ def write_together(writers: Sequence[FrameWriter]) -> Generator[None]:
     Parameters
     ----------
     writers : Sequence[FrameWriter]
-        Writers that are not open yet. They are closed when the block ends.
+        Writers that are not open yet, each with an output of its own. They are closed
+        when the block ends.
 
     Raises
     ------
     ValueError
-        If two of them have the same output, or one was not given all its frames.
+        If one was not given all its frames.
     """
     with ExitStack() as opened:
         for writer in writers:
             writer.__enter__()
             opened.callback(writer._discard)
-        for a, b in combinations(writers, 2):
-            if a._is_same_file(b):
-                raise ValueError(f"outputs {a.path} and {b.path} are the same file")
         yield
         for writer in writers:
             writer._finish()

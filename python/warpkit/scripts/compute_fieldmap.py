@@ -22,16 +22,22 @@ from warpkit.utilities import reconstruct_displacement_and_field_maps
 
 from . import epilog
 from ._cli import (
+    add_compress_arg,
     add_n_cpus_arg,
     add_svd_args,
     add_trt_pe_args,
     add_verbose_arg,
     add_version_arg,
-    name_svd_flags,
+    name_flags,
     start_logging,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
-from ._outputs import MedicResult, write_medic_outputs
+from ._outputs import (
+    MedicResult,
+    check_series_outputs,
+    medic_stems,
+    write_medic_outputs,
+)
 
 # wk-compute-fieldmap writes and returns the same three NIfTIs as wk-medic.
 ComputeFieldmapResult = MedicResult
@@ -52,6 +58,7 @@ def compute_fieldmap(
     svd_filt: int = 10,
     n_cpus: int | None = None,
     border_fwhm: float = 4.0,
+    compress: bool = False,
 ) -> ComputeFieldmapResult:
     """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
@@ -100,6 +107,8 @@ def compute_fieldmap(
         Width (FWHM) in mm of the Gaussian that smooths the field maps for the
         border filter. 0 turns the smoothing off. Converted to voxels with the
         voxel size along the first axis.
+    compress : bool, default False
+        Whether to write ``.nii.gz`` files instead of ``.nii``.
 
     Returns
     -------
@@ -108,13 +117,15 @@ def compute_fieldmap(
         field maps in Hz (``<out_prefix>_fieldmaps_native.nii``), the
         displacement maps in mm (``<out_prefix>_displacementmaps.nii``) and
         the undistorted-space field maps in Hz (``<out_prefix>_fieldmaps.nii``).
+        With ``compress`` they end in ``.nii.gz``.
         ``ComputeFieldmapResult`` is the same type that
         :func:`~warpkit.scripts.medic.medic` returns.
 
     Raises
     ------
     ValueError
-        If the numbers of echo times, unwrapped images and magnitude images
+        If the outputs cannot be written or would overwrite an input;
+        if the numbers of echo times, unwrapped images and magnitude images
         differ; if ``border_filt`` does not have exactly two elements; if it
         or ``svd_filt`` is less than 1; if ``border_fwhm`` is negative; if
         ``metadata`` is combined with any of ``tes``, ``total_readout_time``
@@ -146,6 +157,9 @@ def compute_fieldmap(
     mag_imgs = ensure_images(magnitude)
     unwrapped_imgs = ensure_images(unwrapped)
     masks_img = ensure_image(masks)
+    check_series_outputs(
+        medic_stems(out_prefix), compress, [*mag_imgs, *unwrapped_imgs, masks_img]
+    )
     log_inputs(unwrapped_imgs)
 
     border_filt_list = list(border_filt)
@@ -173,7 +187,7 @@ def compute_fieldmap(
         fmaps_native, trt, ped, n_cpus=n_cpus
     )
 
-    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
+    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps, compress)
 
 
 def main() -> None:
@@ -238,6 +252,7 @@ def main() -> None:
         required=True,
         help="Prefix for output field maps and displacement maps.",
     )
+    add_compress_arg(parser)
     add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_verbose_arg(parser)
@@ -259,6 +274,7 @@ def main() -> None:
             svd_filt=args.svd_filt,
             border_fwhm=args.border_fwhm,
             n_cpus=args.n_cpus,
+            compress=args.compress,
         )
     except ValueError as e:
-        parser.error(name_svd_flags(str(e)))
+        parser.error(name_flags(str(e)))

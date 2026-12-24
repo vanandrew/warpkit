@@ -5,16 +5,19 @@ processing stages to skip. Every function and command with a ``debug`` argument
 takes one. Saving images does not change any result; skipping a stage does.
 """
 
-from collections.abc import Collection
+import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
+from ._dataobj import _first_among, _source_file
 from ._warp_formats import _store_as_float
 
 # Intermediate images that can be saved, with the names of their files.
@@ -101,6 +104,33 @@ class DebugOptions:
         if isinstance(debug, DebugOptions):
             return debug
         return cls(skip=skip) if debug else cls(save=())
+
+    def check_inputs(
+        self, imgs: Iterable[nib.Nifti1Image | SimpleNamespace | None]
+    ) -> None:
+        """Raise a :class:`ValueError` if saving would overwrite an input image.
+
+        Parameters
+        ----------
+        imgs : iterable of nibabel.Nifti1Image, types.SimpleNamespace or None
+            The input images. None is skipped.
+        """
+        folder = Path(self.directory)
+        if not self.save or not folder.is_dir():
+            return
+        names = "|".join(
+            re.escape(_FILE_NAMES[name]).replace(r"\{\}", r"\d+") for name in self.save
+        )
+        # in lower case, as the images are saved: elsewhere it may be another file
+        existing = {entry.name.lower() for entry in folder.iterdir()}
+        saved = [folder / name for name in existing if re.fullmatch(names, name)]
+        files = [_source_file(img.dataobj) for img in imgs if img is not None]
+        overwritten = _first_among(saved, [file for file in files if file is not None])
+        if overwritten is not None:
+            raise ValueError(
+                f"the debug images would overwrite the input {overwritten}; save them "
+                "in another folder"
+            )
 
 
 class DebugWriter:

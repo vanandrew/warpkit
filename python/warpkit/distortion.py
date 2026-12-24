@@ -15,7 +15,9 @@ from warpkit._fieldmaps import _validate_acquisition, _warn_long_readout
 from warpkit._inputs import (
     _check_echo_times,
     _check_frames,
-    _require_affines,
+    _check_images,
+    _check_mask,
+    _check_unwrap_settings,
     _same_affine,
 )
 from warpkit._svd_filter import _check_filter_settings
@@ -40,6 +42,10 @@ def medic(
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
     border_fwhm: float = 4.0,
+    mask: nib.Nifti1Image | None = None,
+    automask_dilation: int = 3,
+    temporal_threshold: float = 0.98,
+    decompress: bool = True,
 ) -> tuple[nib.Nifti1Image, nib.Nifti1Image, nib.Nifti1Image]:
     """Run Multi-Echo DIstortion Correction (MEDIC) on multi-echo phase and magnitude images.
 
@@ -99,6 +105,22 @@ def medic(
         Width (FWHM) in mm of the Gaussian that smooths the field maps for the
         border filter. 0 turns the smoothing off. Converted to voxels with the
         voxel size along the first axis.
+    mask : nibabel.Nifti1Image or None, optional
+        Mask of the voxels to unwrap, those that are not 0, instead of one made
+        from the data for each frame: 3D for all frames, or 4D with as many
+        frames as the images, on the same grid. It has no border region, so the
+        border filter has nothing to do.
+    automask_dilation : int, default 3
+        Number of voxels by which the mask made for each frame is grown into its
+        border region; 0 for no border. Not used with ``mask``.
+    temporal_threshold : float, default 0.98
+        Minimum correlation, over the brain, between the first echo of a frame
+        and of another for the temporal consistency step to average them. At
+        least -1 and below 1.
+    decompress : bool, default True
+        Whether to decompress ``.nii.gz`` inputs to temporary files first. If
+        False, they are read as they are, which is slower but takes no disk
+        space. The results are the same.
 
     Returns
     -------
@@ -125,10 +147,12 @@ def medic(
         have different lengths, if the affines or shapes differ between
         echoes, if there are fewer than two echoes or two with the same echo
         time, if ``frames`` is empty or out of range, if ``border_filt`` or
-        ``svd_filt`` is less than 1, if ``border_fwhm`` is negative, if the
+        ``svd_filt`` is less than 1, if ``border_fwhm`` or
+        ``automask_dilation`` is negative, if ``temporal_threshold`` is out of
+        range, if ``mask`` does not fit the images, if it is 3D and empty, if the
         phase of the first requested frame has no finite values, or if
         ``phase_in_radians`` is True but the phase spans more than 2*pi. All
-        but the last two are checked before any processing.
+        but the last three are checked before any processing.
     IndexError
         If phase unwrapping fails with an :class:`IndexError`, which commonly
         happens when noise frames have been left in the data.
@@ -153,9 +177,10 @@ def medic(
     _warn_long_readout(total_readout_time)
     _check_echo_times(tes)
     _check_filter_settings(border_filt, svd_filt, border_fwhm)
+    _check_unwrap_settings(automask_dilation, temporal_threshold)
 
     # make sure affines/shapes are all correct
-    _require_affines((*phase, *mag))
+    _check_images((*phase, *mag))
     for i, (p1, m1) in enumerate(zip(phase, mag, strict=True), 1):
         for j, (p2, m2) in enumerate(zip(phase, mag, strict=True), 1):
             if not (
@@ -167,8 +192,14 @@ def medic(
                 raise ValueError(
                     f"Affines and shapes must match; echoes {i} and {j} differ"
                 )
+        if not (_same_affine(p1, m1) and p1.shape == m1.shape):
+            raise ValueError(
+                "Affines and shapes must match; the phase and magnitude of echo "
+                f"{i} differ"
+            )
 
     _check_frames(frames, phase[0])
+    _check_mask(mask, phase[0])
 
     # unwrap phase and compute field maps
     try:
@@ -176,6 +207,9 @@ def medic(
             phase,
             mag,
             tes,
+            mask=mask,
+            automask=mask is None,
+            automask_dilation=automask_dilation,
             border_size=border_size,
             border_filt=border_filt,
             svd_filt=svd_filt,
@@ -184,6 +218,8 @@ def medic(
             n_cpus=n_cpus,
             debug=debug,
             phase_in_radians=phase_in_radians,
+            temporal_threshold=temporal_threshold,
+            decompress=decompress,
         )
     except IndexError as e:
         raise IndexError(

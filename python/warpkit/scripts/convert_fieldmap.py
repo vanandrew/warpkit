@@ -17,7 +17,7 @@ from pathlib import Path
 
 import nibabel as nib
 
-from warpkit._fieldmaps import _warn_long_readout
+from warpkit._fieldmaps import _validate_acquisition, _warn_long_readout
 from warpkit._progress import count_of
 from warpkit.concurrency import limits_cpus
 from warpkit.utilities import (
@@ -37,7 +37,13 @@ from ._cli import (
     name_frame_flag,
     start_logging,
 )
-from ._warp_io import check_choice, read_input_frames, select_frame, write_output
+from ._warp_io import (
+    check_choice,
+    check_outputs,
+    read_input_frames,
+    select_frame,
+    write_output,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +121,9 @@ def convert_fieldmap(
         Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
         ``"afni"``. Used only when ``to_type`` is ``"field"``.
     flip_sign : bool, default False
-        Negate the output field maps. Used only when ``to_type`` is
-        ``"fieldmap"``.
+        Negate the output. Needed between MEDIC's displacement maps and its field
+        maps in undistorted space, in either direction, because its displacement
+        maps are inverted.
     frame : int or None, optional
         0-based index of a single frame to convert. Defaults to all frames.
     n_cpus : int or None, optional
@@ -131,7 +138,8 @@ def convert_fieldmap(
     ------
     ValueError
         If ``from_type``, ``to_type``, ``phase_encoding_direction``,
-        ``from_format`` or ``to_format`` is not an accepted value; if neither
+        ``from_format`` or ``to_format`` is not an accepted value; if
+        ``total_readout_time`` is not a positive number; if neither
         or both of ``from_type`` and ``to_type`` are ``"fieldmap"``; if
         ``frame`` is out of range; if an input has an unsupported shape; or
         if the number of output paths is neither 1 nor the number of frames.
@@ -149,7 +157,7 @@ def convert_fieldmap(
         raise ValueError(
             f"to_type must be 'map', 'field' or 'fieldmap'; got {to_type!r}"
         )
-    check_choice("phase_encoding_direction", phase_encoding_direction, PE_DIRECTIONS)
+    _validate_acquisition(phase_encoding_direction, total_readout_time)
     check_choice("from_format", from_format, WARP_ITK_FLIPS)
     check_choice("to_format", to_format, WARP_ITK_FLIPS)
 
@@ -192,7 +200,7 @@ def convert_fieldmap(
             )
         # Hz fieldmap -> mm side
         map_img = field_maps_to_displacement_maps(
-            img, total_readout_time, phase_encoding_direction
+            img, total_readout_time, phase_encoding_direction, flip_sign=flip_sign
         )
         if to_type == "map":
             return map_img
@@ -201,7 +209,7 @@ def convert_fieldmap(
         )
 
     out_writer_type = "field" if to_type == "field" else "map"
-    out_paths_resolved = [Path(str(p)).resolve() for p in output]
+    out_paths_resolved = check_outputs(len(frames), output, out_writer_type)
     write_output(frames.map(convert), out_paths_resolved, out_writer_type)
     for path in out_paths_resolved:
         logger.info("Saved %s", path)
@@ -291,7 +299,11 @@ def main() -> None:
     parser.add_argument(
         "--flip-sign",
         action="store_true",
-        help=("Flip the sign of the output field map. Used only when --to=fieldmap."),
+        help=(
+            "Flip the sign of the output. Give it to convert between the "
+            "_displacementmaps and _fieldmaps of wk-medic, in either direction, but "
+            "not for its _fieldmaps_native."
+        ),
     )
     parser.add_argument(
         "--frame",

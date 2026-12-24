@@ -11,6 +11,7 @@
 //! Arrays are Fortran-ordered: a `(x, y, z, n)` array holds volume `k` at
 //! `k * n_voxels .. (k + 1) * n_voxels`.
 
+use std::collections::BTreeMap;
 use std::ops::Add;
 
 use crate::error::{Error, Result};
@@ -219,149 +220,332 @@ fn all_slopes<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
         .collect()
 }
 
+/// Whole turns that bring each echo in line with the echoes before it.
+///
+/// `phase` and `weights` are `(n_voxels, n_echoes)`; only the voxels of `mask`
+/// count. The weighted fit through the origin of echoes `0..e`, in the float32
+/// arithmetic of `weighted_regression` on float32 operands, predicts echo `e` in
+/// every voxel. The echo gets the most common number of turns between the
+/// prediction and its phase, the lowest of equally common ones, and later fits
+/// see it shifted. The first echo gets 0, and so do all without any voxels.
+pub fn echo_turns(phase: &[f32], weights: &[f32], tes: &[f64], mask: &[bool]) -> Result<Vec<i64>> {
+    let n_voxels = mask.len();
+    let n_echoes = tes.len();
+    if n_echoes == 0 {
+        return Err(Error::Value("tes must not be empty".into()));
+    }
+    check_volumes(phase.len(), n_voxels, n_echoes, "phase")?;
+    check_volumes(weights.len(), n_voxels, n_echoes, "weights")?;
+    let voxels: Vec<usize> = (0..n_voxels).filter(|&v| mask[v]).collect();
+    // the echoes of a voxel next to each other, as the fits read them
+    let gather = |from: &[f32]| -> Vec<f32> {
+        let echoes = |&v: &usize| (0..n_echoes).map(move |e| from[v + e * n_voxels]);
+        voxels.iter().flat_map(echoes).collect()
+    };
+    let (mut phase, weights) = (gather(phase), gather(weights));
+    let mut turns = vec![0; n_echoes];
+    for echo in 1..n_echoes {
+        let k = with_sum_order!(
+            echo,
+            voxels.len() == 1,
+            most_common_turns(&phase, &weights, tes, echo)
+        );
+        for value in phase.iter_mut().skip(echo).step_by(n_echoes) {
+            *value = (*value as f64 + TWO_PI * k as f64) as f32;
+        }
+        turns[echo] = k;
+    }
+    Ok(turns)
+}
+
+/// The body of [`echo_turns`] for one echo. The arrays hold `tes.len()` echoes
+/// for one voxel after the other.
+fn most_common_turns<const PAIRWISE_SQ: bool, const PAIRWISE_FIT: bool>(
+    phase: &[f32],
+    weights: &[f32],
+    tes: &[f64],
+    echo: usize,
+) -> i64 {
+    let precision = Precision {
+        wx_f32: true,
+        wy_f32: true,
+    };
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    // neighbours mostly agree, so count runs rather than voxels
+    let (mut current, mut run) = (0, 0);
+    let voxels = phase
+        .chunks_exact(tes.len())
+        .zip(weights.chunks_exact(tes.len()));
+    for (phase, weights) in voxels {
+        let fit = slope::<PAIRWISE_SQ, PAIRWISE_FIT>(
+            echo,
+            |i| weights[i] as f64,
+            |i| phase[i],
+            tes,
+            precision,
+        );
+        let difference = tes[echo] * fit - phase[echo] as f64;
+        let k = (difference / TWO_PI).round_ties_even() as i64;
+        if k != current {
+            *counts.entry(current).or_default() += run;
+            (current, run) = (k, 0);
+        }
+        run += 1;
+    }
+    *counts.entry(current).or_default() += run;
+    let most = counts.values().copied().max().unwrap_or(0);
+    if most == 0 {
+        return 0;
+    }
+    let lowest = counts.iter().find(|&(_, &count)| count == most);
+    lowest.map_or(0, |(&k, _)| k)
+}
+
+/// Voxels that [`correlated_frames`] works on at a time: few enough that their
+/// values in every frame of a batch stay in the cache.
+const VOXEL_BLOCK: usize = 1024;
+
+/// Voxels that [`average_frame_groups`] adds at a time.
+const SUM_BLOCK: usize = 4096;
+
+/// `sum(a * b)`, in 8 running sums so that the compiler can vectorize it.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let mut sums = [0.0; 8];
+    let (a, b) = (a.chunks_exact(8), b.chunks_exact(8));
+    let rest = a.remainder().iter().zip(b.remainder());
+    let rest: f64 = rest.map(|(x, y)| x * y).sum();
+    for (a, b) in a.zip(b) {
+        for i in 0..8 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    sums.iter().sum::<f64>() + rest
+}
+
+/// Which frames have a first echo like that of each frame of a batch.
+///
+/// `echo_1` is `(n_voxels, n_frames)` and `brain_masks` `(n_voxels, n_batch)`,
+/// for the frames `first..first + n_batch`. Entry `f + i * n_frames` of the
+/// result says whether the Pearson correlation of frame `f` with frame
+/// `first + i`, over the brain mask of the latter, is above `threshold` in
+/// float32. A frame that is constant there correlates with none.
+///
+/// The frames of a batch share each read of `echo_1`, which is what takes the
+/// time: it is far larger than the cache. Most voxels are in all masks of a
+/// batch, so the sums over the other frame alone are formed once for those.
+/// Rounding depends on which frames are in a batch, so a caller must not
+/// let that depend on the number of threads.
+pub fn correlated_frames(
+    echo_1: &[f32],
+    first: usize,
+    brain_masks: &[bool],
+    n_voxels: usize,
+    threshold: f32,
+) -> Result<Vec<bool>> {
+    if n_voxels == 0 || echo_1.len() % n_voxels != 0 || brain_masks.len() % n_voxels != 0 {
+        return Err(Error::Value(
+            "echo_1 and brain_masks must have the same spatial shape".into(),
+        ));
+    }
+    let n_frames = echo_1.len() / n_voxels;
+    let n_batch = brain_masks.len() / n_voxels;
+    if first + n_batch > n_frames {
+        return Err(Error::Value("the batch goes past the last frame".into()));
+    }
+    let frame = |f: usize| &echo_1[f * n_voxels..(f + 1) * n_voxels];
+    let mask = |i: usize| &brain_masks[i * n_voxels..(i + 1) * n_voxels];
+
+    // voxels in the masks of the whole batch, and in only some of them
+    let mut votes = vec![0usize; n_voxels];
+    for i in 0..n_batch {
+        for (count, &inside) in votes.iter_mut().zip(mask(i)) {
+            *count += inside as usize;
+        }
+    }
+    let shared: Vec<usize> = (0..n_voxels).filter(|&v| votes[v] == n_batch).collect();
+    let partial: Vec<usize> = (0..n_voxels)
+        .filter(|&v| votes[v] > 0 && votes[v] < n_batch)
+        .collect();
+    let Some(&origin) = shared.first().or(partial.first()) else {
+        return Ok(vec![false; n_frames * n_batch]);
+    };
+
+    let mut count = vec![0.0; n_batch];
+    let mut mean = vec![0.0; n_batch];
+    for i in 0..n_batch {
+        let (data, mask) = (frame(first + i), mask(i));
+        let inside = || shared.iter().chain(partial.iter().filter(|&&v| mask[v]));
+        count[i] = inside().count() as f64;
+        mean[i] = inside().map(|&v| data[v] as f64).sum::<f64>() / count[i];
+    }
+
+    // with `a` a frame of the batch less its mean and `b` any frame less its
+    // value at one voxel, which keeps the cancellation below small: the sums of
+    // a, a * a, a * b, b and b * b
+    let (mut sum_a, mut sum_aa) = (vec![0.0; n_batch], vec![0.0; n_batch]);
+    let mut sum_ab = vec![0.0; n_frames * n_batch];
+    let (mut sum_b, mut sum_bb) = (sum_ab.clone(), sum_ab.clone());
+    let (mut all_b, mut all_bb) = (vec![0.0; n_frames], vec![0.0; n_frames]);
+    let mut a = vec![0.0; VOXEL_BLOCK * n_batch];
+    let mut inside = vec![0.0; VOXEL_BLOCK * n_batch];
+    let mut b = [0.0; VOXEL_BLOCK];
+    let mut bb = [0.0; VOXEL_BLOCK];
+    let blocks = shared.chunks(VOXEL_BLOCK).map(|voxels| (voxels, true));
+    let blocks = blocks.chain(partial.chunks(VOXEL_BLOCK).map(|voxels| (voxels, false)));
+    for (voxels, is_shared) in blocks {
+        let n = voxels.len();
+        for i in 0..n_batch {
+            let (data, mask) = (frame(first + i), mask(i));
+            let a = &mut a[i * VOXEL_BLOCK..][..n];
+            let inside = &mut inside[i * VOXEL_BLOCK..][..n];
+            for ((a, inside), &v) in a.iter_mut().zip(inside).zip(voxels) {
+                *inside = f64::from(u8::from(mask[v]));
+                *a = (data[v] as f64 - mean[i]) * *inside;
+                sum_a[i] += *a;
+                sum_aa[i] += *a * *a;
+            }
+        }
+        for f in 0..n_frames {
+            let data = frame(f);
+            let shift = data[origin] as f64;
+            for (b, &v) in b.iter_mut().zip(voxels) {
+                *b = data[v] as f64 - shift;
+            }
+            for (bb, b) in bb[..n].iter_mut().zip(&b) {
+                *bb = b * b;
+            }
+            for i in 0..n_batch {
+                sum_ab[f + i * n_frames] += dot(&a[i * VOXEL_BLOCK..][..n], &b[..n]);
+            }
+            if is_shared {
+                for (b, bb) in b[..n].iter().zip(&bb) {
+                    all_b[f] += b;
+                    all_bb[f] += bb;
+                }
+            } else {
+                for i in 0..n_batch {
+                    let inside = &inside[i * VOXEL_BLOCK..][..n];
+                    sum_b[f + i * n_frames] += dot(inside, &b[..n]);
+                    sum_bb[f + i * n_frames] += dot(inside, &bb[..n]);
+                }
+            }
+        }
+    }
+
+    let mut members = vec![false; n_frames * n_batch];
+    for i in 0..n_batch {
+        for f in 0..n_frames {
+            let at = f + i * n_frames;
+            let (sum_b, sum_bb) = (all_b[f] + sum_b[at], all_bb[f] + sum_bb[at]);
+            let mean_b = sum_b / count[i];
+            let var_b = sum_bb - sum_b * mean_b;
+            // what rounding leaves of a constant frame is not a variance
+            if var_b > 1e-13 * sum_bb {
+                let cross = sum_ab[at] - mean_b * sum_a[i];
+                members[at] = (cross / (sum_aa[i] * var_b).sqrt()) as f32 > threshold;
+            }
+        }
+    }
+    Ok(members)
+}
+
+/// Average groups of frames, voxel by voxel.
+///
+/// `echo_1` and `masks` are `(n_voxels, n_frames)`. A voxel of a frame counts where
+/// its mask is above 0. Entry `f + g * n_frames` of
+/// `members` says whether frame `f` is in group `g`. Returns `(n_voxels,
+/// n_groups)`, with NaN where no frame of the group counts. The values are
+/// added in float32 in the order of the frames, so an average does not depend on
+/// the other groups, and divided in float64. Groups done together share each read
+/// of `echo_1`.
+pub fn average_frame_groups(
+    echo_1: &[f32],
+    masks: &[i8],
+    members: &[bool],
+    n_voxels: usize,
+) -> Result<Vec<f32>> {
+    if n_voxels == 0 || echo_1.is_empty() || echo_1.len() % n_voxels != 0 {
+        return Err(Error::Value(
+            "echo_1 must have at least one voxel and frame".into(),
+        ));
+    }
+    let n_frames = echo_1.len() / n_voxels;
+    check_volumes(masks.len(), n_voxels, n_frames, "masks")?;
+    if members.len() % n_frames != 0 {
+        return Err(Error::Value(
+            "members must have one row per frame of echo_1".into(),
+        ));
+    }
+    let n_groups = members.len() / n_frames;
+    let mut averages = vec![0.0; n_voxels * n_groups];
+    let mut counts = vec![0u32; SUM_BLOCK * n_groups];
+    for start in (0..n_voxels).step_by(SUM_BLOCK) {
+        let block = start..n_voxels.min(start + SUM_BLOCK);
+        counts.fill(0);
+        for f in 0..n_frames {
+            let data = &echo_1[f * n_voxels..][block.clone()];
+            let mask = &masks[f * n_voxels..][block.clone()];
+            for g in (0..n_groups).filter(|g| members[f + g * n_frames]) {
+                let sums = &mut averages[g * n_voxels..][block.clone()];
+                let counts = &mut counts[g * SUM_BLOCK..][..block.len()];
+                let voxels = data.iter().zip(mask);
+                for ((sum, count), (&value, &mask)) in sums.iter_mut().zip(counts).zip(voxels) {
+                    *sum += if mask > 0 { value } else { 0.0 };
+                    *count += u32::from(mask > 0);
+                }
+            }
+        }
+        for g in 0..n_groups {
+            let sums = &mut averages[g * n_voxels..][block.clone()];
+            // 0 / 0 gives the NaN
+            for (sum, &count) in sums.iter_mut().zip(&counts[g * SUM_BLOCK..]) {
+                *sum = (*sum as f64 / count as f64) as f32;
+            }
+        }
+    }
+    Ok(averages)
+}
+
 /// One frame's inputs to [`temporal_consistency`].
 pub struct TemporalFrame<'a> {
-    /// First-echo unwrapped phase of every frame, `(n_voxels, n_frames)`.
-    pub echo_1: &'a [f32],
-    /// Index of this frame in `echo_1`.
-    pub t: usize,
-    /// Voxels the correlation between frames is measured over.
-    pub brain_mask: &'a [bool],
+    /// Average of the first echo over the frames like this one, `(n_voxels,)`,
+    /// from [`average_frame_groups`]. Where it is NaN the first echo is left as
+    /// it is.
+    pub average: &'a [f32],
     /// Voxels to correct.
     pub mask: &'a [bool],
     /// Regression weights of this frame, `(n_voxels, n_echoes)`.
     pub weights: &'a [f64],
     /// Echo times, ascending.
     pub tes: &'a [f64],
-    /// Minimum correlation for a frame to join the average.
-    pub threshold: f32,
     pub precision: Precision,
-    /// Optionally, the sum of every frame of `echo_1`, `(n_voxels,)`, added
-    /// in float32 in frame order starting from frame 0 (see
-    /// [`sum_frames`]). Used in place of the group sum when every frame
-    /// joins the group, which gives the same bits without adding the frames
-    /// again for each frame.
-    pub frame_sum: Option<&'a [f32]>,
-}
-
-/// The sum of every frame of `echo_1` (`(n_voxels, n_frames)`), added in
-/// float32 in frame order starting from frame 0: the group sum
-/// [`temporal_consistency`] forms when every frame joins the group.
-pub fn sum_frames(echo_1: &[f32], n_voxels: usize) -> Vec<f32> {
-    let mut frames = echo_1.chunks_exact(n_voxels.max(1));
-    let mut total = frames.next().map(<[f32]>::to_vec).unwrap_or_default();
-    for frame in frames {
-        for (sum, &value) in total.iter_mut().zip(frame) {
-            *sum += value;
-        }
-    }
-    total
-}
-
-/// Pearson correlation of frame `t` with every frame over `voxels`.
-///
-/// One pass over each frame: with `a` frame `t` centred on its mean and `b`
-/// the other frame, `sum(a (b - mean_b)) = sum(a b)` (the centred `a` sums
-/// to zero up to rounding, which is subtracted too) and `sum((b - mean_b)^2)`
-/// is accumulated around the frame's first value, which keeps the
-/// cancellation small. This is O(voxels x frames) per call, and the
-/// correlations are only compared with a float32 threshold.
-fn correlations(echo_1: &[f32], n_voxels: usize, t: usize, voxels: &[usize]) -> Vec<f64> {
-    let n_frames = echo_1.len() / n_voxels;
-    let frame = |f: usize| &echo_1[f * n_voxels..(f + 1) * n_voxels];
-    let count = voxels.len() as f64;
-    let current = frame(t);
-    let mean_a = voxels.iter().map(|&v| current[v] as f64).sum::<f64>() / count;
-    let centred: Vec<f64> = voxels.iter().map(|&v| current[v] as f64 - mean_a).collect();
-    let sum_a: f64 = centred.iter().sum();
-    let ss_a: f64 = centred.iter().map(|a| a * a).sum();
-    (0..n_frames)
-        .map(|f| {
-            let data = frame(f);
-            let shift = voxels.first().map_or(0.0, |&v| data[v] as f64);
-            let (mut sum_ab, mut sum_b, mut sum_bb) = (0.0, 0.0, 0.0);
-            for (&v, &a) in voxels.iter().zip(&centred) {
-                let b = data[v] as f64 - shift;
-                sum_ab += a * b;
-                sum_b += b;
-                sum_bb += b * b;
-            }
-            let mean_b = sum_b / count;
-            let cross = sum_ab - mean_b * sum_a;
-            let ss_b = sum_bb - sum_b * mean_b;
-            cross / (ss_a * ss_b).sqrt()
-        })
-        .collect()
 }
 
 /// Make one frame's unwrapping temporally consistent, in place.
 ///
-/// `frame` is the unwrapped phase of frame `t`, `(n_voxels, n_echoes)`.
-/// The frames whose first echo correlates with frame `t`'s above the
-/// threshold over the brain mask are averaged; each masked voxel of the first
-/// echo is shifted by the multiple of 2*pi that brings it closest to that
-/// average (no shift if no frame qualifies, which needs frame `t` itself to
-/// be constant). Each later echo is then shifted to the multiple of 2*pi
-/// closest to the weighted fit through the echoes before it.
+/// `frame` is the unwrapped phase of a frame, `(n_voxels, n_echoes)`. Each
+/// masked voxel of its first echo is shifted by the multiple of 2*pi that brings
+/// it closest to the average over the frames like it (see
+/// [`correlated_frames`]). Each later echo is then shifted to the multiple of
+/// 2*pi closest to the weighted fit through the echoes before it.
 ///
-/// The average adds the selected frames in float32 in frame order and
-/// divides in float64, and the shifts round half to even, as numpy does. The
-/// correlations are computed in float64.
+/// The shifts round half to even, as numpy does.
 pub fn temporal_consistency(frame: &mut [f32], inputs: &TemporalFrame<'_>) -> Result<()> {
     let n_voxels = inputs.mask.len();
     let n_echoes = inputs.tes.len();
     if n_echoes == 0 {
         return Err(Error::Value("tes must not be empty".into()));
     }
-    if n_voxels == 0 || inputs.echo_1.len() % n_voxels != 0 {
-        return Err(Error::Value(
-            "echo_1 does not match the other arrays' shape".into(),
-        ));
-    }
-    let n_frames = inputs.echo_1.len() / n_voxels;
-    if inputs.t >= n_frames {
-        return Err(Error::Value("t is out of range".into()));
-    }
-    if let Some(all) = inputs.frame_sum {
-        check_volumes(all.len(), n_voxels, 1, "frame_sum")?;
-    }
-    check_volumes(inputs.brain_mask.len(), n_voxels, 1, "brain_mask")?;
+    check_volumes(inputs.average.len(), n_voxels, 1, "average")?;
     check_volumes(frame.len(), n_voxels, n_echoes, "frame")?;
     check_volumes(inputs.weights.len(), n_voxels, n_echoes, "weights")?;
-
-    let brain: Vec<usize> = (0..n_voxels).filter(|&v| inputs.brain_mask[v]).collect();
     let masked: Vec<usize> = (0..n_voxels).filter(|&v| inputs.mask[v]).collect();
 
-    // average the first echo over the frames that correlate with this one
-    let selected: Vec<usize> = correlations(inputs.echo_1, n_voxels, inputs.t, &brain)
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| (**c as f32) > inputs.threshold)
-        .map(|(f, _)| f)
-        .collect();
-    if let Some((&first, rest)) = selected.split_first() {
-        let volume = |f: usize| &inputs.echo_1[f * n_voxels..(f + 1) * n_voxels];
-        let total: Vec<f32> = match inputs.frame_sum {
-            // every frame is in the group: the same sum, already added up
-            Some(all) if selected.len() == n_frames => masked.iter().map(|&v| all[v]).collect(),
-            _ => {
-                let mut total: Vec<f32> = masked.iter().map(|&v| volume(first)[v]).collect();
-                for &f in rest {
-                    let data = volume(f);
-                    for (sum, &v) in total.iter_mut().zip(&masked) {
-                        *sum += data[v];
-                    }
-                }
-                total
-            }
-        };
-        let count = selected.len() as f64;
-        let step = TWO_PI as f32;
-        for (&sum, &v) in total.iter().zip(&masked) {
-            let mean = (sum as f64 / count) as f32;
-            let k = ((mean - frame[v]) / step).round_ties_even();
-            frame[v] = (frame[v] as f64 + TWO_PI * k as f64) as f32;
-        }
+    // the first echo against the average of its group
+    let step = TWO_PI as f32;
+    for &v in masked.iter().filter(|&&v| !inputs.average[v].is_nan()) {
+        let k = ((inputs.average[v] - frame[v]) / step).round_ties_even();
+        frame[v] = (frame[v] as f64 + TWO_PI * k as f64) as f32;
     }
 
     // then each later echo against the fit through the echoes before it
@@ -459,29 +643,68 @@ mod tests {
         echo_1.extend(ramp);
         echo_1.extend(ramp);
         let mut frame = vec![1.0, 2.0 + w, 3.0, 4.0, 2.0 + w, 4.0, 6.0, 8.0];
+        let members = correlated_frames(&echo_1, 0, &[true; 4], 4, -2.0).unwrap();
+        assert_eq!(members, [true; 3]);
         let inputs = TemporalFrame {
-            echo_1: &echo_1,
-            t: 0,
-            brain_mask: &[true; 4],
+            average: &average_frame_groups(&echo_1, &[1; 12], &members, 4).unwrap(),
             mask: &[true; 4],
             weights: &[1.0; 8],
             tes: &[1.0, 2.0],
-            threshold: -2.0,
             precision: F64,
-            frame_sum: None,
         };
-        let mut with_sum = frame.clone();
-        let all = sum_frames(&echo_1, 4);
-        let summed = TemporalFrame {
-            frame_sum: Some(&all),
-            ..inputs
-        };
-        temporal_consistency(&mut with_sum, &summed).unwrap();
         temporal_consistency(&mut frame, &inputs).unwrap();
-        assert_eq!(frame, with_sum);
         let expected = [1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0];
         for (got, want) in frame.iter().zip(expected) {
             assert!((got - want).abs() < 1e-5, "{frame:?}");
         }
+    }
+
+    #[test]
+    fn averages_leave_out_frames_without_the_voxel() {
+        // four voxels in three frames; a phase of 0 counts inside the mask
+        let echo_1 = [
+            1.0, 0.0, 9.0, 4.0, 2.0, 5.0, 0.0, 0.0, 6.0, 7.0, 0.0, 0.0f32,
+        ];
+        let masks = [1, 0, 0, 2, 1, 1, 0, 1, 1, 2, 0, 0];
+        let members = [true, true, true, false, true, false, false, false, false];
+        let averages = average_frame_groups(&echo_1, &masks, &members, 4).unwrap();
+        assert_eq!(averages[..2], [3.0, 6.0]);
+        assert_eq!(averages[3..6], [2.0, 2.0, 5.0]);
+        assert_eq!(averages[7], 0.0);
+        assert!(averages[8..].iter().all(|a| a.is_nan()));
+        assert!(averages[2].is_nan() && averages[6].is_nan());
+    }
+
+    #[test]
+    fn a_constant_frame_correlates_with_none() {
+        let ramp: Vec<f32> = (0..3000).map(|v| (v % 97) as f32).collect();
+        let mut echo_1 = ramp.clone();
+        echo_1.extend(vec![0.3; 3000]);
+        echo_1.extend(ramp.iter().map(|v| 2.0 * v + 1.0));
+        // the voxel the values are taken relative to is outside the first mask
+        echo_1[3000] = 7.7;
+        let mut masks = vec![true; 6000];
+        masks[0] = false;
+        let members = correlated_frames(&echo_1, 0, &masks, 3000, 0.98).unwrap();
+        assert_eq!(members, [true, false, true, false, true, false]);
+    }
+
+    #[test]
+    fn echo_turns_line_up_each_echo_with_the_ones_before() {
+        let w = TWO_PI as f32;
+        // three voxels of 0.1, 0.2 and 0.3 rad/ms; echo 1 is two turns too low,
+        // echo 2 one too high, and an outlier has one vote
+        let slopes = [0.1f32, 0.2, 0.3, 0.1];
+        let tes = [10.0, 20.0, 30.0];
+        let off = [0.0, -2.0 * w, w];
+        let mut phase: Vec<f32> = Vec::new();
+        for (te, off) in tes.iter().zip(off) {
+            phase.extend(slopes.iter().map(|s| s * *te as f32 + off));
+        }
+        phase[7] += 3.0 * w;
+        let turns = echo_turns(&phase, &[1.0; 12], &tes, &[true; 4]).unwrap();
+        assert_eq!(turns, [0, 2, -1]);
+        let none = echo_turns(&phase, &[1.0; 12], &tes, &[false; 4]).unwrap();
+        assert_eq!(none, [0, 0, 0]);
     }
 }

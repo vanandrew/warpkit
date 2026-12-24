@@ -24,15 +24,15 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
-from warpkit._dataobj import _read_slice
+from warpkit._dataobj import _first_among, _read_slice, _require_real
 from warpkit._warp_formats import (
     _store_as_float,
     convert_warp,
     displacement_map_to_field,
 )
-from warpkit.transforms import check_distinct_paths
+from warpkit.transforms import check_distinct_paths, same_grid
 
-from ._frame_writer import FrameWriter
+from ._frame_writer import FrameWriter, complete_path
 from ._metadata import ensure_image
 
 
@@ -72,6 +72,8 @@ class FrameSeries:
         Returns a frame, given its index.
     files : Sequence[pathlib.Path], optional
         Files the frames are read from.
+    zoom_t : float or None, optional
+        Time between frames, in the time unit of their headers, if known.
     """
 
     def __init__(
@@ -79,10 +81,12 @@ class FrameSeries:
         n_frames: int,
         get: Callable[[int], nib.Nifti1Image],
         files: Sequence[Path] = (),
+        zoom_t: float | None = None,
     ) -> None:
         self._n_frames = n_frames
         self._get = get
         self.files = tuple(files)
+        self.zoom_t = zoom_t
 
     def __len__(self) -> int:
         return self._n_frames
@@ -97,7 +101,9 @@ class FrameSeries:
 
     def map(self, fn: Callable[[nib.Nifti1Image], nib.Nifti1Image]) -> FrameSeries:
         """Return the series of ``fn(frame)``, computed when asked for."""
-        return FrameSeries(self._n_frames, lambda i: fn(self._get(i)), self.files)
+        return FrameSeries(
+            self._n_frames, lambda i: fn(self._get(i)), self.files, self.zoom_t
+        )
 
 
 def read_input_frames(
@@ -137,6 +143,7 @@ def read_input_frames(
     """
     getters: list[Callable[[], nib.Nifti1Image]] = []
     files: list[Path] = []
+    zooms_t: set[float] = set()
 
     def read(img: nib.Nifti1Image, index: tuple[Any, ...]) -> nib.Nifti1Image:
         data = np.asarray(_read_slice(img.dataobj, index))
@@ -144,6 +151,7 @@ def read_input_frames(
 
     for idx, source in enumerate(inputs):
         img = ensure_image(source)
+        _require_real(img)
         label = (
             str(source) if not isinstance(source, nib.Nifti1Image) else f"input #{idx}"
         )
@@ -164,6 +172,7 @@ def read_input_frames(
             # ANTs/AFNI single = (X, Y, Z, 1, 3); series = (X, Y, Z, T, 3)
             series = img.ndim == 5
         if series:
+            zooms_t.add(float(np.asarray(img.header.get_zooms())[3]))
             last = () if from_type == "map" else (slice(None),)
             getters += [
                 partial(read, img, (..., i, *last)) for i in range(img.shape[3])
@@ -172,7 +181,8 @@ def read_input_frames(
             # opened again when it is needed: an open compressed file has a
             # buffer of several MB, and there can be one file per frame
             getters.append(partial(ensure_image, source))
-    return FrameSeries(len(getters), lambda i: getters[i](), files)
+    zoom_t = zooms_t.pop() if len(zooms_t) == 1 else None
+    return FrameSeries(len(getters), lambda i: getters[i](), files, zoom_t)
 
 
 def select_frame(frames: FrameSeries, frame: int | None) -> FrameSeries:
@@ -239,6 +249,19 @@ def frame_to_itk_field(
     return convert_warp(img, in_type=in_format, out_type="itk")
 
 
+def check_same_grid(first: nib.Nifti1Image, frame: nib.Nifti1Image) -> None:
+    """Raise a :class:`ValueError` if a frame cannot be in a series with the first."""
+    if frame.shape != first.shape:
+        raise ValueError(
+            f"all frames must have the same shape; got {first.shape} and {frame.shape}"
+        )
+    if not same_grid(frame, first):
+        raise ValueError(
+            "all frames of a series must be on the same grid, but their affines "
+            "differ; process the files one at a time"
+        )
+
+
 def bundle_frames_to_field_series(
     frames: FrameSeries | Sequence[nib.Nifti1Image],
 ) -> nib.Nifti1Image:
@@ -247,7 +270,7 @@ def bundle_frames_to_field_series(
     Parameters
     ----------
     frames : FrameSeries or Sequence[nibabel.Nifti1Image]
-        At least one field frame, all of the same shape, ``(X, Y, Z, 3)`` or
+        At least one field frame, all on the same grid, ``(X, Y, Z, 3)`` or
         ``(X, Y, Z, 1, 3)``. Only one at a time is held in memory.
 
     Returns
@@ -260,7 +283,7 @@ def bundle_frames_to_field_series(
     Raises
     ------
     ValueError
-        If the frames differ in shape.
+        If the frames differ in shape or grid.
     """
 
     def vectors(frame: nib.Nifti1Image) -> npt.NDArray[Any]:
@@ -269,22 +292,25 @@ def bundle_frames_to_field_series(
 
     remaining = iter(frames)
     first = next(remaining)
-    x, y, z, _ = shape = vectors(first).shape
+    x, y, z, _ = vectors(first).shape
     # Held as a whole: a NIfTI file has all of the first component before the
     # second, so the frames cannot be appended to it one after the other.
     data = np.empty((x, y, z, len(frames), 3), dtype=np.float32, order="F")
     data[:, :, :, 0] = vectors(first)
     for t, frame in enumerate(remaining, 1):
-        values = vectors(frame)
-        if values.shape != shape:
-            raise ValueError(
-                f"all frames must have the same shape; got {shape} and {values.shape}"
-            )
-        data[:, :, :, t] = values
+        check_same_grid(first, frame)
+        data[:, :, :, t] = vectors(frame)
     out = nib.Nifti1Image(data, first.affine, first.header)
     out.header.set_intent("vector", (), "")
+    if (zoom_t := _zoom_t(frames)) is not None:
+        out.header.set_zooms((*out.header.get_zooms()[:3], zoom_t, 1.0))
     _store_as_float(out)
     return out
+
+
+def _zoom_t(frames: FrameSeries | Sequence[nib.Nifti1Image]) -> float | None:
+    """Return the time between frames, or None if it is not known."""
+    return frames.zoom_t if isinstance(frames, FrameSeries) else None
 
 
 def _write_map_series(
@@ -302,10 +328,12 @@ def _write_map_series(
         np.asarray(first.affine),
         _without_intent(first.header),
         np.float32,
+        zoom_t=_zoom_t(frames),
     )
     with writer:
         writer.write(np.asarray(first.dataobj))
         for frame in remaining:
+            check_same_grid(first, frame)
             writer.write(np.asarray(frame.dataobj))
 
 
@@ -327,8 +355,47 @@ def _overwrites_input(
     """Return whether an output path is a file that ``frames`` are read from."""
     if not isinstance(frames, FrameSeries):
         return False
-    inputs = {file.resolve() for file in frames.files}
-    return any(Path(path).resolve() in inputs for path in out_paths)
+    return _first_among(out_paths, frames.files) is not None
+
+
+def check_outputs(
+    n: int, out_paths: Sequence[PathLike[str] | str], out_type: str
+) -> list[Path]:
+    """Return the absolute paths of the files that ``n`` frames are written to.
+
+    Call it before the processing, which would be lost if they cannot be written.
+
+    Parameters
+    ----------
+    n : int
+        Number of frames.
+    out_paths : Sequence[os.PathLike[str] or str]
+        Output paths as given: either one path, or one path per frame.
+    out_type : str
+        Output type, as for :func:`write_output`.
+
+    Returns
+    -------
+    list[pathlib.Path]
+        The paths, with ``.nii`` added to a name without extension.
+
+    Raises
+    ------
+    ValueError
+        If the number of paths is neither 1 nor ``n``, if a path is given twice, or
+        if one cannot be written.
+    """
+    n_out = len(out_paths)
+    if n_out != n and not (n_out == 1 and n > 1):
+        raise ValueError(
+            f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
+            f"(bundle into a single file) or {n} (one per frame)"
+        )
+    # only a series of maps is written with a FrameWriter
+    replace = n_out < n and out_type == "map"
+    completed = [complete_path(Path(path).resolve(), replace) for path in out_paths]
+    check_distinct_paths(completed)
+    return completed
 
 
 def write_output(
@@ -361,17 +428,11 @@ def write_output(
     Raises
     ------
     ValueError
-        If the number of output paths is neither 1 nor the number of frames, if
-        a path is given twice, or if the frames of a series differ in shape.
+        If the output paths cannot be used (see :func:`check_outputs`), or if the
+        frames of a series differ in shape or grid.
     """
-    n, n_out = len(frames), len(out_paths)
-    if n_out != n and not (n_out == 1 and n > 1):
-        raise ValueError(
-            f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
-            f"(bundle into a single file) or {n} (one per frame)"
-        )
-    check_distinct_paths(out_paths)
-    if n_out == 1 and n > 1:
+    out_paths = check_outputs(len(frames), out_paths, out_type)
+    if len(out_paths) == 1 and len(frames) > 1:
         if out_type == "map":
             _write_map_series(frames, str(out_paths[0]))
         else:

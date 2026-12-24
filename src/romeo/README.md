@@ -30,6 +30,10 @@ Behavior choices worth knowing, including where results differ from ROMEO.jl:
 - `correct_global` always shifts by whole turns: it rounds the median number of
   turns down when that falls between two integers. ROMEO.jl shifts by half a turn
   there.
+- Voxels that no path of edges connects to the first region, as with a mask of
+  several pieces, are unwrapped too, each piece from a seed of its own, and
+  `correct_global` shifts each by its own whole turns. ROMEO.jl leaves them
+  wrapped.
 - An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
   leave the mask in the positive direction of an axis.
 - Phase linearity uses the voxels beyond an edge along its own axis only.

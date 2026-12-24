@@ -5,13 +5,16 @@ import gzip
 import tracemalloc
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 import pytest
+from indexed_gzip import IndexedGzipFile
 from nibabel.nifti1 import Nifti1Extension
+from nibabel.openers import ImageOpener, Opener
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit.scripts import apply_warp as apply_warp_module
@@ -81,9 +84,11 @@ def test_writer_makes_the_file_nibabel_would(byte_order, dtype, extension, tmp_p
     assert written.header == expected.header
 
 
+@pytest.mark.parametrize("level", [1, 6])
 @pytest.mark.parametrize("shape", [(5, 4, 3), (5, 4, 3, 1), (40, 30, 20, 7)])
-def test_gzipped_file_is_one_valid_stream(shape, tmp_path):
+def test_gzipped_file_is_one_valid_stream(shape, level, tmp_path, monkeypatch):
     """Frames compressed on other threads, in any order, are written in order."""
+    monkeypatch.setattr(ImageOpener, "default_compresslevel", level)
     data = np.random.default_rng(0).normal(size=shape).astype(np.float32)
     data[2:4] = 0
     header = nib.Nifti1Image(data, AFFINE).header
@@ -479,7 +484,7 @@ def test_outputs_that_differ_in_case(names, tmp_path):
         output.parent.mkdir(exist_ok=True)
     (tmp_path / "probe").touch()
     if (tmp_path / "PROBE").exists():
-        with pytest.raises(ValueError, match="same file"):
+        with pytest.raises(ValueError, match="more than once"):
             _apply([_bold(3), _bold(3)], [_maps(3)], outputs)
         assert not list(tmp_path.rglob("*.nii"))
     else:
@@ -590,8 +595,15 @@ def test_interrupted_run_leaves_no_output(monkeypatch, tmp_path):
     [(1, (4, 24), 2), (3, (12, 132), 20)],
 )
 def test_memory_does_not_grow_with_the_series(
-    n_cpus, lengths, allowed, transform, extension, tmp_path
+    n_cpus, lengths, allowed, transform, extension, tmp_path, monkeypatch
 ):
+    # nibabel's reader of gzipped files has a buffer of 4 MiB, as much as 25 frames.
+    # Threads that first read a file at the same moment each open it, so the number
+    # of buffers varies by chance.
+    small_buffer = partial(IndexedGzipFile, buffer_size=1 << 16)
+    # which module opens the files depends on the version of nibabel
+    opener = Opener.gz_def[0]
+    monkeypatch.setitem(opener.__globals__, "IndexedGzipFile", small_buffer)
     shape = (32, 32, 20)
     frame_bytes = int(np.prod(shape)) * 8
     peaks = []
@@ -632,3 +644,18 @@ def test_memory_does_not_grow_with_the_series(
         tracemalloc.stop()
     # holding the extra frames of anything, even in float32, would exceed this
     assert peaks[1] - peaks[0] < allowed * frame_bytes
+
+
+@pytest.mark.parametrize("extension", [".nii", ".nii.gz"])
+def test_reference_in_another_format(extension, tmp_path):
+    """nibabel gives the shape of an MGH image as int32, which sizes overflow."""
+    reference = nib.Nifti1Image(np.zeros(SHAPE, dtype=np.float32), AFFINE)
+    nib.MGHImage.from_image(reference).to_filename(tmp_path / "ref.mgz")
+    output = tmp_path / f"out{extension}"
+    _apply(_bold(3), [_maps(3)], output, reference=tmp_path / "ref.mgz")
+    _apply(_bold(3), [_maps(3)], tmp_path / "plain.nii")
+    found, expected = (
+        nib.Nifti1Image.from_filename(path).get_fdata()
+        for path in (output, tmp_path / "plain.nii")
+    )
+    np.testing.assert_allclose(found, expected, rtol=1e-5, atol=1e-2)

@@ -239,3 +239,24 @@ def test_api_takes_the_options(series, tmp_path):
         debug=DebugOptions(directory=tmp_path / "debug", save=["unwrapped"]),
     )
     assert _names(tmp_path / "debug") == _file_names(["unwrapped"])
+
+
+@pytest.mark.parametrize("name", ["phase1.nii", "masks.nii", "phase_offset0.nii"])
+def test_debug_images_never_replace_an_input(series, tmp_path, name, monkeypatch):
+    """Whether it is phase, magnitude or mask, and for both functions."""
+    monkeypatch.setattr(unwrap, "_unwrap_frames", None)
+    phase, mag = series
+    path = tmp_path / name
+    nib.Nifti1Image(np.asarray(mag[0].dataobj), mag[0].affine).to_filename(path)
+    before = path.read_bytes()
+    saved = _load(path)
+    options = DebugOptions(directory=tmp_path)
+    for function in (unwrap.unwrap_phases, unwrap.unwrap_and_compute_field_maps):
+        for images, mask in (((phase, [saved, *mag[1:]]), None), ((phase, mag), saved)):
+            with pytest.raises(ValueError, match=f"would overwrite the input .*{name}"):
+                function(*images, TES, mask=mask, debug=options)
+    assert path.read_bytes() == before
+    # another folder, other images, or an old one that is no input
+    DebugOptions(tmp_path / "other").check_inputs([saved])
+    DebugOptions(tmp_path, save=["difference"]).check_inputs([saved])
+    options.check_inputs([*mag, None])

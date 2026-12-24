@@ -29,18 +29,46 @@ fn median_in_place(xs: &mut [f32]) -> f32 {
 /// not do: half a turn would shift the volume by π. Always rounding the same way,
 /// not towards zero, gives volumes that are whole turns apart the same result.
 pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
-    let mut rounded: Vec<f32> = wrapped
+    let masked = wrapped
         .iter()
         .enumerate()
-        .filter(|&(i, w)| mask.is_none_or(|m| m[i]) && w.is_finite())
-        .map(|(_, w)| (w / TAU).round())
-        .collect();
-    if rounded.is_empty() {
-        return;
-    }
-    let shift = TAU * median_in_place(&mut rounded).floor();
+        .filter(|&(i, _)| mask.is_none_or(|m| m[i]))
+        .map(|(_, &w)| w);
+    let shift = global_shift(masked);
     for w in wrapped.iter_mut() {
         *w -= shift;
+    }
+}
+
+/// 2π * median(round(value / 2π)) over the finite `values`, 0 if there are none.
+fn global_shift(values: impl Iterator<Item = f32>) -> f32 {
+    let mut rounded: Vec<f32> = values
+        .filter(|w| w.is_finite())
+        .map(|w| (w / TAU).round())
+        .collect();
+    if rounded.is_empty() {
+        return 0.0;
+    }
+    TAU * median_in_place(&mut rounded).floor()
+}
+
+/// [`correct_global`] for each region on its own. The voxels in `others` belong to
+/// one region each, and the rest of the `visited` ones to the first. Voxels in no
+/// region are shifted with the first.
+fn correct_regions(wrapped: &mut [f32], visited: &[u8], others: &[Vec<u32>]) {
+    let mut shifts = vec![f32::NAN; wrapped.len()];
+    for region in others {
+        let shift = global_shift(region.iter().map(|&vox| wrapped[vox as usize]));
+        for &vox in region {
+            shifts[vox as usize] = shift;
+        }
+    }
+    let first = (0..wrapped.len())
+        .filter(|&vox| visited[vox] != 0 && shifts[vox].is_nan())
+        .map(|vox| wrapped[vox]);
+    let first_shift = global_shift(first);
+    for (w, shift) in wrapped.iter_mut().zip(shifts) {
+        *w -= if shift.is_nan() { first_shift } else { shift };
     }
 }
 
@@ -49,7 +77,7 @@ pub fn correct_global(wrapped: &mut [f32], mask: Option<&[bool]>) {
 pub struct Unwrap3dOptions<'a> {
     pub mag: Option<&'a [f32]>,
     pub mask: Option<&'a [bool]>,
-    /// Apply the global 2π shift after growing.
+    /// Apply the global 2π shift after growing, to each region on its own.
     pub correct_global: bool,
     pub maxseeds: i64,
     /// Second echo and the echo times (of the volume, then `phase2`). Feeds
@@ -78,7 +106,7 @@ pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Resu
     }
 
     let mut visited = vec![0u8; dims.len()];
-    GrowRegion {
+    let others = GrowRegion {
         wrapped: &mut *wrapped,
         strides: [1, dims.nx, dims.nx * dims.ny],
         weights: &weights,
@@ -87,8 +115,13 @@ pub fn unwrap_3d(wrapped: &mut [f32], dims: Dims, opts: Unwrap3dOptions) -> Resu
     }
     .run(opts.maxseeds);
 
-    if opts.correct_global {
+    if !opts.correct_global {
+        return Ok(());
+    }
+    if others.is_empty() {
         correct_global(wrapped, opts.mask);
+    } else {
+        correct_regions(wrapped, &visited, &others);
     }
     Ok(())
 }

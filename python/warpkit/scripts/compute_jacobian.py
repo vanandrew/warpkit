@@ -34,6 +34,7 @@ from ._cli import (
 )
 from ._warp_io import (
     check_choice,
+    check_outputs,
     frame_to_itk_field,
     read_input_frames,
     select_frame,
@@ -134,7 +135,7 @@ def compute_jacobian(
         f"{count_of(len(frames), 'frames')}: {from_type}({in_fmt_label}) -> jacobian"
     )
 
-    out_paths_resolved = [Path(str(p)).resolve() for p in output]
+    out_paths_resolved = check_outputs(len(frames), output, "map")
     with Stage("Computing Jacobians", len(frames)) as stage:
 
         def jacobian(img: nib.Nifti1Image) -> nib.Nifti1Image:

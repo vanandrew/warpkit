@@ -102,6 +102,19 @@ def log_inputs(
     )
 
 
+def _seconds(metadata: dict[str, Any], key: str, path: PathLike[str] | str) -> float:
+    """Return a time from a sidecar, whose ``path`` is for the error messages."""
+    value = metadata.get(key)
+    if value is None:
+        raise ValueError(f"metadata sidecar is missing required key: {key!r} ({path}).")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"metadata sidecar has {value!r} for {key!r}, not a number ({path})."
+        ) from None
+
+
 def load_acquisition_from_metadata(
     metadata_paths: Sequence[PathLike[str] | str],
     *,
@@ -145,25 +158,23 @@ def load_acquisition_from_metadata(
     for j in metadata_paths:
         with open(j) as f:
             metadatas.append(json.load(f))
-    try:
-        tes_ms = [float(m["EchoTime"]) * 1000 for m in metadatas]
-    except KeyError:
-        raise ValueError(
-            "metadata sidecar is missing required key: 'EchoTime'."
-        ) from None
+    tes_ms = [
+        _seconds(m, "EchoTime", path) * 1000
+        for m, path in zip(metadatas, metadata_paths, strict=True)
+    ]
     if not require_trt_pe:
         return tes_ms, None, None
     missing = [
         k
         for k in ("TotalReadoutTime", "PhaseEncodingDirection")
-        if k not in metadatas[0]
+        if metadatas[0].get(k) is None
     ]
     if missing:
         raise ValueError(
             "metadata sidecar is missing required key(s): "
-            f"{', '.join(repr(k) for k in missing)}."
+            f"{', '.join(repr(k) for k in missing)} ({metadata_paths[0]})."
         )
-    trt = float(metadatas[0]["TotalReadoutTime"])
+    trt = _seconds(metadatas[0], "TotalReadoutTime", metadata_paths[0])
     ped = str(metadatas[0]["PhaseEncodingDirection"])
     try:
         _validate_acquisition(ped, trt)

@@ -110,6 +110,18 @@ Phase can be in any units: its lowest and highest values are rescaled to -π and
 
 The field maps are denoised by keeping only their strongest temporal components (SVD). `svd_filt` (`--svd-filt`, default 10) is the number kept in the whole mask: fewer give smoother field maps, more keep faster changes. `border_filt` (`--border-filt`, default 1 and 5) sets it for two earlier passes over only the voxels around the edge of the brain. Before the first of them, the field maps are smoothed with a Gaussian of `border_fwhm` mm (`--border-fwhm`, default 4). A filter is skipped when the run has fewer frames than components. `wk-medic` and `wk-compute-fieldmap` have all three options.
 
+Other settings of `medic`, `wk-medic` and `wk-unwrap-phase`:
+
+| Python               | Command line           | Default | Effect                                                                                                 |
+| -------------------- | ---------------------- | ------- | ------------------------------------------------------------------------------------------------------ |
+| `mask`               | `--mask`               | none    | Process the voxels of this mask (3D, or 4D with one per frame) instead of a mask made from each frame. |
+| `automask_dilation`  | `--automask-dilation`  | 3       | Voxels by which the mask made for each frame is grown.                                                 |
+| `temporal_threshold` | `--temporal-threshold` | 0.98    | How alike two frames must be, as a correlation, to be used to correct each other's unwrapping errors.  |
+
+A mask of your own has no border region, so the border filter does nothing. It should be in one piece: pieces more than 6 voxels apart, or with no signal between them, are unwrapped each on its own, and one with a strong field can come out wrong by whole turns.
+
+A frame without signal inside its mask, such as a dropped volume, gets a field map of 0, and a warning names it.
+
 To look at the intermediate images (phase offset, echo difference, unwrapped phase, masks), pass `debug=True`, or a `DebugOptions` to choose what is saved and where. `True` also skips the temporal correction across frames; `DebugOptions` skips nothing unless told to:
 
 ```python
@@ -189,6 +201,10 @@ wk-medic \
 Run any `wk-*` CLI with `--help` for the full option list.
 
 `-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`.
+
+`wk-medic` first decompresses `.nii.gz` inputs to temporary files (set `TMPDIR` to choose where). `--no-decompress` (`decompress=False` in Python) reads them as they are instead: it takes no disk space but is slower. The results are the same. `wk-unwrap-phase` and `wk-compute-fieldmap` always read them as they are.
+
+`wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap` write `.nii` files. With `-z/--compress` they write `.nii.gz`.
 
 Each command shows one line per processing stage. `--verbose` adds a message for each frame. From Python, the messages go to the `warpkit` logger of the `logging` module, and only warnings are printed unless you set up logging, for example with `warpkit.utilities.setup_logging()`.
 
@@ -294,7 +310,10 @@ wk-compute-jacobian \
 ```
 
 Convert MEDIC's mm displacement maps to a Hz B0 field map (or back —
-this CLI handles either direction, with maps or fields on the mm side):
+this CLI handles either direction, with maps or fields on the mm side).
+`--flip-sign` is for the `_displacementmaps` and `_fieldmaps` of `wk-medic`, whose
+displacement maps are inverted. Leave it out for `_fieldmaps_native`, or for maps that
+have the sign of the distortion itself:
 
 ```bash
 wk-convert-fieldmap \
@@ -302,6 +321,7 @@ wk-convert-fieldmap \
   --from map --to fieldmap \
   --total-readout-time 0.0501 \
   --phase-encoding-direction j- \
+  --flip-sign \
   --output sub-01_run-01_fieldmap.nii
 ```
 

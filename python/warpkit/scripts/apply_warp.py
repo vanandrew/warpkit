@@ -19,7 +19,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from warpkit._dataobj import FrameReader, _read_slice
+from warpkit._dataobj import FrameReader, _read_slice, _require_real
 from warpkit._progress import Stage
 from warpkit._warp_formats import _apply_orientation, _ras_grid, _RasGrid
 from warpkit._warp_kernels import _resample_frame
@@ -281,6 +281,7 @@ def apply_warp(
     output_paths = [output] if isinstance(output, str | PathLike) else list(output)
     if not input_imgs:
         raise ValueError("no input image given")
+    _require_real(*input_imgs)
     if len(output_paths) != len(input_imgs):
         raise ValueError(
             f"got {len(input_imgs)} input image(s) but {len(output_paths)} output "

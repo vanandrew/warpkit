@@ -139,8 +139,10 @@ def _git(root: Path, *args: str) -> str | None:
 
 
 def read_git_state(root: Path, tag_prefix: str) -> GitState:
-    """Describe the repository at `root`."""
-    if _git(root, "rev-parse", "--is-inside-work-tree") != "true":
+    """Describe the repository whose top folder is `root`."""
+    # the project may lie inside the repository of another one
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if not top or not os.path.samefile(top, root):
         return GitState(tag=None, distance=0, node=None, dirty=False)
     node = _git(root, "rev-parse", "--short", "HEAD")
     if node is None:  # a repository with no commits yet

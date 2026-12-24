@@ -17,6 +17,8 @@ What each tool writes:
 """
 
 import re
+import tempfile
+import unicodedata
 from collections.abc import Callable, Sequence
 from os import PathLike
 from pathlib import Path
@@ -26,6 +28,7 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 
+from ._dataobj import _file_identity
 from ._warp_formats import _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
 
@@ -229,13 +232,40 @@ def write_affines(
 
 
 def check_distinct_paths(paths: Sequence[PathLike[str] | str]) -> None:
-    """Raise ValueError if two output paths are the same file."""
-    seen: set[Path] = set()
+    """Raise ValueError if two output paths are the same file, however it is spelled."""
+    seen: dict[tuple[object, str], list[Path]] = {}
+    files: dict[tuple[int, int], Path] = {}
     for path in paths:
         resolved = Path(path).resolve()
-        if resolved in seen:
+        identity = _file_identity(resolved)
+        # some file systems ignore case, or how accents are encoded
+        plain = unicodedata.normalize("NFC", resolved.name).casefold()
+        folder = _file_identity(resolved.parent) or resolved.parent
+        alike = seen.setdefault((folder, plain), [])
+        if any(_same_name(other, resolved) for other in alike):
             raise ValueError(f"output path {path} is given more than once")
-        seen.add(resolved)
+        alike.append(resolved)
+        if identity is not None:
+            if identity in files:
+                raise ValueError(
+                    f"the outputs {files[identity]} and {resolved} are the same file"
+                )
+            files[identity] = resolved
+
+
+def _same_name(a: Path, b: Path) -> bool:
+    """Whether two paths in one folder lead to the same file, which need not exist."""
+    if a.name == b.name:
+        return True
+    # a file answers to all of its names, and needs no writing to the folder
+    identities = _file_identity(a), _file_identity(b)
+    if identities != (None, None):
+        return identities[0] == identities[1]
+    if not a.parent.is_dir():
+        return False
+    with tempfile.TemporaryDirectory(prefix=".tmp-", dir=a.parent) as folder:
+        Path(folder, a.name).touch()
+        return Path(folder, b.name).exists()
 
 
 def field_to_itk(
@@ -352,7 +382,10 @@ def same_grid(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
     """Whether two images have the same voxels, to a thousandth of a voxel."""
     if a.shape[:3] != b.shape[:3]:
         return False
-    corners = np.indices((2, 2, 2)).reshape(3, -1).T * (np.array(a.shape[:3]) - 1)
+    corners = np.indices((2, 2, 2)).reshape(3, -1).T * (
+        # not 0 along an axis with one voxel: its thickness and direction count too
+        np.maximum(np.array(a.shape[:3]) - 1, 1)
+    )
     # offset of each corner of `b`, in voxels of `a`
     change = np.linalg.solve(np.asarray(a.affine), np.asarray(b.affine)) - np.eye(4)
     offsets = corners @ change[:3, :3].T + change[:3, 3]
