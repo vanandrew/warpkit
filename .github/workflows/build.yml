@@ -455,6 +455,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         with:
           images: ${{ env.REGISTRY_IMAGE }}
+          # a semver tag would add latest by itself, also for a prerelease
+          flavor: latest=false
           tags: |
             type=semver,pattern={{raw}}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
