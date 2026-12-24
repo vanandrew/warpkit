@@ -7,11 +7,10 @@ from nibabel.arrayproxy import ArrayProxy
 from numpy.testing import assert_allclose
 
 from warpkit import _phase_offset
-from warpkit._core import wrap_phase
+from warpkit._core import echo_turns, wrap_phase
 from warpkit._phase_offset import _branch_intercept_step, _select_branch
 from warpkit.unwrap import (
     compute_field_maps,
-    compute_offset,
     svd_filtering,
     unwrap_and_compute_field_maps,
     unwrap_phases,
@@ -19,40 +18,65 @@ from warpkit.unwrap import (
 from warpkit.utilities import rescale_phase
 
 # ---------------------------------------------------------------------------
-# compute_offset: regression-based 2π offset estimation
+# echo_turns: whole turns between each echo and the fit through earlier ones
 # ---------------------------------------------------------------------------
 
 
-def test_compute_offset_zero_for_perfect_fit():
-    """If the unwrapped data already lies on the regression line, the
-    predicted phase exactly matches the observed phase and the integer 2π
-    offset is zero."""
-    n_echos = 4
-    n_voxels = 50
-    tes = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
-    coefs = np.linspace(0.1, 0.5, n_voxels, dtype=np.float32)
-    x_mat = tes[:, np.newaxis]  # (n_echos, 1)
-    # perfect data: y = coefs * te
-    y_mat = (x_mat * coefs[np.newaxis, :]).astype(np.float32)
-    w_mat = np.ones((n_echos, n_voxels), dtype=np.float32)
-    # for echo_ind=2, prediction must match → mode of int_map is 0.
-    assert compute_offset(2, w_mat, x_mat, y_mat) == 0
+def _echo_turns_reference(phase, weights, tes, mask):
+    """The turns found with numpy, one echo after the other."""
+    from scipy.stats import mode
+
+    from warpkit.model import weighted_regression
+
+    x, w, turns = tes[:, np.newaxis], weights[mask, :].T, [0]
+    phase = phase.copy()
+    for echo in range(1, len(tes)):
+        y = phase[mask, :].T
+        slope, _ = weighted_regression(x[:echo], y[:echo], w[:echo])
+        off = (x[echo] * slope - y[echo]) / (2 * np.pi)
+        turns.append(mode(np.round(off).astype(int), keepdims=False).mode)
+        phase[..., echo] += 2 * np.pi * turns[-1]
+    return turns
 
 
-def test_compute_offset_recovers_known_2pi_shift():
-    """Add a 2π wrap to the target echo and verify compute_offset returns -1
-    (so the caller adds +2π to the wrapped echo to reverse it)."""
-    n_echos = 4
-    n_voxels = 50
+@pytest.mark.parametrize("n_echoes", [2, 3, 5, 9, 12])
+@pytest.mark.parametrize("seed", range(5))
+def test_echo_turns_match_numpy(n_echoes, seed):
+    """The same turns, also where voxels disagree and where counts are equal."""
+    rng = np.random.default_rng(seed)
+    shape = (6, 5, 4)
+    tes = np.linspace(10.0, 60.0, n_echoes).astype(np.float32)
+    phase = rng.normal(0.0, 0.1, shape)[..., np.newaxis] * tes
+    phase += 2 * np.pi * rng.integers(-3, 4, n_echoes)
+    phase += 2 * np.pi * rng.integers(-1, 2, phase.shape)
+    phase = phase.astype(np.float32)
+    weights = rng.uniform(0, 3000, phase.shape).astype(np.float32)
+    weights[0] = 0
+    # few voxels give equal counts often
+    for mask in (np.ones(shape, dtype=bool), rng.random(shape) < 0.05):
+        mask[1, 1, 1] = True
+        turns = echo_turns(phase, weights, tes, mask)
+        assert turns.dtype == np.int64
+        assert turns.tolist() == _echo_turns_reference(phase, weights, tes, mask)
+
+
+def test_echo_turns_undo_whole_turns():
     tes = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32)
-    coefs = np.linspace(0.1, 0.5, n_voxels, dtype=np.float32)
-    x_mat = tes[:, np.newaxis]
-    y_mat = (x_mat * coefs[np.newaxis, :]).astype(np.float32)
-    # shift echo 2 up by 2π for every voxel
-    y_mat[2, :] += 2 * np.pi
-    w_mat = np.ones((n_echos, n_voxels), dtype=np.float32)
-    # mode of round((y_pred - y_observed) / 2π) over all voxels = -1
-    assert compute_offset(2, w_mat, x_mat, y_mat) == -1
+    phase = np.linspace(0.1, 0.5, 60).reshape(5, 4, 3, 1) * tes
+    phase = (phase + 2 * np.pi * np.array([0, 1, -2, 0])).astype(np.float32)
+    ones = np.ones(phase.shape, dtype=np.float32)
+    assert echo_turns(phase, ones, tes, ones[..., 0] > 0).tolist() == [0, -1, 2, 0]
+
+
+def test_echo_turns_rejects_mismatched_shapes():
+    phase = np.zeros((2, 2, 2, 3), dtype=np.float32)
+    mask = np.ones((2, 2, 2), dtype=bool)
+    with pytest.raises(ValueError, match="same shape as phase"):
+        echo_turns(phase, phase[..., :2], np.ones(3), mask)
+    with pytest.raises(ValueError, match="same spatial shape"):
+        echo_turns(phase, phase, np.ones(3), mask[:1])
+    with pytest.raises(ValueError, match="one entry per echo"):
+        echo_turns(phase, phase, np.ones(2), mask)
 
 
 # ---------------------------------------------------------------------------
@@ -633,23 +657,31 @@ def _temporal_data(n_echoes, mag_dtype, seed=0):
 @pytest.mark.parametrize("n_echoes", [2, 3, 5, 8, 9, 17])
 @pytest.mark.parametrize("mag_dtype", [np.uint16, np.float32, np.float64])
 @pytest.mark.parametrize("threshold", [0.98, -1.0])
-@pytest.mark.parametrize("with_sum", [False, True])
+@pytest.mark.parametrize("grouped", [False, True])
 def test_temporal_consistency_matches_numpy_reference(
-    n_echoes, mag_dtype, threshold, with_sum
+    n_echoes, mag_dtype, threshold, grouped
 ):
     """The compiled check makes the same corrections as numpy
     code, bit for bit, for integer and float magnitudes, whether frames
-    are grouped partly (0.98) or all together (-1, where a precomputed sum
-    over every frame stands in for the group sum)."""
-    from warpkit._core import sum_frames
+    are alike partly (0.98) or all together (-1), and whether the frames like
+    each are found one frame at a time or for all at once."""
+    from warpkit._frame_groups import FrameGroups, pack_mask
     from warpkit.unwrap import check_temporal_consistency_corr
+    from warpkit.utilities import create_brain_mask
 
     unwrapped, tes, mag, masks = _temporal_data(n_echoes, mag_dtype)
     expected = unwrapped.copy()
     echo_1 = unwrapped[..., 0, :].copy()
     echo_1_f = np.asfortranarray(echo_1)
-    echo_1_sum = sum_frames(echo_1_f) if with_sum else None
-    for t in range(unwrapped.shape[-1]):
+    frames = range(unwrapped.shape[-1])
+    groups = {}
+    if grouped:
+        shortest = mag[0].dataobj
+        packed = [pack_mask(create_brain_mask(shortest[..., t], -1)) for t in frames]
+        found = FrameGroups(echo_1_f, np.stack(packed, axis=-1), threshold)
+        groups = {t: group for b in found.batches() for t, group in found.sums(b)}
+        assert list(groups) == list(frames)
+    for t in frames:
         _temporal_reference(expected, echo_1, tes, mag, t, masks, threshold)
         unwrapped[..., t] = check_temporal_consistency_corr(
             unwrapped[..., t],
@@ -660,25 +692,103 @@ def test_temporal_consistency_matches_numpy_reference(
             t,
             masks[..., t],
             threshold=threshold,
-            echo_1_sum=echo_1_sum,
+            group=groups.get(t),
         )
     assert not np.array_equal(expected, _temporal_data(n_echoes, mag_dtype)[0])
     np.testing.assert_array_equal(unwrapped, expected)
 
 
-def test_sum_frames_adds_frames_in_order():
-    from warpkit._core import sum_frames
+def test_sum_frame_groups_adds_frames_in_order():
+    from warpkit._core import sum_frame_groups
 
     rng = np.random.default_rng(4)
-    data = rng.normal(0.0, 50.0, (4, 3, 2, 9)).astype(np.float32)
-    expected = data[..., 0].copy()
-    for f in range(1, data.shape[-1]):
-        expected += data[..., f]
-    np.testing.assert_array_equal(sum_frames(data), expected)
+    # more voxels than are added at a time
+    data = rng.normal(0.0, 50.0, (40, 30, 7, 9)).astype(np.float32)
+    members = rng.random((9, 5)) < 0.6
+    members[:, 0], members[:, 1] = True, False
+    sums = sum_frame_groups(data, members)
+    for group in range(members.shape[1]):
+        expected = np.zeros(data.shape[:3], dtype=np.float32)
+        for f in np.flatnonzero(members[:, group]):
+            expected += data[..., f]
+        np.testing.assert_array_equal(sums[..., group], expected)
+    assert sum_frame_groups(data, members[:, :0]).shape == (40, 30, 7, 0)
     with pytest.raises(ValueError, match="must be 4D"):
-        sum_frames(data[..., 0])
-    with pytest.raises(ValueError, match="at least one frame"):
-        sum_frames(data[..., :0])
+        sum_frame_groups(data[..., 0], members)
+    with pytest.raises(ValueError, match="one row per frame"):
+        sum_frame_groups(data, members[:4])
+    with pytest.raises(ValueError, match="at least one voxel and frame"):
+        sum_frame_groups(data[..., :0], members[:0])
+
+
+def _many_frames(n_frames):
+    """First echoes of three kinds of frame, brain masks that differ, and which
+    frames are alike according to numpy."""
+    rng = np.random.default_rng(9)
+    shape = (20, 17, 11)
+    kinds = rng.normal(0.0, 2.0, (*shape, 3))
+    echo_1 = kinds[..., rng.integers(0, 3, n_frames)]
+    echo_1 = echo_1 + 5 + rng.normal(0.0, 0.2, echo_1.shape)
+    echo_1 = np.asfortranarray(echo_1.astype(np.float32))
+    masks = np.zeros(echo_1.shape, dtype=bool)
+    masks[3:-3, 3:-3, 2:-2] = True
+    masks ^= rng.random(masks.shape) < 0.02
+    # a frame that is constant in its brain mask is like no other
+    echo_1[masks[..., 5], 5] = 0.1
+    with np.errstate(invalid="ignore"):
+        alike = [
+            np.atleast_2d(np.corrcoef(echo_1[masks[..., t], :].T))[t] > 0.98
+            for t in range(n_frames)
+        ]
+    return echo_1, masks, np.stack(alike, axis=-1)
+
+
+@pytest.mark.parametrize("n_batch", [1, 7, 16])
+def test_correlated_frames_match_corrcoef(n_batch):
+    from warpkit._core import correlated_frames
+
+    echo_1, masks, alike = _many_frames(40)
+    assert 0.2 < alike.mean() < 0.5
+    for start in range(0, 40, n_batch):
+        batch = slice(start, start + n_batch)
+        found = correlated_frames(echo_1, start, masks[..., batch])
+        np.testing.assert_array_equal(found, alike[:, batch])
+
+
+def test_correlated_frames_without_a_brain_are_alike_to_none():
+    from warpkit._core import correlated_frames
+
+    echo_1 = np.random.default_rng(0).normal(size=(4, 4, 4, 3)).astype(np.float32)
+    masks = np.zeros((4, 4, 4, 2), dtype=bool)
+    assert not correlated_frames(echo_1, 0, masks).any()
+    masks[..., 1] = True
+    found = correlated_frames(echo_1, 1, masks)
+    np.testing.assert_array_equal(found, [[0, 0], [0, 0], [0, 1]])
+    with pytest.raises(ValueError, match="past the last frame"):
+        correlated_frames(echo_1, 2, masks)
+    with pytest.raises(ValueError, match="same spatial shape"):
+        correlated_frames(echo_1, 0, masks[:2])
+
+
+@pytest.mark.parametrize("n_cpus", [1, 3])
+@pytest.mark.parametrize("n_frames", [6, 75])
+def test_frame_groups_do_not_depend_on_the_cpus(n_cpus, n_frames):
+    from warpkit._frame_groups import FrameGroups, pack_mask
+    from warpkit.concurrency import cpu_limit
+
+    echo_1, masks, alike = _many_frames(n_frames)
+    packed = np.stack([pack_mask(masks[..., t]) for t in range(n_frames)], axis=-1)
+    with cpu_limit(n_cpus):
+        groups = FrameGroups(echo_1, packed)
+        batches = groups.batches()
+        assert [t for batch in batches for t in batch] == list(range(n_frames))
+        for batch in batches:
+            for t, (total, size) in groups.sums(batch):
+                assert size == np.count_nonzero(alike[:, t])
+                expected = np.zeros(echo_1.shape[:3], dtype=np.float32)
+                for f in np.flatnonzero(alike[:, t]):
+                    expected += echo_1[..., f]
+                np.testing.assert_array_equal(total, expected)
 
 
 @pytest.mark.parametrize("n_echoes", [1, 2, 3, 4, 7, 8, 9, 16, 17, 40, 129, 200])
@@ -773,19 +883,17 @@ def test_temporal_consistency_rejects_bad_arguments():
     from warpkit._core import temporal_consistency
 
     frame = np.zeros((2, 2, 2, 3), dtype=np.float32)
-    echo_1 = np.zeros((2, 2, 2, 4), dtype=np.float32)
+    total = np.zeros((2, 2, 2), dtype=np.float32)
     mask = np.ones((2, 2, 2), dtype=bool)
     weights = np.ones(frame.shape)
-    with pytest.raises(ValueError, match="t is out of range"):
-        temporal_consistency(frame, echo_1, 4, mask, mask, weights, np.ones(3))
     with pytest.raises(ValueError, match="same spatial shape"):
-        temporal_consistency(frame, echo_1, 0, mask[:1], mask, weights, np.ones(3))
+        temporal_consistency(frame, total[:1], 4, mask, weights, np.ones(3))
+    with pytest.raises(ValueError, match="same spatial shape"):
+        temporal_consistency(frame, total, 4, mask[:1], weights, np.ones(3))
     with pytest.raises(ValueError, match="one entry per echo"):
-        temporal_consistency(frame, echo_1, 0, mask, mask, weights, np.ones(2))
-    with pytest.raises(ValueError, match="same spatial"):
-        temporal_consistency(
-            frame, echo_1, 0, mask, mask, weights, np.ones(3), frame_sum=np.ones(2)
-        )
+        temporal_consistency(frame, total, 4, mask, weights, np.ones(2))
+    with pytest.raises(ValueError, match="must be 4D"):
+        temporal_consistency(total, total, 4, mask, weights, np.ones(3))
 
 
 def test_rank_k_reconstruction_matches_svd():
@@ -928,9 +1036,10 @@ def _frames_given_to_romeo(monkeypatch, phase, **kwargs) -> np.ndarray:
 
     def record(phase_data, *args, **kwargs):
         given.append(phase_data.copy())
-        return phase_data, np.ones(phase_data.shape[:3], dtype=np.int8)
+        mask = np.ones(phase_data.shape[:3], dtype=np.int8)
+        return phase_data, mask, mask.astype(bool)
 
-    monkeypatch.setattr("warpkit.unwrap.unwrap_phase", record)
+    monkeypatch.setattr("warpkit.unwrap._unwrap_frame", record)
     mag = [nib.Nifti1Image(np.ones(p.shape, np.float32), p.affine) for p in phase]
     unwrap_phases(phase, mag, [10.0, 20.0], n_cpus=1, **kwargs)
     return given[0]

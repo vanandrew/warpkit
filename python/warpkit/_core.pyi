@@ -28,6 +28,8 @@ __all__: list[str] = [
     "compose_transforms",
     "compute_hausdorff_distance",
     "compute_jacobian_determinant",
+    "correlated_frames",
+    "echo_turns",
     "invert_displacement_field",
     "invert_displacement_map",
     "largest_connected_component",
@@ -39,7 +41,7 @@ __all__: list[str] = [
     "romeo_unwrap_echoes",
     "romeo_voxelquality",
     "set_thread_limit",
-    "sum_frames",
+    "sum_frame_groups",
     "temporal_consistency",
     "thread_count",
     "wrap_phase",
@@ -298,6 +300,81 @@ def compute_jacobian_determinant(
     used by :func:`resample`. Derivatives are central differences between
     neighboring voxels; at the edge of the volume the outermost value is
     repeated.
+    """
+
+def correlated_frames(
+    echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    first: int,
+    brain_masks: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    threshold: float = 0.98,
+) -> numpy.typing.NDArray[numpy.bool_]:
+    """
+    Find the frames whose first echo is like that of each frame of a batch.
+
+    Two frames are alike if their Pearson correlation over the brain mask of the
+    frame of the batch is above `threshold`. Frames that are done together share
+    each read of `echo_1`, which takes most of the time. Rounding (about 1e-14)
+    depends on which frames are in a batch.
+
+    Parameters
+    ----------
+    echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+        Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
+        array to avoid a copy on every call.
+    first : int
+        Index in `echo_1` of the first frame of the batch.
+    brain_masks : array_like of bool, shape (nx, ny, nz, n_batch)
+        Brain masks of the frames of the batch, which are consecutive.
+    threshold : float, default 0.98
+        Minimum correlation, compared in float32.
+
+    Returns
+    -------
+    numpy.ndarray of bool, shape (n_frames, n_batch)
+        Whether each frame of `echo_1` is like each frame of the batch. A frame
+        that is constant over the brain mask is like none.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match or the batch goes past the last frame.
+    """
+
+def echo_turns(
+    phase: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    weights: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
+    mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+) -> numpy.typing.NDArray[numpy.int64]:
+    """
+    Find the whole turns that bring each echo in line with the echoes before it.
+
+    For each echo after the first, the weighted fit through the origin of the
+    echoes before it (see :func:`phase_slopes`, in float32) predicts its phase in
+    every voxel of `mask`. The most common number of turns between the prediction
+    and the phase is the result for that echo, and the lowest of equally common
+    ones. The fits for later echoes see it shifted by these.
+
+    Parameters
+    ----------
+    phase : array_like of float32, shape (nx, ny, nz, n_echoes)
+        Unwrapped phase, echoes in ascending echo time.
+    weights : array_like of float32, shape (nx, ny, nz, n_echoes)
+        Weight of each echo, for example its magnitude.
+    tes : array_like of float64, shape (n_echoes,)
+        Echo times.
+    mask : array_like of bool, shape (nx, ny, nz)
+        Voxels to compare.
+
+    Returns
+    -------
+    numpy.ndarray of int64, shape (n_echoes,)
+        Multiples of 2*pi to add to each echo. 0 for the first.
+
+    Raises
+    ------
+    ValueError
+        If the shapes do not match or `tes` is empty.
     """
 
 def invert_displacement_field(
@@ -877,87 +954,75 @@ def set_thread_limit(limit: int) -> int:
         The limit this replaces; 0 if there was none.
     """
 
-def sum_frames(
+def sum_frame_groups(
     echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    members: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
-    Sum the frames of a 4D array in float32, in frame order.
+    Add up groups of frames in float32, in frame order.
 
-    Adds the frames one at a time starting from frame 0, which is the sum
-    :func:`temporal_consistency` forms when every frame joins the group, so
-    passing the result as its `frame_sum` leaves its output unchanged.
+    Each sum starts from the first frame of its group, and does not depend on the
+    other groups. Groups that are added together share each read of `echo_1`,
+    which takes most of the time.
 
     Parameters
     ----------
     echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
         Frames to add. Pass a Fortran-ordered array to avoid a copy.
+    members : array_like of bool, shape (n_frames, n_groups)
+        Whether each frame is in each group, as from :func:`correlated_frames`.
 
     Returns
     -------
-    numpy.ndarray of float32, shape (nx, ny, nz)
-        The sum over frames.
+    numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
+        The sum over each group; 0 for a group without frames.
 
     Raises
     ------
     ValueError
-        If `echo_1` is not 4D or has no frames.
+        If `echo_1` is not 4D or has no frames, or the shapes do not match.
     """
 
 def temporal_consistency(
     frame: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    echo_1: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
-    t: int,
-    brain_mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
+    group_sum: typing.Annotated[numpy.typing.ArrayLike, numpy.float32],
+    group_size: int,
     mask: typing.Annotated[numpy.typing.ArrayLike, numpy.bool_],
     weights: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
     tes: typing.Annotated[numpy.typing.ArrayLike, numpy.float64],
-    threshold: float = 0.98,
     wx_float32: bool = False,
     wy_float32: bool = False,
-    frame_sum: typing.Annotated[numpy.typing.ArrayLike, numpy.float32] | None = None,
 ) -> numpy.typing.NDArray[numpy.float32]:
     """
     Make one frame's unwrapped phase temporally consistent.
 
-    The first echo of frame `t` is correlated, over `brain_mask`, with the
-    first echo of every frame in `echo_1`. The frames whose correlation
-    exceeds `threshold` are averaged, and each voxel of `mask` in the first
-    echo of `frame` is shifted by the multiple of 2*pi that brings it closest
-    to that average. Each later echo is then shifted, voxel by voxel, to the
-    multiple of 2*pi closest to the weighted fit through the origin of the
-    echoes before it (see :func:`phase_slopes`, whose precision flags
-    `wx_float32` and `wy_float32` are). Shifts round half to even.
+    Each voxel of `mask` in the first echo of `frame` is shifted by the multiple
+    of 2*pi that brings it closest to the average over the frames like it. Each
+    later echo is then shifted, voxel by voxel, to the multiple of 2*pi closest
+    to the weighted fit through the origin of the echoes before it (see
+    :func:`phase_slopes`, whose precision flags `wx_float32` and `wy_float32`
+    are). Shifts round half to even.
 
     Parameters
     ----------
     frame : array_like of float32, shape (nx, ny, nz, n_echoes)
         Unwrapped phase of the frame to correct, echoes in ascending echo
         time.
-    echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-        Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
-        array to avoid a copy on every call.
-    t : int
-        Index of `frame` in `echo_1`.
-    brain_mask : array_like of bool, shape (nx, ny, nz)
-        Voxels the correlation between frames is measured over.
+    group_sum : array_like of float32, shape (nx, ny, nz)
+        Sum of the first echo over the frames like this one, from
+        :func:`sum_frame_groups`.
+    group_size : int
+        Number of frames in the sum. With 0 the first echo is not shifted.
     mask : array_like of bool, shape (nx, ny, nz)
         Voxels to correct.
     weights : array_like of float64, shape (nx, ny, nz, n_echoes)
         Regression weight of each echo, for example its magnitude.
     tes : array_like of float64, shape (n_echoes,)
         Echo times, ascending.
-    threshold : float, default 0.98
-        Minimum correlation, compared in float32, for a frame to join the
-        average.
     wx_float32 : bool, default False
         As in :func:`phase_slopes`.
     wy_float32 : bool, default False
         As in :func:`phase_slopes`.
-    frame_sum : array_like of float32, shape (nx, ny, nz), optional
-        The sum of every frame of `echo_1`, from :func:`sum_frames`. When
-        every frame joins the group, the average is taken from it instead of
-        adding the frames up again, with the same result. Compute it once
-        when correcting many frames.
 
     Returns
     -------
@@ -967,7 +1032,7 @@ def temporal_consistency(
     Raises
     ------
     ValueError
-        If the shapes do not match, `tes` is empty or `t` is out of range.
+        If the shapes do not match or `tes` is empty.
     """
 
 def thread_count(default: int | None = None) -> int:

@@ -4,7 +4,7 @@ use numpy::{PyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use super::{as_farray, data, optional_farray, to_farray};
+use super::{as_farray, data, to_farray};
 use crate::fieldmap::{self, Precision, TemporalFrame};
 use crate::phase;
 
@@ -83,47 +83,192 @@ pub fn phase_slopes<'py>(
     to_farray(py, slopes, &shape)
 }
 
+/// Find the whole turns that bring each echo in line with the echoes before it.
+///
+/// For each echo after the first, the weighted fit through the origin of the
+/// echoes before it (see :func:`phase_slopes`, in float32) predicts its phase in
+/// every voxel of `mask`. The most common number of turns between the prediction
+/// and the phase is the result for that echo, and the lowest of equally common
+/// ones. The fits for later echoes see it shifted by these.
+///
+/// Parameters
+/// ----------
+/// phase : array_like of float32, shape (nx, ny, nz, n_echoes)
+///     Unwrapped phase, echoes in ascending echo time.
+/// weights : array_like of float32, shape (nx, ny, nz, n_echoes)
+///     Weight of each echo, for example its magnitude.
+/// tes : array_like of float64, shape (n_echoes,)
+///     Echo times.
+/// mask : array_like of bool, shape (nx, ny, nz)
+///     Voxels to compare.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of int64, shape (n_echoes,)
+///     Multiples of 2*pi to add to each echo. 0 for the first.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If the shapes do not match or `tes` is empty.
+#[pyfunction]
+pub fn echo_turns<'py>(
+    py: Python<'py>,
+    phase: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+    tes: &Bound<'py, PyAny>,
+    mask: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<i64>>> {
+    let phase = as_farray::<f32>(phase)?;
+    let weights = as_farray::<f32>(weights)?;
+    let tes = as_farray::<f64>(tes)?;
+    let mask = as_farray::<bool>(mask)?;
+    require_ndim(phase.shape(), 4, "phase")?;
+    if weights.shape() != phase.shape() || *mask.shape() != phase.shape()[..3] {
+        return Err(PyValueError::new_err(
+            "weights must have the same shape as phase, and mask the same spatial shape",
+        ));
+    }
+    if tes.len() != phase.shape()[3] {
+        return Err(PyValueError::new_err(
+            "tes must have one entry per echo of phase",
+        ));
+    }
+    let (p, w, x, m) = (data(&phase)?, data(&weights)?, data(&tes)?, data(&mask)?);
+    let turns = py.detach(|| fieldmap::echo_turns(p, w, x, m))?;
+    let shape = [turns.len()];
+    to_farray(py, turns, &shape)
+}
+
+/// Find the frames whose first echo is like that of each frame of a batch.
+///
+/// Two frames are alike if their Pearson correlation over the brain mask of the
+/// frame of the batch is above `threshold`. Frames that are done together share
+/// each read of `echo_1`, which takes most of the time. Rounding (about 1e-14)
+/// depends on which frames are in a batch.
+///
+/// Parameters
+/// ----------
+/// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+///     Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
+///     array to avoid a copy on every call.
+/// first : int
+///     Index in `echo_1` of the first frame of the batch.
+/// brain_masks : array_like of bool, shape (nx, ny, nz, n_batch)
+///     Brain masks of the frames of the batch, which are consecutive.
+/// threshold : float, default 0.98
+///     Minimum correlation, compared in float32.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of bool, shape (n_frames, n_batch)
+///     Whether each frame of `echo_1` is like each frame of the batch. A frame
+///     that is constant over the brain mask is like none.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If the shapes do not match or the batch goes past the last frame.
+#[pyfunction]
+#[pyo3(signature = (echo_1, first, brain_masks, threshold=0.98))]
+pub fn correlated_frames<'py>(
+    py: Python<'py>,
+    echo_1: &Bound<'py, PyAny>,
+    first: usize,
+    brain_masks: &Bound<'py, PyAny>,
+    threshold: f64,
+) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+    let echo_1 = as_farray::<f32>(echo_1)?;
+    let brain_masks = as_farray::<bool>(brain_masks)?;
+    require_ndim(echo_1.shape(), 4, "echo_1")?;
+    require_ndim(brain_masks.shape(), 4, "brain_masks")?;
+    if echo_1.shape()[..3] != brain_masks.shape()[..3] {
+        return Err(PyValueError::new_err(
+            "echo_1 and brain_masks must have the same spatial shape",
+        ));
+    }
+    let shape = [echo_1.shape()[3], brain_masks.shape()[3]];
+    let n_voxels = echo_1.shape()[..3].iter().product();
+    let (values, masks) = (data(&echo_1)?, data(&brain_masks)?);
+    let members = py
+        .detach(|| fieldmap::correlated_frames(values, first, masks, n_voxels, threshold as f32))?;
+    to_farray(py, members, &shape)
+}
+
+/// Add up groups of frames in float32, in frame order.
+///
+/// Each sum starts from the first frame of its group, and does not depend on the
+/// other groups. Groups that are added together share each read of `echo_1`,
+/// which takes most of the time.
+///
+/// Parameters
+/// ----------
+/// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
+///     Frames to add. Pass a Fortran-ordered array to avoid a copy.
+/// members : array_like of bool, shape (n_frames, n_groups)
+///     Whether each frame is in each group, as from :func:`correlated_frames`.
+///
+/// Returns
+/// -------
+/// numpy.ndarray of float32, shape (nx, ny, nz, n_groups)
+///     The sum over each group; 0 for a group without frames.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `echo_1` is not 4D or has no frames, or the shapes do not match.
+#[pyfunction]
+pub fn sum_frame_groups<'py>(
+    py: Python<'py>,
+    echo_1: &Bound<'py, PyAny>,
+    members: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let echo_1 = as_farray::<f32>(echo_1)?;
+    let members = as_farray::<bool>(members)?;
+    require_ndim(echo_1.shape(), 4, "echo_1")?;
+    require_ndim(members.shape(), 2, "members")?;
+    if members.shape()[0] != echo_1.shape()[3] {
+        return Err(PyValueError::new_err(
+            "members must have one row per frame of echo_1",
+        ));
+    }
+    let mut shape = echo_1.shape().to_vec();
+    shape[3] = members.shape()[1];
+    let n_voxels = shape[..3].iter().product();
+    let (values, groups) = (data(&echo_1)?, data(&members)?);
+    let sums = py.detach(|| fieldmap::sum_frame_groups(values, groups, n_voxels))?;
+    to_farray(py, sums, &shape)
+}
+
 /// Make one frame's unwrapped phase temporally consistent.
 ///
-/// The first echo of frame `t` is correlated, over `brain_mask`, with the
-/// first echo of every frame in `echo_1`. The frames whose correlation
-/// exceeds `threshold` are averaged, and each voxel of `mask` in the first
-/// echo of `frame` is shifted by the multiple of 2*pi that brings it closest
-/// to that average. Each later echo is then shifted, voxel by voxel, to the
-/// multiple of 2*pi closest to the weighted fit through the origin of the
-/// echoes before it (see :func:`phase_slopes`, whose precision flags
-/// `wx_float32` and `wy_float32` are). Shifts round half to even.
+/// Each voxel of `mask` in the first echo of `frame` is shifted by the multiple
+/// of 2*pi that brings it closest to the average over the frames like it. Each
+/// later echo is then shifted, voxel by voxel, to the multiple of 2*pi closest
+/// to the weighted fit through the origin of the echoes before it (see
+/// :func:`phase_slopes`, whose precision flags `wx_float32` and `wy_float32`
+/// are). Shifts round half to even.
 ///
 /// Parameters
 /// ----------
 /// frame : array_like of float32, shape (nx, ny, nz, n_echoes)
 ///     Unwrapped phase of the frame to correct, echoes in ascending echo
 ///     time.
-/// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-///     Unwrapped first-echo phase of every frame. Pass a Fortran-ordered
-///     array to avoid a copy on every call.
-/// t : int
-///     Index of `frame` in `echo_1`.
-/// brain_mask : array_like of bool, shape (nx, ny, nz)
-///     Voxels the correlation between frames is measured over.
+/// group_sum : array_like of float32, shape (nx, ny, nz)
+///     Sum of the first echo over the frames like this one, from
+///     :func:`sum_frame_groups`.
+/// group_size : int
+///     Number of frames in the sum. With 0 the first echo is not shifted.
 /// mask : array_like of bool, shape (nx, ny, nz)
 ///     Voxels to correct.
 /// weights : array_like of float64, shape (nx, ny, nz, n_echoes)
 ///     Regression weight of each echo, for example its magnitude.
 /// tes : array_like of float64, shape (n_echoes,)
 ///     Echo times, ascending.
-/// threshold : float, default 0.98
-///     Minimum correlation, compared in float32, for a frame to join the
-///     average.
 /// wx_float32 : bool, default False
 ///     As in :func:`phase_slopes`.
 /// wy_float32 : bool, default False
 ///     As in :func:`phase_slopes`.
-/// frame_sum : array_like of float32, shape (nx, ny, nz), optional
-///     The sum of every frame of `echo_1`, from :func:`sum_frames`. When
-///     every frame joins the group, the average is taken from it instead of
-///     adding the frames up again, with the same result. Compute it once
-///     when correcting many frames.
 ///
 /// Returns
 /// -------
@@ -133,46 +278,35 @@ pub fn phase_slopes<'py>(
 /// Raises
 /// ------
 /// ValueError
-///     If the shapes do not match, `tes` is empty or `t` is out of range.
+///     If the shapes do not match or `tes` is empty.
 #[pyfunction]
 #[pyo3(signature = (
-    frame, echo_1, t, brain_mask, mask, weights, tes,
-    threshold=0.98, wx_float32=false, wy_float32=false, frame_sum=None
+    frame, group_sum, group_size, mask, weights, tes,
+    wx_float32=false, wy_float32=false
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn temporal_consistency<'py>(
     py: Python<'py>,
     frame: &Bound<'py, PyAny>,
-    echo_1: &Bound<'py, PyAny>,
-    t: usize,
-    brain_mask: &Bound<'py, PyAny>,
+    group_sum: &Bound<'py, PyAny>,
+    group_size: usize,
     mask: &Bound<'py, PyAny>,
     weights: &Bound<'py, PyAny>,
     tes: &Bound<'py, PyAny>,
-    threshold: f64,
     wx_float32: bool,
     wy_float32: bool,
-    frame_sum: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
     let frame = as_farray::<f32>(frame)?;
-    let frame_sum = optional_farray::<f32>(frame_sum)?;
-    let echo_1 = as_farray::<f32>(echo_1)?;
-    let brain_mask = as_farray::<bool>(brain_mask)?;
+    let group_sum = as_farray::<f32>(group_sum)?;
     let mask = as_farray::<bool>(mask)?;
     let weights = as_farray::<f64>(weights)?;
     let tes = as_farray::<f64>(tes)?;
     require_ndim(frame.shape(), 4, "frame")?;
-    require_ndim(echo_1.shape(), 4, "echo_1")?;
     let spatial = &frame.shape()[..3];
-    if echo_1.shape()[..3] != *spatial
-        || brain_mask.shape() != spatial
-        || mask.shape() != spatial
-        || weights.shape() != frame.shape()
-        || frame_sum.as_ref().is_some_and(|s| s.shape() != spatial)
-    {
+    if group_sum.shape() != spatial || mask.shape() != spatial || weights.shape() != frame.shape() {
         return Err(PyValueError::new_err(
-            "frame, echo_1, brain_mask, mask, weights and frame_sum must have the same spatial \
-             shape, and weights the same shape as frame",
+            "frame, group_sum, mask and weights must have the same spatial shape, and weights \
+             the same shape as frame",
         ));
     }
     if tes.len() != frame.shape()[3] {
@@ -183,58 +317,18 @@ pub fn temporal_consistency<'py>(
     let shape = frame.shape().to_vec();
     let mut corrected = data(&frame)?.to_vec();
     let inputs = TemporalFrame {
-        echo_1: data(&echo_1)?,
-        t,
-        brain_mask: data(&brain_mask)?,
+        group_sum: data(&group_sum)?,
+        group_size,
         mask: data(&mask)?,
         weights: data(&weights)?,
         tes: data(&tes)?,
-        threshold: threshold as f32,
         precision: Precision {
             wx_f32: wx_float32,
             wy_f32: wy_float32,
         },
-        frame_sum: frame_sum.as_ref().map(data).transpose()?,
     };
     py.detach(|| fieldmap::temporal_consistency(&mut corrected, &inputs))?;
     to_farray(py, corrected, &shape)
-}
-
-/// Sum the frames of a 4D array in float32, in frame order.
-///
-/// Adds the frames one at a time starting from frame 0, which is the sum
-/// :func:`temporal_consistency` forms when every frame joins the group, so
-/// passing the result as its `frame_sum` leaves its output unchanged.
-///
-/// Parameters
-/// ----------
-/// echo_1 : array_like of float32, shape (nx, ny, nz, n_frames)
-///     Frames to add. Pass a Fortran-ordered array to avoid a copy.
-///
-/// Returns
-/// -------
-/// numpy.ndarray of float32, shape (nx, ny, nz)
-///     The sum over frames.
-///
-/// Raises
-/// ------
-/// ValueError
-///     If `echo_1` is not 4D or has no frames.
-#[pyfunction]
-pub fn sum_frames<'py>(
-    py: Python<'py>,
-    echo_1: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
-    let echo_1 = as_farray::<f32>(echo_1)?;
-    require_ndim(echo_1.shape(), 4, "echo_1")?;
-    if echo_1.shape()[3] == 0 {
-        return Err(PyValueError::new_err("echo_1 must have at least one frame"));
-    }
-    let shape = echo_1.shape()[..3].to_vec();
-    let n_voxels = shape.iter().product();
-    let values = data(&echo_1)?;
-    let total = py.detach(|| fieldmap::sum_frames(values, n_voxels));
-    to_farray(py, total, &shape)
 }
 
 /// Wrap phase into [-pi, pi] with plain arithmetic.

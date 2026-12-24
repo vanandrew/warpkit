@@ -24,14 +24,17 @@ from scipy.ndimage import generate_binary_structure
 from scipy.stats import mode
 
 from ._core import (
+    correlated_frames,
+    echo_turns,
     phase_slopes,
     romeo_unwrap_echoes,
     romeo_voxelquality,
-    sum_frames,
+    sum_frame_groups,
     temporal_consistency,
     thread_count,
 )
 from ._dataobj import _read_slice, _zero_non_finite
+from ._frame_groups import FrameGroups, pack_mask
 from ._inputs import (
     _as_series,
     _check_echo_times,
@@ -56,7 +59,6 @@ from ._svd_filter import _check_filter_settings, svd_filtering
 from ._warp_formats import _store_as_float
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
-from .model import weighted_regression
 from .utilities import rescale_phase
 
 logger = logging.getLogger(__name__)
@@ -77,10 +79,9 @@ def unwrap_phase(
     The per-voxel phase offset is estimated from the first two echoes with
     MCPC-3D-S and subtracted from every echo. All echoes are then
     unwrapped jointly with ROMEO, and each echo after the first is shifted by
-    the global multiple of 2*pi (see :func:`compute_offset`) that best matches
-    a magnitude-weighted linear fit through the preceding echoes, evaluated
-    over a brain mask from the shortest-echo magnitude. Voxels outside the
-    unwrapping mask are set to 0.
+    the global multiple of 2*pi that best matches a magnitude-weighted linear
+    fit through the preceding echoes, evaluated over a brain mask from the
+    shortest-echo magnitude. Voxels outside the unwrapping mask are set to 0.
 
     Parameters
     ----------
@@ -119,10 +120,31 @@ def unwrap_phase(
         outside the mask, 1 in the dilated border and 2 in the core mask;
         otherwise it is ``mask_data`` as 0/1.
     """
+    unwrapped, final_mask, _ = _unwrap_frame(
+        phase_data, mag_data, tes, mask_data, automask, automask_dilation, idx, debug
+    )
+    return unwrapped, final_mask
+
+
+def _unwrap_frame(
+    phase_data: npt.NDArray[np.float32],
+    mag_data: npt.NDArray[np.float32],
+    tes: npt.NDArray[np.float32],
+    mask_data: npt.NDArray[np.bool_],
+    automask: bool,
+    automask_dilation: int,
+    idx: int | None,
+    debug: DebugWriter | None,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int8], npt.NDArray[np.bool_]]:
+    """Do the work of :func:`unwrap_phase`, which describes the parameters.
+
+    Fortran-ordered data is faster. Also returns the brain mask over which the
+    temporal-consistency check compares the frame with others.
+    """
     if idx is not None:
         logger.debug("Unwrapping frame %d", idx)
 
-    # the brain mask of the shortest echo is used up to three times below;
+    # the brain mask of the shortest echo is used up to four times below;
     # the morphology behind it is the costly part, so build it once
     echo_idx = int(np.argmin(tes))
     brain_mask_base = _brain_mask_base(mag_data[..., echo_idx])
@@ -194,35 +216,34 @@ def unwrap_phase(
     unwrapped[..., :2] = unwrapped_pair
     unwrapped = romeo_unwrap_echoes(unwrapped, tes, start_echo=2)
 
-    # global mode correction
-    # this computes the global mode offset for the first echo then tries to find the offset
-    # that minimizes the residuals for each subsequent echo
-    # use auto mask to get brain mask
+    # shift each echo after the first by the whole turns that bring most of the
+    # brain in line with the echoes before it
     brain_mask = _finish_brain_mask(brain_mask_base)
-
-    # for each of these matrices tes are on rows, voxels are columns
-    # get design matrix
-    x_mat = tes[:, np.newaxis]
-
-    # get magnitude weight matrix
-    w_mat = mag_data[brain_mask, :].T
-
-    # loop over each index past 1st echo
-    for i_echo in range(1, tes.shape[0]):
-        # get matrix with the masked unwrapped data (weighted by magnitude)
-        y_mat = unwrapped[brain_mask, :].T
-
-        # Compute offset through linear regression method
-        best_offset = compute_offset(i_echo, w_mat, x_mat, y_mat)
-
-        # apply the offset
-        unwrapped[..., i_echo] += 2 * np.pi * best_offset
+    turns = echo_turns(unwrapped, mag_data, tes, brain_mask)
+    for i_echo in np.flatnonzero(turns):
+        unwrapped[..., i_echo] += 2 * np.pi * turns[i_echo]
 
     # set anything outside of mask_data to 0
     unwrapped[~mask_data] = 0
 
-    # return the unwrapped data
-    return unwrapped, final_mask
+    return unwrapped, final_mask, _finish_brain_mask(brain_mask_base, -1)
+
+
+def _stack_echoes(echoes: Sequence[npt.NDArray[Any]]) -> npt.NDArray[Any]:
+    """Join the echoes of a frame along a new last axis, in Fortran order.
+
+    Each echo is then contiguous, as the compiled kernels need it.
+    """
+    shape = (*echoes[0].shape, len(echoes))
+    stacked = np.empty(shape, dtype=np.result_type(*echoes), order="F")
+    for i, echo in enumerate(echoes):
+        stacked[..., i] = echo
+    return stacked
+
+
+def _read_echoes(images: list[nib.Nifti1Image], frame: int) -> npt.NDArray[Any]:
+    """Read a frame of every echo, shape ``(x, y, z, echo)``, in Fortran order."""
+    return _stack_echoes([_read_slice(img.dataobj, (..., frame)) for img in images])
 
 
 def _regression_precision(
@@ -251,7 +272,7 @@ def check_temporal_consistency_corr(
     frame_idx: int,
     mask: npt.NDArray[Any],
     threshold: float = 0.98,
-    echo_1_sum: npt.NDArray[np.floating[Any]] | None = None,
+    group: tuple[npt.NDArray[np.float32], int] | None = None,
 ) -> npt.NDArray[np.float32]:
     """Make one frame's unwrapping solution temporally consistent.
 
@@ -274,8 +295,8 @@ def check_temporal_consistency_corr(
         Unwrapped first-echo phase in radians for all frames, before any
         correction, shape ``(x, y, z, frame)``. Used as the reference for the
         correlation and the voxelwise average; not modified. Pass it
-        Fortran-ordered (as :func:`numpy.asfortranarray` makes it) when
-        calling this for many frames: any other layout is copied on every call.
+        Fortran-ordered (as :func:`numpy.asfortranarray` makes it): any other
+        layout is copied.
     tes : Sequence[float] or numpy.ndarray
         Echo times in milliseconds, one per echo.
     mag : list[nibabel.Nifti1Image]
@@ -290,13 +311,12 @@ def check_temporal_consistency_corr(
         than 0 are corrected.
     threshold : float, default 0.98
         Minimum correlation with frame ``t`` for a frame to contribute to the
-        voxelwise average.
-    echo_1_sum : numpy.ndarray or None, default None
-        ``warpkit._core.sum_frames(unwrapped_echo_1)``, shape ``(x, y, z)``.
-        Optional: when every frame correlates with frame ``t``, the voxelwise
-        average is taken from it instead of adding up every frame again,
-        with the same result. Compute it once when calling this for many
-        frames.
+        voxelwise average. Not used with ``group``.
+    group : tuple[numpy.ndarray, int] or None, default None
+        Sum of ``unwrapped_echo_1`` over the frames that correlate with frame
+        ``t``, shape ``(x, y, z)``, and their number, if they are known already.
+        For many frames, get them from :class:`warpkit._frame_groups.FrameGroups`,
+        which is much faster than finding them for one frame at a time.
 
     Returns
     -------
@@ -305,28 +325,26 @@ def check_temporal_consistency_corr(
     """
     logger.debug("Checking the temporal consistency of frame %d", t)
 
-    # generate brain mask (with 1 voxel erosion)
-    echo_idx = np.argmin(tes)
-    mag_shortest = _zero_non_finite(
-        _read_slice(mag[echo_idx].dataobj, (..., frame_idx))
-    )
-    brain_mask = create_brain_mask(mag_shortest, -1)
+    if group is None:
+        # brain mask, eroded by one voxel
+        shortest = mag[int(np.argmin(tes))]
+        mag_shortest = _zero_non_finite(_read_slice(shortest.dataobj, (..., frame_idx)))
+        brain_mask = create_brain_mask(mag_shortest, -1)
+        members = correlated_frames(
+            unwrapped_echo_1, t, brain_mask[..., np.newaxis], threshold=threshold
+        )
+        group_sum = sum_frame_groups(unwrapped_echo_1, members)[..., 0]
+        group = group_sum, int(np.count_nonzero(members))
 
     # weights for the regression through the earlier echoes
-    weights = _zero_non_finite(
-        np.stack([_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1)
-    )
+    weights = _zero_non_finite(_read_echoes(mag, frame_idx))
     tes = np.asarray(tes)
     return temporal_consistency(
         frame,
-        unwrapped_echo_1,
-        t,
-        brain_mask,
+        *group,
         mask > 0,
         weights,
         tes,
-        threshold=threshold,
-        frame_sum=echo_1_sum,
         **_regression_precision(weights, tes, frame),
     )
 
@@ -367,9 +385,7 @@ def compute_field_map(
         Field map in Hz, shape ``(x, y, z)``.
     """
     logger.debug("Computing the field map of frame %d", frame_num)
-    mag_data = _zero_non_finite(
-        np.stack([_read_slice(m.dataobj, (..., frame_num)) for m in mag], axis=-1)
-    ).astype(np.float32)
+    mag_data = _zero_non_finite(_read_echoes(mag, frame_num)).astype(np.float32)
     unwrapped_mat = np.reshape(unwrapped_mat, (*mag_data.shape[:3], num_echos))
     tes = np.asarray(tes_mat).ravel()
     b0 = phase_slopes(
@@ -380,56 +396,6 @@ def compute_field_map(
     )
     b0 *= 1000 / (2 * np.pi)
     return b0
-
-
-def compute_offset(
-    echo_ind: int,
-    w_mat: npt.NDArray[np.floating[Any]],
-    x_mat: npt.NDArray[np.floating[Any]],
-    y_mat: npt.NDArray[np.floating[Any]],
-) -> np.integer[Any]:
-    """Compute the global 2*pi offset of one echo relative to the earlier echoes.
-
-    A weighted, through-origin linear fit of phase against echo time over
-    echoes ``0 .. echo_ind - 1`` predicts the phase of echo ``echo_ind`` in
-    every voxel. The voxelwise difference between prediction and data is
-    rounded to an integer number of 2*pi wraps, and the most common value
-    across voxels is returned.
-
-    Parameters
-    ----------
-    echo_ind : int
-        Index of the echo to compute the offset for. Must be at least 1.
-    w_mat : numpy.ndarray
-        Regression weights (typically magnitude), shape
-        ``(num_echos, n_voxels)``.
-    x_mat : numpy.ndarray
-        Echo times in milliseconds, shape ``(num_echos, 1)``.
-    y_mat : numpy.ndarray
-        Unwrapped phase in radians, shape ``(num_echos, n_voxels)``.
-
-    Returns
-    -------
-    numpy.integer
-        Number of 2*pi wraps to add to echo ``echo_ind`` to bring it in line
-        with the fit through the earlier echoes.
-    """
-    # fit the model to the up to previous echo
-    coefficients, _ = weighted_regression(
-        x_mat[:echo_ind], y_mat[:echo_ind], w_mat[:echo_ind]
-    )
-
-    # compute the predicted phase for the current echo
-    y_pred: npt.NDArray[np.floating[Any]] = x_mat[echo_ind] * coefficients
-
-    # compute the difference between the predicted phase and the unwrapped phase
-    y_diff: npt.NDArray[np.floating[Any]] = y_pred - y_mat[echo_ind]
-
-    # compute closest multiple of 2pi to the difference
-    int_map = np.round(y_diff / (2 * np.pi)).astype(int)
-
-    # compute the most often occurring multiple
-    return mode(int_map, axis=0, keepdims=False).mode
 
 
 def _phase_range(
@@ -483,6 +449,9 @@ class _UnwrappedPhase:
         shape ``(x, y, z, frame)``. Fortran order keeps each frame contiguous.
     masks : numpy.ndarray
         Masks of every frame, int8, shape ``(x, y, z, frame)``.
+    brain_masks : numpy.ndarray
+        :func:`warpkit._frame_groups.pack_mask` of the brain mask of every frame,
+        for the temporal-consistency check, shape ``(bytes, frame)``.
     mag : list[nibabel.Nifti1Image]
         4D magnitude images, in the order of ``echoes``.
     tes : numpy.ndarray
@@ -497,6 +466,7 @@ class _UnwrappedPhase:
 
     echoes: list[npt.NDArray[np.float32]]
     masks: npt.NDArray[np.int8]
+    brain_masks: npt.NDArray[np.uint8]
     mag: list[nib.Nifti1Image]
     tes: npt.NDArray[np.floating[Any]]
     given_order: list[int]
@@ -505,7 +475,56 @@ class _UnwrappedPhase:
 
     def frame(self, t: int) -> npt.NDArray[np.float32]:
         """Return a copy of frame ``t``, shape ``(x, y, z, echo)``."""
-        return np.stack([echo[..., t] for echo in self.echoes], axis=-1)
+        return _stack_echoes([echo[..., t] for echo in self.echoes])
+
+    def for_each_consistent_frame(
+        self,
+        title: str,
+        use: Callable[[int, npt.NDArray[np.float32]], None],
+        echo_1: npt.NDArray[np.float32],
+    ) -> None:
+        """Run the temporal-consistency check on every frame, in parallel.
+
+        Parameters
+        ----------
+        title : str
+            What the progress messages call this stage.
+        use : Callable
+            Called as ``use(t, frame)`` with each corrected frame, on the thread
+            that corrected it. It may overwrite frame ``t`` of ``echoes``.
+        echo_1 : numpy.ndarray
+            First echo of every frame as it was unwrapped, shape
+            ``(x, y, z, frame)``. Must not be changed by ``use``.
+        """
+        with Stage(title, len(self.frames)) as stage:
+            groups = FrameGroups(echo_1, self.brain_masks)
+            batches = groups.batches()
+
+            def check(batch: range) -> None:
+                for t, group in groups.sums(batch):
+                    corrected = check_temporal_consistency_corr(
+                        self.frame(t),
+                        echo_1,
+                        self.tes,
+                        self.mag,
+                        t,
+                        self.frames[t],
+                        self.masks[..., t],
+                        group=group,
+                    )
+                    use(t, corrected)
+
+            def count(i: int, _result: None) -> None:
+                for _ in batches[i]:
+                    stage.step()
+
+            run_executor(
+                thread_count(),
+                check,
+                ((batch,) for batch in batches),
+                post_fn=count,
+                n_items=len(batches),
+            )
 
 
 def _unwrap_frames(
@@ -604,6 +623,8 @@ def _unwrap_frames(
     shape = (*grid.shape[:3], len(frames))
     echoes = [np.zeros(shape, dtype=np.float32, order="F") for _ in tes]
     new_masks = np.zeros(shape, dtype=np.int8, order="F")
+    n_bytes = (int(np.prod(shape[:3])) + 7) // 8
+    brain_masks = np.zeros((n_bytes, len(frames)), dtype=np.uint8, order="F")
 
     # with no mask, every voxel is unwrapped (automasking ignores the mask)
     if not mask:
@@ -641,16 +662,12 @@ def _unwrap_frames(
 
         for idx, frame_idx in enumerate(frames):
             # get the phase and magnitude data from each echo
-            raw_phase = np.stack(
-                [_read_slice(p.dataobj, (..., frame_idx)) for p in phase], axis=-1
-            )
+            raw_phase = _read_echoes(phase, frame_idx)
             if phase_range is not None:
                 raw_phase = rescale_phase(
                     raw_phase, min=phase_range[0], max=phase_range[1]
                 )
-            raw_mag = np.stack(
-                [_read_slice(m.dataobj, (..., frame_idx)) for m in mag], axis=-1
-            )
+            raw_mag = _read_echoes(mag, frame_idx)
             # after rescaling, so that 0 is a phase of 0
             finite_phase = _zero_non_finite(raw_phase)
             finite_mag = _zero_non_finite(raw_mag)
@@ -671,9 +688,13 @@ def _unwrap_frames(
             )
 
     def save_unwrapped_and_mask(
-        idx: int, result: tuple[npt.NDArray[np.float32], npt.NDArray[np.int8]]
+        idx: int,
+        result: tuple[
+            npt.NDArray[np.float32], npt.NDArray[np.int8], npt.NDArray[np.bool_]
+        ],
     ) -> None:
-        unwrapped, new_masks[..., idx] = result
+        unwrapped, new_masks[..., idx], brain_mask = result
+        brain_masks[:, idx] = pack_mask(brain_mask)
         for i, echo in enumerate(echoes):
             echo[..., idx] = unwrapped[..., i]
         stage.step()
@@ -684,7 +705,7 @@ def _unwrap_frames(
     with Stage("Unwrapping phase", len(frames)) as stage:
         run_executor(
             ncpus=thread_count(),
-            fn=unwrap_phase,
+            fn=_unwrap_frame,
             iterator=phase_iterator(
                 phase, mag, tes, mask, frames, automask, automask_dilation
             ),
@@ -701,7 +722,14 @@ def _unwrap_frames(
 
     debug_writer.save("masks", new_masks)
     return _UnwrappedPhase(
-        echoes, new_masks, mag, tes, np.argsort(echo_order).tolist(), frames, grid
+        echoes,
+        new_masks,
+        brain_masks,
+        mag,
+        tes,
+        np.argsort(echo_order).tolist(),
+        frames,
+        grid,
     )
 
 
@@ -808,32 +836,12 @@ def unwrap_phases(
         # Make a copy of the first echo data, as frames are corrected in place
         # while others still read it.
         echo_1 = unwrapped.echoes[0].copy(order="F")
-        # When a frame correlates with every frame (the usual case in a
-        # quiescent run), its average is this sum over all frames: add it up
-        # once rather than once per frame.
-        echo_1_sum = sum_frames(echo_1)
 
-        def check_frame(t: int, frame_idx: int) -> None:
-            corrected = check_temporal_consistency_corr(
-                unwrapped.frame(t),
-                echo_1,
-                unwrapped.tes,
-                unwrapped.mag,
-                t,
-                frame_idx,
-                unwrapped.masks[..., t],
-                echo_1_sum=echo_1_sum,
-            )
+        def store(t: int, frame: npt.NDArray[np.float32]) -> None:
             for i, echo in enumerate(unwrapped.echoes):
-                echo[..., t] = corrected[..., i]
+                echo[..., t] = frame[..., i]
 
-        with Stage("Checking consistency", len(unwrapped.frames)) as stage:
-            run_executor(
-                ncpus=thread_count(),
-                fn=check_frame,
-                iterator=enumerate(unwrapped.frames),
-                post_fn=lambda _idx, _result: stage.step(),
-            )
+        unwrapped.for_each_consistent_frame("Checking consistency", store, echo_1)
 
     # one 4D image per echo, in the caller's order
     grid = unwrapped.grid
@@ -972,7 +980,7 @@ def _fit_unwrapped(
     tes_mat = tes[:, np.newaxis]
 
     def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
-        frame = np.stack([echo[..., t] for echo in echoes], axis=-1)
+        frame = _stack_echoes([echo[..., t] for echo in echoes])
         mag_frame = t if mag_frames is None else mag_frames[t]
         return compute_field_map(frame, mag, len(tes), tes_mat, mag_frame)
 
@@ -1076,28 +1084,23 @@ def _correct_and_fit(
         Unfiltered field maps in Hz, float32, shape ``(x, y, z, frame)``.
     """
     echo_1, field_maps = unwrapped.echoes[0], unwrapped.echoes[-1]
-    echo_1_sum = sum_frames(echo_1) if temporal else None
     # fit the echoes in the caller's order, which the last bits depend on
     order = unwrapped.given_order
     mag = [unwrapped.mag[i] for i in order]
     tes_mat = unwrapped.tes[order].astype(np.float32)[:, np.newaxis]
 
-    def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
-        frame, frame_idx = unwrapped.frame(t), unwrapped.frames[t]
-        if temporal:
-            frame = check_temporal_consistency_corr(
-                frame,
-                echo_1,
-                unwrapped.tes,
-                unwrapped.mag,
-                t,
-                frame_idx,
-                unwrapped.masks[..., t],
-                echo_1_sum=echo_1_sum,
-            )
-        return compute_field_map(frame[..., order], mag, len(order), tes_mat, frame_idx)
+    def fit(t: int, frame: npt.NDArray[np.float32]) -> npt.NDArray[np.floating[Any]]:
+        if order != sorted(order):
+            frame = _stack_echoes([frame[..., i] for i in order])
+        return compute_field_map(frame, mag, len(order), tes_mat, unwrapped.frames[t])
 
-    _fill_field_maps(field_maps, fit_frame)
+    def store(t: int, frame: npt.NDArray[np.float32]) -> None:
+        field_maps[..., t] = fit(t, frame)
+
+    if temporal:
+        unwrapped.for_each_consistent_frame("Computing field maps", store, echo_1)
+    else:
+        _fill_field_maps(field_maps, lambda t: fit(t, unwrapped.frame(t)))
     unwrapped.echoes.clear()
     return field_maps
 
