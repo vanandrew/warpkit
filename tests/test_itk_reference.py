@@ -26,6 +26,14 @@ from warpkit.concurrency import cpu_limit
 
 REFERENCE = Path(__file__).parent / "data" / "itk_reference" / "reference.npz"
 GEOMETRIES = ("ras", "lps", "perm", "oblique")
+# Steps after which the ITK filter stopped, for the map along each axis and the
+# field. It accepts larger errors than warpkit, which would take more steps.
+ITK_STEPS = {
+    "ras": ((11, 12, 10), 10),
+    "lps": ((16, 11, 9), 9),
+    "perm": ((10, 10, 8), 10),
+    "oblique": ((8, 12, 9), 8),
+}
 
 
 @pytest.fixture(scope="module")
@@ -48,7 +56,10 @@ def assert_close(actual, expected):
 @pytest.mark.parametrize("axis", [0, 1, 2])
 def test_invert_displacement_map_matches_itk(ref, name, axis):
     inverted = wk.invert_displacement_map(
-        ref[f"{name}/map"], *geometry(ref, name), axis=axis
+        ref[f"{name}/map"],
+        *geometry(ref, name),
+        axis=axis,
+        iterations=ITK_STEPS[name][0][axis],
     )
     assert_close(inverted, ref[f"{name}/inv_map_axis{axis}"])
 
@@ -57,7 +68,9 @@ def test_invert_displacement_map_matches_itk(ref, name, axis):
 def test_invert_displacement_field_matches_itk(ref, name):
     field = ref[f"{name}/field"]
     assert_close(
-        wk.invert_displacement_field(field, *geometry(ref, name)),
+        wk.invert_displacement_field(
+            field, *geometry(ref, name), iterations=ITK_STEPS[name][1]
+        ),
         ref[f"{name}/inv_field"],
     )
     assert_close(

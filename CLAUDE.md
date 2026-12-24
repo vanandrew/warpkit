@@ -19,7 +19,8 @@ The ROMEO and warp modules are step-for-step ports of the earlier C++
 implementation (`include/` before the Rust switch). Built without FMA contraction
 (`-ffp-contract=off`), that C++ build and the Rust build give bit-identical
 outputs for the warp kernels, apart from Lanczos resampling and the inversion of
-displacement maps, which agree with it to rounding. ROMEO differs from it, and from ROMEO.jl, only in
+displacement maps, which agree with it to rounding after the same number of
+steps. ROMEO differs from it, and from ROMEO.jl, only in
 the ways `src/romeo/README.md` lists; add to that list if you change its
 results. Rust never fuses multiply-adds by itself, so keep arithmetic in the
 order it is written: do not reach for `mul_add` or reassociate sums in the
@@ -169,7 +170,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   point is inside the grid or if the iteration goes on (`CLOSE_CALL`),
   `invert_along_axis` gives up and the map is inverted as a field. A field that
   folds over itself has no inverse: there the iteration magnifies rounding
-  errors, so compare inversions on smooth fields. `resample` returns undisplaced voxels as they
+  errors, so compare inversions on smooth fields. An inversion stops once the
+  largest residual is 0.01 voxel (`Convergence`), which is stricter than ITK; its
+  steps are ITK's. The mean residual must not stop it: it is tiny in a volume that
+  is mostly background. `resample` returns undisplaced voxels as they
   are when input and output share a grid.
   `tests/test_itk_reference.py` checks them against outputs
   recorded from the ITK build (`tests/data/itk_reference/`, made by
