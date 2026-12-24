@@ -224,7 +224,10 @@ fn fmt_g(x: f64) -> String {
 const CLOSE_CALL: f64 = 1e-9;
 
 /// When an inversion stops: after `iterations` steps, or once the largest
-/// voxel-scaled residual is <= 0.1 or the mean is <= 0.001.
+/// voxel-scaled residual is <= 0.01.
+///
+/// The mean residual does not count: most of a volume is background without any,
+/// so the mean can be tiny while voxels in the head are far off.
 struct Convergence {
     iterations: i64,
     verbose: bool,
@@ -235,8 +238,7 @@ struct Convergence {
 }
 
 impl Convergence {
-    const MAX_ERROR_TOLERANCE: f64 = 0.1;
-    const MEAN_ERROR_TOLERANCE: f64 = 0.001;
+    const MAX_ERROR_TOLERANCE: f64 = 0.01;
 
     fn new(iterations: i64, verbose: bool) -> Self {
         if verbose {
@@ -244,10 +246,6 @@ impl Convergence {
             println!(
                 "Max error tolerance threshold: {}",
                 fmt_g(Self::MAX_ERROR_TOLERANCE)
-            );
-            println!(
-                "Mean error tolerance threshold: {}",
-                fmt_g(Self::MEAN_ERROR_TOLERANCE)
             );
         }
         Convergence {
@@ -263,7 +261,7 @@ impl Convergence {
     fn begin_step(&mut self) -> bool {
         let continuing = self.iteration < self.iterations
             && self.max_error > Self::MAX_ERROR_TOLERANCE
-            && self.mean_error > Self::MEAN_ERROR_TOLERANCE;
+            && !self.mean_error.is_nan();
         if continuing {
             if self.verbose {
                 println!(
@@ -278,11 +276,10 @@ impl Convergence {
         continuing
     }
 
-    /// Whether an error is so close to its tolerance that rounding decides if the
+    /// Whether the error is so close to its tolerance that rounding decides if the
     /// inversion goes on.
     fn is_close_call(&self) -> bool {
         (self.max_error - Self::MAX_ERROR_TOLERANCE).abs() < CLOSE_CALL
-            || (self.mean_error - Self::MEAN_ERROR_TOLERANCE).abs() < CLOSE_CALL
     }
 
     /// Record the residual of the current estimate, given as the sum and the

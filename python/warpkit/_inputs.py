@@ -18,7 +18,9 @@ import numpy.typing as npt
 
 from ._dataobj import (
     _gzipped_source,
+    _naming_damaged_gzip,
     _read_from,
+    _require_grid,
     _require_real,
     _Sliceable,
     _zero_non_finite,
@@ -29,10 +31,11 @@ logger = logging.getLogger(__name__)
 
 
 def _check_images(imgs: Sequence[nib.Nifti1Image]) -> None:
-    """Raise a :class:`ValueError` if an image has no affine or is not of real numbers."""
+    """Raise a :class:`ValueError` if an image has no valid grid or real numbers."""
     _require_real(*imgs)
     if any(img.affine is None for img in imgs):
         raise ValueError("All input images must have a non-None affine.")
+    _require_grid(*imgs)
 
 
 def _same_affine(a: nib.Nifti1Image, b: nib.Nifti1Image) -> bool:
@@ -218,7 +221,11 @@ def _decompressed_inputs(
         def decompress(i: int) -> nib.Nifti1Image:
             source, proxy = gzipped[i]
             path = Path(tmp) / f"{i}.nii"
-            with gzip.open(source, "rb") as src, open(path, "wb") as dst:
+            with (
+                _naming_damaged_gzip(source),
+                gzip.open(source, "rb") as src,
+                open(path, "wb") as dst,
+            ):
                 shutil.copyfileobj(src, dst, 1 << 22)
             new_proxy = _read_from(str(path), proxy)
             return nib.Nifti1Image(new_proxy, imgs[i].affine, imgs[i].header)

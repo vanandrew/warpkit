@@ -21,7 +21,7 @@ from warpkit._progress import count_of
 from warpkit.transforms import AFFINE_FORMATS, read_affines, write_affines
 
 from . import epilog
-from ._cli import add_verbose_arg, add_version_arg, start_logging
+from ._cli import add_verbose_arg, add_version_arg, start_logging, usage_errors
 from ._metadata import ensure_image
 from ._warp_io import check_choice
 
@@ -223,7 +223,7 @@ def main() -> None:
 
     args = parser.parse_args()
     start_logging(args)
-    try:
+    with usage_errors(parser):
         convert_affine(
             input=args.input,
             output=args.output,
@@ -233,5 +233,3 @@ def main() -> None:
             reference=args.reference,
             invert=args.invert,
         )
-    except ValueError as error:
-        parser.error(str(error))

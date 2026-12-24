@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import argparse
 import logging
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+
+from nibabel.filebasedimages import ImageFileError
 
 from warpkit import __version__
 from warpkit.debug import DEBUG_IMAGES, DebugOptions
@@ -86,6 +90,68 @@ def start_logging(args: argparse.Namespace) -> None:
     """
     setup_logging(verbose=args.verbose)
     logger.debug("arguments: %s", vars(args))
+
+
+@contextmanager
+def usage_errors(
+    parser: argparse.ArgumentParser, reword: Callable[[str], str] = str
+) -> Iterator[None]:
+    """Report errors about the arguments or input files as usage errors.
+
+    Covers every ``ValueError``, and files that are missing, damaged, may not be
+    read or are not images. Other exceptions pass through.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser that prints the error and exits with status 2.
+    reword : Callable[[str], str], optional
+        Words the message of a ``ValueError`` for the command line. Messages about
+        files are left as they are.
+    """
+    try:
+        yield
+    except ValueError as error:
+        parser.error(reword(str(error)))
+    except ImageFileError as error:
+        parser.error(str(error))
+    except OSError as error:
+        # Errors about a damaged file have no number. Of those that have one, some
+        # are not about the paths given, such as a full disk.
+        about_paths = (
+            FileNotFoundError,
+            FileExistsError,
+            IsADirectoryError,
+            NotADirectoryError,
+            PermissionError,
+        )
+        if error.errno is not None and not isinstance(error, about_paths):
+            raise
+        parser.error(str(error))
+
+
+def replace_names(message: str, names: Mapping[str, str]) -> str:
+    """Replace names in an error message, but not inside file names and paths.
+
+    Parameters
+    ----------
+    message : str
+        Error message of a Python entry point.
+    names : Mapping[str, str]
+        What to replace, and by what: ``svd_filt`` is replaced in
+        ``svd_filt must be at least 1``, but not in ``svd_filt.json``.
+
+    Returns
+    -------
+    str
+        The message with the names replaced.
+    """
+    words = "|".join(re.escape(name) for name in names)
+    return re.sub(
+        rf"(?<![\w./\\-])({words})(?![\w/\\-]|\.\w)",
+        lambda match: names[match[1]],
+        message,
+    )
 
 
 def add_phase_in_radians_arg(parser: argparse.ArgumentParser) -> None:
@@ -256,15 +322,15 @@ def name_flags(message: str) -> str:
     str
         The message, worded for the command line.
     """
-    for name in (
+    names = (
         "border_filt",
         "border_fwhm",
         "svd_filt",
         "automask_dilation",
         "temporal_threshold",
         "phase_in_radians",
-    ):
-        message = message.replace(name, "--" + name.replace("_", "-"))
+    )
+    message = replace_names(message, {n: "--" + n.replace("_", "-") for n in names})
     return f"--{message}" if message.startswith("mask ") else message
 
 

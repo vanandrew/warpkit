@@ -16,15 +16,19 @@ import re
 import shlex
 import subprocess
 import sys
+from argparse import ArgumentParser
+from errno import ENOSPC
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit.scripts._cli import name_flags, usage_errors
 from warpkit.scripts.apply_warp import main as apply_warp_main
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.compute_jacobian import main as compute_jacobian_main
+from warpkit.scripts.convert_affine import main as convert_affine_main
 from warpkit.scripts.convert_fieldmap import main as convert_fieldmap_main
 from warpkit.scripts.convert_warp import main as convert_warp_main
 from warpkit.scripts.medic import main as medic_main
@@ -972,7 +976,7 @@ def test_apply_warp_3d_input_with_series_transform_errors(argv, capsys, tmp_path
         apply_warp_main()
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "input is 3D" in err
+    assert "transform has 5 frame(s) but input has 1" in err
 
 
 def test_apply_warp_frame_count_mismatch_errors(argv, capsys, tmp_path):
@@ -1668,7 +1672,7 @@ def test_convert_fieldmap_rejects_same_from_to(argv, capsys, tmp_path):
         convert_fieldmap_main()
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "are the same" in err
+    assert "are the same; use wk-convert-warp" in err
 
 
 def test_convert_fieldmap_map_to_fieldmap_roundtrip(argv, tmp_path):
@@ -2967,13 +2971,16 @@ def test_readme_has_an_example_of_each_command():
 
 
 @pytest.mark.parametrize("command", _README_COMMANDS, ids=lambda c: c[0])
-def test_readme_command_has_valid_arguments(argv, monkeypatch, tmp_path, command):
+def test_readme_command_has_valid_arguments(
+    argv, capsys, monkeypatch, tmp_path, command
+):
     """Each example gets past argument parsing, to opening files that are not
-    there. A missing or unknown option would raise SystemExit instead."""
+    there. A missing or unknown option would give another error."""
     monkeypatch.chdir(tmp_path)
     argv(command)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(SystemExit):
         _MAINS[command[0]]()
+    assert "error: No such file" in capsys.readouterr().err.replace("[Errno 2] ", "")
 
 
 # ---------------------------------------------------------------------------
@@ -3055,3 +3062,249 @@ def test_apply_warp_starts_without_scipy_ndimage_and_io():
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     )
     assert result.stdout.strip() == "[]"
+
+
+# ---------------------------------------------------------------------------
+# input files that cannot be read
+# ---------------------------------------------------------------------------
+
+_ACQUISITION = "--TEs 10 20 --total-readout-time 0.05 --phase-encoding-direction j"
+
+
+@pytest.mark.parametrize("bad", ["svd_filt.nii", "junk.nii", "cut.nii", "cut.nii.gz"])
+@pytest.mark.parametrize(
+    "main, arguments",
+    [
+        (medic_main, f"--phase BAD ok.nii --magnitude ok.nii ok.nii {_ACQUISITION}"),
+        (unwrap_phase_main, "--phase BAD ok.nii --magnitude ok.nii ok.nii --TEs 10 20"),
+        (
+            compute_fieldmap_main,
+            "--unwrapped BAD ok.nii --magnitude ok.nii ok.nii --masks ok.nii "
+            + _ACQUISITION,
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform BAD --transform-type map "
+            "--phase-encoding-axis j",
+        ),
+        (compute_jacobian_main, "--input BAD --from map --axis j"),
+        (convert_warp_main, "--input BAD --from map --to field --axis j"),
+        (
+            convert_fieldmap_main,
+            "--input BAD --from map --to fieldmap --total-readout-time 0.05 "
+            "--phase-encoding-direction j",
+        ),
+        (
+            convert_affine_main,
+            "--input ok.mat --from-format fsl --to-format ants --source BAD "
+            "--reference ok.nii",
+        ),
+    ],
+)
+def test_unreadable_input_is_a_usage_error(
+    main, arguments, bad, argv, capsys, tmp_path, monkeypatch
+):
+    """A missing or damaged file is reported without a traceback."""
+    if main is convert_affine_main and bad.startswith("cut"):
+        pytest.skip("only the header is read")
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("junk.nii").write_text("not an image")
+    noise = np.random.default_rng(0).random((4, 4, 4), dtype=np.float32)
+    for name in ("cut.nii", "cut.nii.gz"):
+        nib.Nifti1Image(noise, np.eye(4)).to_filename(name)
+        Path(name).write_bytes(Path(name).read_bytes()[:-100])
+    np.savetxt("ok.mat", np.eye(4))
+    if main in (medic_main, unwrap_phase_main, compute_fieldmap_main):
+        output = "--out-prefix out"
+    else:
+        output = f"--output out.{'txt' if main is convert_affine_main else 'nii'}"
+    argv(["wk", *arguments.replace("BAD", bad).split(), *output.split()])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    # nibabel names a cut file only if it is not compressed
+    assert ("damaged" if bad == "cut.nii.gz" else bad) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("size", [0.0, np.nan])
+@pytest.mark.parametrize(
+    ("main", "arguments"),
+    [
+        (
+            medic_main,
+            "--phase bad.nii bad.nii --magnitude bad.nii bad.nii --TEs 14 38 "
+            "--total-readout-time 0.05 --phase-encoding-direction j --out-prefix out",
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform bad.nii --transform-type map "
+            "--phase-encoding-axis j --output out.nii",
+        ),
+        (
+            apply_warp_main,
+            "--input ok.nii --transform ok.nii --transform-type map "
+            "--phase-encoding-axis j --reference bad.nii --output out.nii",
+        ),
+        (
+            convert_warp_main,
+            "--input bad.nii --from map --to field --axis j --output out.nii",
+        ),
+    ],
+)
+def test_invalid_affine_is_a_usage_error(
+    main, arguments, size, argv, capsys, tmp_path, monkeypatch
+):
+    """An affine that puts all voxels of a row in one place is refused at the start."""
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    img = nib.Nifti1Image(np.zeros((4, 4, 4), np.float32), np.eye(4))
+    img.to_filename("bad.nii")
+    raw = bytearray(Path("bad.nii").read_bytes())
+    # srow_x, the first row of the affine
+    raw[280:284] = np.float32(size).tobytes()
+    Path("bad.nii").write_bytes(raw)
+    argv(["wk", *arguments.split()])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2
+    assert "bad.nii has an affine that cannot be used" in capsys.readouterr().err
+    assert not list(tmp_path.glob("out*"))
+
+
+def test_flat_reference_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    _write_nifti("flat.nii", (4, 4))
+    argv(
+        [
+            "wk-apply-warp",
+            "--input",
+            "ok.nii",
+            "--transform",
+            "ok.nii",
+            "--transform-type",
+            "map",
+            "--phase-encoding-axis",
+            "j",
+            "--reference",
+            "flat.nii",
+            "--output",
+            "out.nii",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        apply_warp_main()
+    assert exc.value.code == 2
+    assert "flat.nii must have 3 dimensions or more" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("folder", ["file", "file/sub"])
+def test_debug_folder_that_is_a_file_is_a_usage_error(
+    folder, argv, capsys, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("file").touch()
+    argv(
+        "wk-medic --phase ok.nii ok.nii --magnitude ok.nii ok.nii --TEs 14 38 "
+        "--total-readout-time 0.05 --phase-encoding-direction j --out-prefix out "
+        f"--debug-dir {folder}".split()
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert folder in capsys.readouterr().err
+
+
+def test_full_disk_is_not_a_usage_error():
+    with (
+        pytest.raises(OSError, match="No space left"),
+        usage_errors(ArgumentParser()),
+    ):
+        raise OSError(ENOSPC, "No space left on device")
+
+
+@pytest.mark.parametrize(
+    "path", ["svd_filt.json", "/data/svd_filt/a.json", "svd_filt/a.json", "my_svd_filt"]
+)
+def test_file_names_are_not_reworded_as_options(path):
+    message = f"svd_filt, not svd_filt=2: {path} is not valid ({path})."
+    assert name_flags(message) == (
+        f"--svd-filt, not --svd-filt=2: {path} is not valid ({path})."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "content"),
+    [("svd_filt.json", "{"), ("svd_filt.json", "[]"), ("ok.nii/a.json", None)],
+)
+def test_unusable_sidecar_is_named_as_it_is(
+    sidecar, content, argv, capsys, tmp_path, monkeypatch
+):
+    """Also if it is named like an option, or if its folder is a file."""
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    if content is not None:
+        Path(sidecar).write_text(content)
+    argv(
+        "wk-medic --phase ok.nii ok.nii --magnitude ok.nii ok.nii --out-prefix out "
+        f"--metadata {sidecar} {sidecar}".split()
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert sidecar in capsys.readouterr().err
+
+
+def test_missing_sidecar_is_a_usage_error(argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    argv(
+        [
+            "wk-medic",
+            "--phase",
+            "ok.nii",
+            "ok.nii",
+            "--magnitude",
+            "ok.nii",
+            "ok.nii",
+            "--metadata",
+            "a.json",
+            "b.json",
+            "--out-prefix",
+            "out",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    assert "a.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["{nope", "[1, 2]"])
+def test_unusable_sidecar_is_named(text, argv, capsys, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _write_nifti("ok.nii", (4, 4, 4))
+    Path("a.json").write_text(text)
+    argv(
+        [
+            "wk-medic",
+            "--phase",
+            "ok.nii",
+            "ok.nii",
+            "--magnitude",
+            "ok.nii",
+            "ok.nii",
+            "--metadata",
+            "a.json",
+            "a.json",
+            "--out-prefix",
+            "out",
+        ]
+    )
+    with pytest.raises(SystemExit) as exc:
+        medic_main()
+    assert exc.value.code == 2
+    err = " ".join(capsys.readouterr().err.split())
+    assert "metadata sidecar is not" in err and "(a.json)" in err

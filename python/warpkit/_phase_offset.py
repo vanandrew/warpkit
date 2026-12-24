@@ -233,7 +233,7 @@ def _weighted_median(
     # boundary (a Huber M-estimator cut the worst-case margin from 1.5 Hz to
     # 0.05 Hz). Not an argmax/mode either: field distributions are often
     # bimodal and a near-tie flips frame to frame, whereas a median moves
-    # smoothly (a half-sample mode was tried and reverted for that reason).
+    # smoothly.
     order = np.argsort(values)
     values, weights = values[order], weights[order]
     cumulative = np.cumsum(weights)
@@ -464,8 +464,8 @@ def _mcpc_3d_s(
     # the phase and magnitude of mag0 * mag1 * exp(1j * (phase1 - phase0)),
     # without complex numbers: numpy's complex exp and angle come from the
     # platform's maths library, so their last bits (and MEDIC's output with
-    # them) differed between platforms. Where mag0 * mag1 is 0 the angle of
-    # the complex product was 0 or pi; the phase difference is kept instead
+    # them) would differ between platforms. Where mag0 * mag1 is 0, the angle of
+    # the complex product would be 0 or pi; the phase difference is kept instead
     mag_diff = mag0 * mag1
     phase_diff = wrap_phase(phase1 - phase0)
     unwrapped_diff = romeo_unwrap3d(

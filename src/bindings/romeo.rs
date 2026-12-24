@@ -208,8 +208,8 @@ pub fn romeo_voxelquality<'py>(
 /// weights : str
 ///     Edge-weight preset. Only ``"romeo"`` is supported.
 /// mag : array_like of float32, shape (nx, ny, nz)
-///     Magnitude image, used to weight edges. Pass an empty array to unwrap
-///     from phase alone.
+///     Magnitude image, used to weight edges. Pass ``None`` or an empty array
+///     to unwrap from phase alone.
 /// mask : array_like of bool, shape (nx, ny, nz)
 ///     Voxels to unwrap. Voxels outside the mask are not unwrapped. Pass an empty
 ///     array to unwrap every voxel.
@@ -221,7 +221,8 @@ pub fn romeo_voxelquality<'py>(
 /// maxseeds : int, default 1
 ///     Maximum number of seed voxels (capped at 255). Extra seeds are placed
 ///     when the region growth reaches low-quality edges, which helps with
-///     regions that are poorly connected to the rest of the volume.
+///     regions that are poorly connected to the rest of the volume. The regions
+///     grown from different seeds can end up whole turns apart.
 /// merge_regions : bool, default False
 ///     Not supported; must be False.
 /// correct_regions : bool, default False

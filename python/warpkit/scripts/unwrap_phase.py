@@ -32,6 +32,7 @@ from ._cli import (
     debug_from_args,
     name_flags,
     start_logging,
+    usage_errors,
 )
 from ._metadata import (
     ensure_image,
@@ -281,7 +282,7 @@ def main() -> None:
     args = parser.parse_args()
     start_logging(args)
 
-    try:
+    with usage_errors(parser, name_flags):
         unwrap_phase(
             phase=args.phase,
             magnitude=args.magnitude,
@@ -297,5 +298,3 @@ def main() -> None:
             temporal_threshold=args.temporal_threshold,
             compress=args.compress,
         )
-    except ValueError as e:
-        parser.error(name_flags(str(e)))

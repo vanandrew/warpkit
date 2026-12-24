@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import gzip
 import os
-from collections.abc import Iterable
+import zlib
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from types import EllipsisType, SimpleNamespace
@@ -75,8 +77,36 @@ def _read_slice(
     -------
     numpy.ndarray
         The values, scaled as the header says, in the image's own dtype.
+
+    Raises
+    ------
+    ValueError
+        If the file is cut short.
     """
-    return dataobj[index]
+    try:
+        return dataobj[index]
+    except (ValueError, OSError) as error:
+        # For a file that is cut short, nibabel raises a ValueError that does not
+        # name it, or an OSError. Those of the operating system have a number.
+        path = _source_file(dataobj)
+        if path is None or getattr(error, "errno", None) is not None:
+            raise
+        raise ValueError(f"cannot read {path}: {error}") from error
+
+
+@contextmanager
+def _naming_damaged_gzip(path: os.PathLike[str] | str) -> Iterator[None]:
+    """Name the gzipped file ``path`` in the error if it is cut short or damaged.
+
+    Raises
+    ------
+    gzip.BadGzipFile
+        In place of the errors of ``gzip`` and ``zlib``, which do not name it.
+    """
+    try:
+        yield
+    except (EOFError, gzip.BadGzipFile, zlib.error) as error:
+        raise gzip.BadGzipFile(f"{path} is damaged or cut short ({error})") from error
 
 
 def _require_real(*images: nib.Nifti1Image | SimpleNamespace) -> None:
@@ -90,6 +120,25 @@ def _require_real(*images: nib.Nifti1Image | SimpleNamespace) -> None:
             raise ValueError(
                 f"cannot use an image of type {dtype}: its voxels must hold one real "
                 "number each"
+            )
+
+
+def _require_grid(*images: nib.Nifti1Image) -> None:
+    """Raise a :class:`ValueError` unless images are 3D or more with a valid affine.
+
+    An affine is valid if it gives every voxel a place of its own.
+    """
+    for img in images:
+        file = _source_file(img.dataobj)
+        name = "an image" if file is None else str(file)
+        if len(img.shape) < 3:
+            raise ValueError(f"{name} must have 3 dimensions or more; got {img.shape}")
+        if img.affine is None:
+            raise ValueError(f"{name} has no affine")
+        affine = np.asarray(img.affine, dtype=np.float64)
+        if not np.isfinite(affine).all() or np.linalg.matrix_rank(affine[:3, :3]) < 3:
+            raise ValueError(
+                f"{name} has an affine that cannot be used: {affine[:3].tolist()}"
             )
 
 
@@ -177,13 +226,13 @@ class FrameReader:
 
         Raises
         ------
-        EOFError or OSError
+        gzip.BadGzipFile
             If a gzipped file is cut short or damaged. Its checksum is compared
             when the last frame is read.
         """
         if self._source is None:
             return self._frame(self._dataobj, i)
-        with self._lock:
+        with self._lock, _naming_damaged_gzip(self._source[0]):
             if i in self._passed:
                 return self._passed.pop(i)
             if self._file is None:

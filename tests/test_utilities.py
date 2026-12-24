@@ -6,8 +6,13 @@ import nibabel as nib
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.ndimage import binary_fill_holes, generate_binary_structure
+from scipy.ndimage import (
+    binary_fill_holes,
+    generate_binary_structure,
+    map_coordinates,
+)
 
+from warpkit import _core as wk
 from warpkit._masks import _otsu_threshold
 from warpkit._warp_formats import _reorient, _split_affine
 from warpkit.utilities import (
@@ -398,6 +403,29 @@ def test_map_inversion_treats_non_finite_values_as_field_inversion(spacing, axis
             inverse = invert_displacement_map(dmap, *geometry, axis=axis)
             expected = invert_displacement_field(field, *geometry)[..., axis]
             np.testing.assert_array_equal(inverse, expected)
+
+
+@pytest.mark.parametrize("kind", ["map", "field"])
+@pytest.mark.parametrize("peak", [0.05, 0.3, 0.8, 2.0])
+def test_inversion_is_accurate_wherever_there_is_displacement(kind, peak):
+    """A small bump in a large empty volume is inverted to 0.01 voxel.
+
+    The mean error over such a volume is tiny from the start.
+    """
+    shape = (24, 40, 24)
+    grid = np.indices(shape, dtype=np.float64)
+    center = np.array(shape).reshape(3, 1, 1, 1) / 2
+    bump = peak * np.exp(-((grid - center) ** 2).sum(axis=0) / (2 * 3.0**2))
+    geometry = np.zeros(3), np.eye(3), np.ones(3)
+    if kind == "map":
+        inverse = wk.invert_displacement_map(bump, *geometry, axis=1)
+    else:
+        field = np.zeros((*shape, 3))
+        field[..., 1] = bump
+        inverse = wk.invert_displacement_field(field, *geometry)[..., 1]
+    grid[1] += inverse
+    residual = inverse + map_coordinates(bump, grid, order=1)
+    assert np.abs(residual).max() <= 0.01 + 1e-9
 
 
 def test_cpp_inverters_leave_input_unchanged():

@@ -70,8 +70,8 @@ fn output_grid_from(
 ///     of the physical frame defined by `direction`, so for an oblique image it
 ///     is not the same as a voxel axis.
 /// iterations : int, default 50
-///     Maximum number of inversion iterations. Iteration stops earlier as soon
-///     as the mean residual drops below 0.001 or the maximum residual below 0.1.
+///     Maximum number of inversion iterations. Iteration stops earlier once the
+///     largest residual is 0.01 voxel or less.
 /// verbose : bool, default False
 ///     Print the residual error at each iteration.
 ///
@@ -140,8 +140,8 @@ pub fn invert_displacement_map<'py>(
 /// spacing : array_like of float64, shape (3,)
 ///     Voxel size along each voxel axis.
 /// iterations : int, default 50
-///     Maximum number of inversion iterations. Iteration stops earlier as soon
-///     as the mean residual drops below 0.001 or the maximum residual below 0.1.
+///     Maximum number of inversion iterations. Iteration stops earlier once the
+///     largest residual is 0.01 voxel or less.
 /// verbose : bool, default False
 ///     Print the residual error at each iteration.
 ///

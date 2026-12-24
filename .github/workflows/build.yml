@@ -53,16 +53,17 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           enable-cache: true
-      - name: Ruff check
-        run: uvx ruff check
-      - name: Ruff format check
-        run: uvx ruff format --check
       - name: Install dev dependencies
         # Pyright reads the extension's types from _core.pyi, so the
         # extension doesn't need to be built here.
         run: uv sync --group dev --no-install-project
+      # Through pre-commit, so that .pre-commit-config.yaml alone sets the versions.
+      - name: Ruff check
+        run: uv run --no-sync pre-commit run ruff-check --all-files --show-diff-on-failure
+      - name: Ruff format check
+        run: uv run --no-sync pre-commit run ruff-format --all-files --show-diff-on-failure
       - name: Pyright
-        run: uvx pyright
+        run: uv run --no-sync pre-commit run pyright --all-files
       - name: Install Rust
         # 1.85 is the crate's declared rust-version; checking against it keeps
         # that floor honest as dependencies move.
@@ -162,7 +163,7 @@ jobs:
           for bin in "$BUNDLE"wk-*; do
             "$bin" --version
           done
-      - name: Smoke test (wk-unwrap-phase end-to-end)
+      - name: Smoke test (wk-unwrap-phase and wk-medic end-to-end)
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
           mkdir -p smoke-out
@@ -171,6 +172,12 @@ jobs:
             --phase tests/data/test_data/*part-phase_bold.nii.gz \
             --metadata tests/data/test_data/*part-mag_bold.json \
             --out-prefix smoke-out/unwrap
+          "$BUNDLE/wk-medic" \
+            --magnitude tests/data/test_data/*part-mag_bold.nii.gz \
+            --phase tests/data/test_data/*part-phase_bold.nii.gz \
+            --metadata tests/data/test_data/*part-mag_bold.json \
+            --compress \
+            --out-prefix smoke-out/medic
           ls smoke-out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -186,7 +193,9 @@ jobs:
     if: github.event.action != 'closed'
     # While the repository variable MACOS_RUNNER is set, this job goes to the
     # self-hosted runner with that label; without it, to GitHub's. Pull requests
-    # from forks always use GitHub's.
+    # from forks go to GitHub's, but a fork can change this file. What keeps them off
+    # the self-hosted runner is the repository setting that requires approval to run
+    # workflows for all external contributors: look at changes to .github/ first.
     runs-on: ${{ !github.event.pull_request.head.repo.fork && vars.MACOS_RUNNER || 'macos-latest' }}
     env:
       # the same versions as in wheels-build
@@ -248,7 +257,7 @@ jobs:
           for bin in "$BUNDLE"wk-*; do
             "$bin" --version
           done
-      - name: Smoke test (wk-unwrap-phase end-to-end)
+      - name: Smoke test (wk-unwrap-phase and wk-medic end-to-end)
         if: steps.filter.outputs.packaging == 'true'
         run: |
           BUNDLE=$(ls -d packaging/pyinstaller/dist/warpkit-*/ | head -1)
@@ -258,6 +267,12 @@ jobs:
             --phase tests/data/test_data/*part-phase_bold.nii.gz \
             --metadata tests/data/test_data/*part-mag_bold.json \
             --out-prefix smoke-out/unwrap
+          "$BUNDLE/wk-medic" \
+            --magnitude tests/data/test_data/*part-mag_bold.nii.gz \
+            --phase tests/data/test_data/*part-phase_bold.nii.gz \
+            --metadata tests/data/test_data/*part-mag_bold.json \
+            --compress \
+            --out-prefix smoke-out/medic
           ls smoke-out/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.filter.outputs.packaging == 'true'
@@ -268,7 +283,7 @@ jobs:
   binaries-publish:
     name: Attach binaries to release
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [binaries-build-linux, macos-build]
+    needs: [lint, binaries-build-linux, macos-build, min-deps]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -356,7 +371,7 @@ jobs:
   py-publish:
     name: Publish to PyPI
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [wheels-build, macos-build, sdist-build]
+    needs: [lint, wheels-build, macos-build, sdist-build, min-deps]
     runs-on: ubuntu-latest
     environment:
       name: release
@@ -433,7 +448,7 @@ jobs:
   docker-publish:
     name: Publish multi-arch Docker manifest
     if: github.event_name == 'release' && github.event.action == 'published'
-    needs: [docker-build]
+    needs: [lint, docker-build, min-deps]
     runs-on: ubuntu-latest
     permissions:
       packages: write
