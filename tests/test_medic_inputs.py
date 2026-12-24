@@ -977,6 +977,10 @@ def test_a_folder_without_write_permission_is_found_before_processing(tmp_path):
         check_series_outputs([str(folder / "old")], False, [])
     finally:
         folder.chmod(0o755)
+    for name, compress in (("old.nii", False), ("old.nii.gz", True)):
+        (folder / name).chmod(0o444)
+        with pytest.raises(ValueError, match="no permission to write"):
+            check_series_outputs([str(folder / "old")], compress, [])
     check_series_outputs([str(folder / "a")], False, [None])
 
 

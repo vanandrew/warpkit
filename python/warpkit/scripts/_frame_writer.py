@@ -65,8 +65,12 @@ def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
         raise ValueError(f"cannot write output {completed}: it is a folder")
     if not completed.parent.is_dir():
         raise ValueError(f"the output folder does not exist: {completed.parent}")
-    written = completed if completed.exists() and not replace else completed.parent
-    if not os.access(written, os.W_OK):
+    exists = completed.exists()
+    # replacing a file takes no permission for the file itself, but one that is
+    # write-protected is not to be lost
+    if (exists and not os.access(completed, os.W_OK)) or (
+        (replace or not exists) and not os.access(completed.parent, os.W_OK)
+    ):
         raise ValueError(f"no permission to write output {completed}")
     return completed
 

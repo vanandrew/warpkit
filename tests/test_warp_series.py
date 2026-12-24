@@ -288,7 +288,10 @@ def test_field_maps_keep_the_rounding_of_the_header_voxel_size():
 @pytest.mark.parametrize("to_type", ["map", "field"])
 @pytest.mark.parametrize("locked", ["file", "folder"])
 def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
-    """A series of maps replaces a file, and one of fields is written into it."""
+    """A series of maps replaces a file, and one of fields is written into it.
+
+    A write-protected file is left alone either way.
+    """
     path = _save(tmp_path / "warp.nii", np.zeros((*SHAPE, 2), np.float32), 2.0)
     folder = tmp_path / "out"
     folder.mkdir()
@@ -304,7 +307,7 @@ def test_permissions_are_those_the_output_needs(tmp_path, to_type, locked):
     before = target.stat().st_mode
     target.chmod(mode)
     try:
-        if (to_type == "map") == (locked == "file"):
+        if to_type == "field" and locked == "folder":
             convert()
             assert output.stat().st_size > 352
         else:
