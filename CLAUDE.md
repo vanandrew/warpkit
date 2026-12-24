@@ -83,7 +83,7 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   decompressing among them. `_binary_dilation` with `iterations=0` floods the
   volume, so a dilation of 0 must skip it. A frame that ROMEO cannot unwrap
   (`_can_unwrap`) becomes 0 with an empty mask, which no later stage lets affect
-  other frames.
+  other frames: the SVD filter leaves such frames out and does not count them.
   Memory: a run of 10,000 frames must fit, so MEDIC may hold about one float32
   series per echo and no more. `_correct_and_fit` therefore corrects and fits
   a frame in one go and puts its field map where its last echo was; brain masks

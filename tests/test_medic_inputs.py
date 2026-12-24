@@ -501,6 +501,28 @@ def test_skipped_svd_filters_are_logged(caplog):
     ]
 
 
+@pytest.mark.parametrize("blank", [0, 3, 4])
+def test_svd_filters_leave_out_frames_with_an_empty_mask(blank, caplog):
+    """They neither count towards the frames a filter needs nor change others."""
+    rng = np.random.default_rng(3)
+    data = rng.normal(0.0, 20.0, (8, 7, 6, 4)).astype(np.float32)
+    masks = rng.choice(np.array([0, 1, 2], dtype=np.int8), size=data.shape)
+    # values outside the masks have no say either
+    with_blank = np.insert(data, blank, 1000, axis=3)
+    masks_with_blank = np.insert(masks, blank, 0, axis=3)
+    others = [t for t in range(5) if t != blank]
+    for border_filt, svd_filt in (((1, 5), 5), ((1, 4), 5), ((1, 5), 3), ((1, 2), 3)):
+        expected, result = data.copy(), with_blank.copy()
+        svd_filtering(expected, masks, 2.0, 4, border_filt, svd_filt)
+        with caplog.at_level(logging.INFO, logger="warpkit"):
+            svd_filtering(result, masks_with_blank, 2.0, 5, border_filt, svd_filt)
+        np.testing.assert_allclose(result[..., others], expected, atol=1e-5)
+        np.testing.assert_array_equal(result[..., blank], with_blank[..., blank])
+        changed = not np.array_equal(expected, data)
+        assert changed == (min(border_filt[1], svd_filt) <= 4)
+    assert "it needs 5 frames, there are 4" in caplog.text
+
+
 def test_border_fwhm_sets_the_smoothing():
     """In mm, 4 by default, and none for 0."""
     rng = np.random.default_rng(0)
