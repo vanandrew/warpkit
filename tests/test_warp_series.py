@@ -7,12 +7,16 @@ import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter
 
+from warpkit._warp_formats import _voxel_sizes
 from warpkit.scripts.apply_warp import apply_warp
 from warpkit.scripts.compute_jacobian import compute_jacobian
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
 from warpkit.scripts.convert_warp import convert_warp
 from warpkit.transforms import same_grid
-from warpkit.utilities import resample_image
+from warpkit.utilities import (
+    reconstruct_displacement_and_field_maps,
+    resample_image,
+)
 
 SHAPE = (12, 14, 10)
 
@@ -249,3 +253,31 @@ def test_output_names_that_lead_to_one_file_are_refused(tmp_path):
         convert("Frame.nii", "frame.nii")
         assert (tmp_path / "Frame.nii").exists()
     assert not list(tmp_path.glob(".tmp-*"))
+
+
+@pytest.mark.parametrize("direction", ["j", "j-"])
+def test_flip_sign_converts_between_the_maps_of_medic(tmp_path, direction):
+    native = nib.Nifti1Image(5 * _map()[..., np.newaxis], np.diag([2.0, 2, 2, 1]))
+    maps, undistorted = reconstruct_displacement_and_field_maps(native, 0.05, direction)
+    images = {"map": maps, "fieldmap": undistorted}
+    for source, target in (("map", "fieldmap"), ("fieldmap", "map")):
+        result = convert_fieldmap(
+            input=[images[source]],
+            output=[tmp_path / "out.nii"],
+            from_type=source,
+            to_type=target,
+            total_readout_time=0.05,
+            phase_encoding_direction=direction,
+            flip_sign=True,
+        )
+        found = nib.Nifti1Image.from_filename(result.output[0]).get_fdata()
+        expected = images[target].get_fdata()[..., 0]
+        np.testing.assert_allclose(found.reshape(SHAPE), expected, atol=1e-4)
+
+
+def test_field_maps_keep_the_rounding_of_the_header_voxel_size():
+    """The header has float32: a float64 voxel size gives other last digits."""
+    img = nib.Nifti1Image(
+        np.zeros((*SHAPE, 1), np.float32), np.diag([2.4, 2.4, 2.4, 1])
+    )
+    assert _voxel_sizes(img).dtype == np.float32

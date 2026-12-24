@@ -618,13 +618,14 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
         raise ValueError(f"{label} type {format} not recognized")
 
 
-def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
+def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.floating[Any]]:
     """Return the voxel sizes in mm along the three voxel axes.
 
     They are the ones in the header, unless the affine has others: the grid that the
-    kernels work on is the affine's.
+    kernels work on is the affine's. The header's keep their type, float32, which the
+    rounding of the field maps depends on.
     """
-    sizes = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
+    sizes = np.asarray(img.header.get_zooms()[:3])
     if img.affine is None:
         return sizes
     columns = np.asarray(img.affine, dtype=np.float64)[:3, :3]

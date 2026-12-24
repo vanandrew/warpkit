@@ -89,7 +89,7 @@ def _signed_pe_voxel_size(img: nib.Nifti1Image, phase_encoding_direction: str) -
     # (invert_displacement_maps / displacement_map_to_field /
     # displacement_field_to_map), after reorienting to RAS.
     axis_code = AXIS_MAP[phase_encoding_direction]
-    voxel_size = float(_voxel_sizes(img)[axis_code])
+    voxel_size = _voxel_sizes(img)[axis_code]
     if "-" in phase_encoding_direction:
         voxel_size *= -1
     return voxel_size
@@ -99,6 +99,7 @@ def field_maps_to_displacement_maps(
     field_maps: nib.Nifti1Image,
     total_readout_time: float,
     phase_encoding_direction: str,
+    flip_sign: bool = False,
 ) -> nib.Nifti1Image:
     """Convert field maps (Hz) to displacement maps (mm).
 
@@ -115,6 +116,10 @@ def field_maps_to_displacement_maps(
     phase_encoding_direction : str
         Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
         (for example ``"j"`` or ``"j-"``).
+    flip_sign : bool, default False
+        If True, negate the displacement maps. MEDIC's field maps in undistorted
+        space need it to give its displacement maps, which are inverted ones; its
+        native-space field maps do not.
 
     Returns
     -------
@@ -129,6 +134,8 @@ def field_maps_to_displacement_maps(
     data = field_maps.get_fdata(caching="unchanged")
 
     new_data = data * total_readout_time * voxel_size
+    if flip_sign:
+        new_data *= -1
 
     result = nib.Nifti1Image(new_data, field_maps.affine, field_maps.header)
     _store_as_float(result)
@@ -156,7 +163,8 @@ def displacement_maps_to_field_maps(
         Phase-encoding direction as a voxel axis, one of ``PE_DIRECTIONS``
         (for example ``"j"`` or ``"j-"``).
     flip_sign : bool, default False
-        If True, negate the resulting field maps.
+        If True, negate the resulting field maps. MEDIC's displacement maps need it
+        to give its field maps in undistorted space.
 
     Returns
     -------

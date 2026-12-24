@@ -310,7 +310,10 @@ wk-compute-jacobian \
 ```
 
 Convert MEDIC's mm displacement maps to a Hz B0 field map (or back —
-this CLI handles either direction, with maps or fields on the mm side):
+this CLI handles either direction, with maps or fields on the mm side).
+`--flip-sign` is for the `_displacementmaps` and `_fieldmaps` of `wk-medic`, whose
+displacement maps are inverted. Leave it out for `_fieldmaps_native`, or for maps that
+have the sign of the distortion itself:
 
 ```bash
 wk-convert-fieldmap \
@@ -318,6 +321,7 @@ wk-convert-fieldmap \
   --from map --to fieldmap \
   --total-readout-time 0.0501 \
   --phase-encoding-direction j- \
+  --flip-sign \
   --output sub-01_run-01_fieldmap.nii
 ```
 

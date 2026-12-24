@@ -121,8 +121,9 @@ def convert_fieldmap(
         Convention of output fields: ``"itk"``, ``"fsl"``, ``"ants"`` or
         ``"afni"``. Used only when ``to_type`` is ``"field"``.
     flip_sign : bool, default False
-        Negate the output field maps. Used only when ``to_type`` is
-        ``"fieldmap"``.
+        Negate the output. Needed between MEDIC's displacement maps and its field
+        maps in undistorted space, in either direction, because its displacement
+        maps are inverted.
     frame : int or None, optional
         0-based index of a single frame to convert. Defaults to all frames.
     n_cpus : int or None, optional
@@ -199,7 +200,7 @@ def convert_fieldmap(
             )
         # Hz fieldmap -> mm side
         map_img = field_maps_to_displacement_maps(
-            img, total_readout_time, phase_encoding_direction
+            img, total_readout_time, phase_encoding_direction, flip_sign=flip_sign
         )
         if to_type == "map":
             return map_img
@@ -298,7 +299,11 @@ def main() -> None:
     parser.add_argument(
         "--flip-sign",
         action="store_true",
-        help=("Flip the sign of the output field map. Used only when --to=fieldmap."),
+        help=(
+            "Flip the sign of the output. Give it to convert between the "
+            "_displacementmaps and _fieldmaps of wk-medic, in either direction, but "
+            "not for its _fieldmaps_native."
+        ),
     )
     parser.add_argument(
         "--frame",
