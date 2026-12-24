@@ -14,7 +14,7 @@ import numpy.typing as npt
 import pytest
 from indexed_gzip import IndexedGzipFile
 from nibabel.nifti1 import Nifti1Extension
-from nibabel.openers import ImageOpener
+from nibabel.openers import ImageOpener, Opener
 from numpy.testing import assert_allclose, assert_array_equal
 
 from warpkit.scripts import apply_warp as apply_warp_module
@@ -601,7 +601,9 @@ def test_memory_does_not_grow_with_the_series(
     # Threads that first read a file at the same moment each open it, so the number
     # of buffers varies by chance.
     small_buffer = partial(IndexedGzipFile, buffer_size=1 << 16)
-    monkeypatch.setattr("nibabel._compression.IndexedGzipFile", small_buffer)
+    # which module opens the files depends on the version of nibabel
+    opener = Opener.gz_def[0]
+    monkeypatch.setitem(opener.__globals__, "IndexedGzipFile", small_buffer)
     shape = (32, 32, 20)
     frame_bytes = int(np.prod(shape)) * 8
     peaks = []
