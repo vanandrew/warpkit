@@ -1261,3 +1261,23 @@ def test_only_masks_in_pieces_are_grown():
     grown = _join_pieces(mask)
     assert grown[6, 6, 4:16].all()
     assert _join_pieces(grown) is grown
+
+
+@pytest.mark.parametrize("start", [(10, 10, 4), (10, 10, 10)], ids=["edge", "corner"])
+def test_parts_of_a_mask_that_share_no_face_are_unwrapped_together(start):
+    """ROMEO goes across faces only."""
+    from warpkit.unwrap import unwrap_phase
+
+    tes = np.array([14.2, 38.93, 63.66], np.float32)
+    field = 3.0 * np.indices((20, 20, 20))[0]
+    phase = np.stack([2 * np.pi * field * te / 1000 for te in tes], axis=-1)
+    mask = np.zeros(field.shape, dtype=bool)
+    mask[4:10, 4:10, 4:10] = True
+    mask[tuple(slice(s, s + 6) for s in start)] = True
+    wrapped = np.angle(np.exp(1j * phase)).astype(np.float32)
+    mag = np.where(mask[..., None], 1000.0, 900.0).repeat(3, -1).astype(np.float32)
+    result, found = unwrap_phase(wrapped, mag, tes, mask, automask=False)
+    assert np.array_equal(found > 0, mask)
+    slopes = np.diff(result, axis=-1)[..., 0] * 1000 / (2 * np.pi * (tes[1] - tes[0]))
+    error = (slopes - field)[mask]
+    assert np.ptp(error) < 1  # the same number of turns everywhere

@@ -28,6 +28,7 @@ from ._core import (
     average_frame_groups,
     correlated_frames,
     echo_turns,
+    largest_connected_component,
     phase_slopes,
     romeo_unwrap_echoes,
     romeo_voxelquality,
@@ -259,7 +260,8 @@ def _join_pieces(mask: npt.NDArray[np.bool_]) -> npt.NDArray[np.bool_]:
     Pieces that then touch are unwrapped together. Those further apart are unwrapped
     each on its own, and may come out whole turns wrong if their field is strong.
     """
-    largest = get_largest_connected_component(mask)
+    # ROMEO goes from a voxel to those that share a face with it
+    largest = largest_connected_component(mask, connectivity=1)
     if np.count_nonzero(largest) == np.count_nonzero(mask):
         return mask
     return _binary_dilation(mask, generate_binary_structure(3, 2), iterations=3)

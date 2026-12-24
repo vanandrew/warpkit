@@ -93,7 +93,8 @@ def check_series_outputs(
     inputs : iterable of nibabel.Nifti1Image or None
         The input images. None is skipped.
     """
-    paths = [complete_path(_series_path(stem, compress)) for stem in stems]
+    # only the compressed ones are written with a FrameWriter
+    paths = [complete_path(_series_path(stem, compress), compress) for stem in stems]
     files = [_source_file(img.dataobj) for img in inputs if img is not None]
     overwritten = _first_among(paths, [file for file in files if file is not None])
     if overwritten is not None:

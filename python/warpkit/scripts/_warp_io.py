@@ -387,7 +387,8 @@ def check_outputs(n: int, out_paths: Sequence[PathLike[str] | str]) -> list[Path
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
-    completed = [complete_path(Path(path).resolve()) for path in out_paths]
+    # a series is written with a FrameWriter
+    completed = [complete_path(Path(path).resolve(), n_out < n) for path in out_paths]
     check_distinct_paths(completed)
     return completed
 

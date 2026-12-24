@@ -966,10 +966,15 @@ def test_outputs_never_replace_an_input(
 def test_a_folder_without_write_permission_is_found_before_processing(tmp_path):
     folder = tmp_path / "read_only"
     folder.mkdir()
+    for name in ("old.nii", "old.nii.gz"):
+        (folder / name).touch()
     folder.chmod(0o555)
     try:
-        with pytest.raises(ValueError, match="no permission to write"):
-            check_series_outputs([str(folder / "a")], False, [])
+        for name, compress in (("a", False), ("a", True), ("old", True)):
+            with pytest.raises(ValueError, match="no permission to write"):
+                check_series_outputs([str(folder / name)], compress, [])
+        # the file is written to; a compressed one is replaced
+        check_series_outputs([str(folder / "old")], False, [])
     finally:
         folder.chmod(0o755)
     check_series_outputs([str(folder / "a")], False, [None])

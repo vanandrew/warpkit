@@ -40,10 +40,11 @@ _GZIP_HEADER = b"\x1f\x8b\x08\x00" + bytes(4) + b"\x04\xff"
 _GZIP_LAST_BLOCK = b"\x03\x00"
 
 
-def complete_path(path: PathLike[str] | str) -> Path:
+def complete_path(path: PathLike[str] | str, replace: bool = False) -> Path:
     """Return the path that nibabel saves an image to when given ``path``.
 
-    ``.nii`` is added if there is no extension.
+    ``.nii`` is added if there is no extension. ``replace`` says that an existing file
+    is replaced by a new one, as :class:`FrameWriter` does, rather than written to.
 
     Raises
     ------
@@ -64,7 +65,8 @@ def complete_path(path: PathLike[str] | str) -> Path:
         raise ValueError(f"cannot write output {completed}: it is a folder")
     if not completed.parent.is_dir():
         raise ValueError(f"the output folder does not exist: {completed.parent}")
-    if not os.access(completed if completed.exists() else completed.parent, os.W_OK):
+    written = completed if completed.exists() and not replace else completed.parent
+    if not os.access(written, os.W_OK):
         raise ValueError(f"no permission to write output {completed}")
     return completed
 
@@ -172,7 +174,7 @@ class FrameWriter:
         dtype: npt.DTypeLike,
         zoom_t: float | None = None,
     ) -> None:
-        self.path = complete_path(path)
+        self.path = complete_path(path, replace=True)
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 
