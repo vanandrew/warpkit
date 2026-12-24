@@ -13,10 +13,16 @@ from __future__ import annotations
 
 import argparse
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import sysconfig
+from importlib import metadata
 from pathlib import Path
+
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 SCRIPTS = [
     "wk-medic",
@@ -115,6 +121,48 @@ def write_licenses(bundle: Path) -> None:
         repo_root / "src" / "romeo" / "LICENSE",
         licenses_dir / "ROMEO.LICENSE",
     )
+    python_license = Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
+    if python_license.is_file():
+        shutil.copy2(python_license, licenses_dir / "Python.LICENSE")
+    for name in runtime_packages():
+        write_package_licenses(name, licenses_dir)
+
+
+def runtime_packages() -> list[str]:
+    """Return the names of all packages that warpkit needs, directly or not."""
+    found: list[str] = []
+    waiting = ["warpkit"]
+    while waiting:
+        for line in metadata.requires(waiting.pop()) or []:
+            requirement = Requirement(line)
+            name = canonicalize_name(requirement.name)
+            needed = requirement.marker is None or requirement.marker.evaluate(
+                {"extra": ""}
+            )
+            if needed and name not in found:
+                found.append(name)
+                waiting.append(name)
+    return sorted(found)
+
+
+def write_package_licenses(name: str, licenses_dir: Path) -> None:
+    """Copy the license files that a package was installed with."""
+    package = metadata.distribution(name)
+    files = [
+        file
+        for file in package.files or []
+        if file.parts[0].endswith(".dist-info")
+        and re.match(r"(licen[cs]e|copying|notice|authors)", file.name, re.IGNORECASE)
+    ]
+    if not files:
+        raise RuntimeError(f"{name} was installed without a license file")
+    for file in files:
+        # some have several of the same name, in folders
+        inside = Path(*file.parts[1:])
+        parts = inside.parts[1:] if inside.parts[0] == "licenses" else inside.parts
+        target = licenses_dir / name / Path(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(file.locate()), target)
 
 
 def make_zip(bundle: Path, out_zip: Path) -> None:

@@ -34,6 +34,8 @@ Behavior choices worth knowing, including where results differ from ROMEO.jl:
   several pieces, are unwrapped too, each piece from a seed of its own, and
   `correct_global` shifts each by its own whole turns. ROMEO.jl leaves them
   wrapped.
+- With `maxseeds` above 1, only a voxel with an edge can be a seed. ROMEO.jl also
+  takes voxels outside the mask, and shifts their phase.
 - An edge needs both its voxels inside the mask. ROMEO.jl keeps the edges that
   leave the mask in the positive direction of an axis.
 - Phase linearity uses the voxels beyond an edge along its own axis only.

@@ -70,8 +70,9 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
 - `python/warpkit/utilities.py` is only the public door to the helpers, which
   live by subject in private modules: `_masks.py` (brain masks, morphology),
   `_warp_formats.py` (maps, fields and the ITK/FSL/ANTs/AFNI conventions;
-  an image that takes its header from an input needs `_store_as_float`, or it is
-  saved in the input's data type),
+  an image that takes its header from another needs `_as_new_data`, or it keeps that
+  image's data type, description and AFNI extension. Kernels take grids without
+  shear: `_ras_grid` warns about others),
   `_warp_kernels.py` (inversion, composition, resampling, Jacobian) and
   `_fieldmaps.py` (Hz to mm and back). A new public helper needs a line in
   its `__all__`. Inside the package, import private names from the module that

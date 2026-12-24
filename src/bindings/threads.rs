@@ -35,7 +35,8 @@ pub fn set_thread_limit(limit: usize) -> usize {
 /// Returns
 /// -------
 /// int
-///     Number of threads, at least 1.
+///     Number of threads, at least 1. A limit above the number of CPUs is returned
+///     as it is, though the kernels use no more threads than there are CPUs.
 #[pyfunction]
 #[pyo3(signature = (default=None))]
 pub fn thread_count(default: Option<usize>) -> usize {

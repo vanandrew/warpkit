@@ -157,11 +157,13 @@ def load_acquisition_from_metadata(
     Raises
     ------
     ValueError
-        If any sidecar is not a JSON object or lacks ``EchoTime``, or if
+        If no sidecar is given, if any is not a JSON object or lacks ``EchoTime``, or if
         ``require_trt_pe`` is True and the first sidecar lacks
         ``TotalReadoutTime`` or ``PhaseEncodingDirection`` or has an invalid value
         for either.
     """
+    if not metadata_paths:
+        raise ValueError("no metadata sidecar given")
     metadatas: list[dict[str, Any]] = []
     for j in metadata_paths:
         try:

@@ -19,12 +19,13 @@ from ._warp_formats import (
     _MAP_FIELD_SIGN,
     AXIS_MAP,
     _apply_orientation,
+    _as_new_data,
     _finish_warp,
+    _forget_old_data,
     _ras_grid,
     _RasGrid,
     _reorient,
     _split_affine,
-    _store_as_float,
     get_ras_orient_transform,
 )
 from .concurrency import limits_cpus, run_executor
@@ -185,7 +186,7 @@ def _invert_maps(
         nib.Nifti1Image(new_data, maps_ras.affine, maps_ras.header),
         from_canonical,
     )
-    _store_as_float(inv_displacement_maps)
+    _as_new_data(inv_displacement_maps)
 
     # return inverted maps
     return inv_displacement_maps
@@ -257,7 +258,7 @@ def invert_displacement_field(
         ),
         from_canonical,
     )
-    _store_as_float(inv_displacement_field)
+    _as_new_data(inv_displacement_field)
 
     # return inverted maps
     return inv_displacement_field
@@ -513,9 +514,10 @@ def resample_image(
     # The header comes from the reference: its data type may not hold integer
     # labels, and saving floats to an integer type would rescale them.
     if keep_integers:
+        _forget_old_data(resampled_image.header)
         resampled_image.set_data_dtype(in_dtype)
     else:
-        _store_as_float(resampled_image)
+        _as_new_data(resampled_image)
     return resampled_image
 
 
@@ -613,7 +615,7 @@ def compute_jacobian_determinant(
         ),
         from_canonical,
     )
-    _store_as_float(jacobian_determinant_image)
+    _as_new_data(jacobian_determinant_image)
     # the field's header may say that it holds vectors
     jacobian_determinant_image.header.set_intent("none", (), "")
 

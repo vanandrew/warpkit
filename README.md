@@ -32,7 +32,7 @@ Pre-built wheels are published for Linux (x86_64 + aarch64) and macOS (universal
 
 ### Standalone binaries (no Python required)
 
-Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, `macos-arm64`) containing all the `wk-*` CLIs as standalone binaries — no Python install needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
+Each [GitHub release](https://github.com/vanandrew/warpkit/releases) attaches a zip per arch (`linux-x86_64`, `linux-aarch64`, and `macos-arm64` for macOS 14 or later) containing all the `wk-*` CLIs as standalone binaries — no Python install needed. Extract, add to `PATH`, and run. See the bundled `README.md` inside the zip for install/PATH instructions and the macOS Gatekeeper note.
 
 ### Docker
 
@@ -200,7 +200,7 @@ wk-medic \
 
 Run any `wk-*` CLI with `--help` for the full option list.
 
-`-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`.
+`-n/--n-cpus` (`n_cpus` in Python) is the most CPUs a command uses, for everything it does. The default is 4 for `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`, and all available CPUs for the others. `wk-convert-affine` does not have the option. To limit functions without that argument, use `with warpkit.concurrency.cpu_limit(4): ...`.
 
 `wk-medic` first decompresses `.nii.gz` inputs to temporary files (set `TMPDIR` to choose where). `--no-decompress` (`decompress=False` in Python) reads them as they are instead: it takes no disk space but is slower. The results are the same. `wk-unwrap-phase` and `wk-compute-fieldmap` always read them as they are.
 

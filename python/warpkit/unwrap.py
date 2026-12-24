@@ -63,7 +63,7 @@ from ._masks import (
 from ._phase_offset import _mcpc_3d_s
 from ._progress import Stage
 from ._svd_filter import _check_filter_settings, svd_filtering
-from ._warp_formats import _store_as_float, _voxel_sizes
+from ._warp_formats import _as_new_data, _forget_old_data, _voxel_sizes
 from .concurrency import limits_cpus, run_executor
 from .debug import DebugOptions, DebugWriter
 from .utilities import rescale_phase
@@ -180,8 +180,11 @@ def _unwrap_frame(
         combined_mask = brain_mask | vq_mask
         combined_mask = get_largest_connected_component(combined_mask)
 
-        # erode then dilate
-        combined_mask = _binary_erosion(combined_mask, strel, iterations=2)
+        # erode then dilate. Eroded from its outer faces too, a volume of up to four
+        # slices would have nothing left.
+        combined_mask = _binary_erosion(
+            combined_mask, strel, iterations=2, border_value=min(vq.shape) <= 4
+        )
         combined_mask = get_largest_connected_component(combined_mask)
         combined_mask = _binary_dilation(combined_mask, strel, iterations=2)
 
@@ -628,6 +631,36 @@ class _UnwrappedPhase:
             )
 
 
+def _check_unwrap_inputs(
+    phase: list[nib.Nifti1Image],
+    mag: list[nib.Nifti1Image],
+    tes: Sequence[float] | npt.NDArray[np.floating[Any]],
+    mask: nib.Nifti1Image | SimpleNamespace | None,
+    automask_dilation: int,
+    frames: list[int] | None,
+    temporal_threshold: float,
+) -> None:
+    """Raise a :class:`ValueError` if the inputs do not fit each other.
+
+    Reads no image data. The parameters are described at :func:`unwrap_phases`.
+    """
+    _check_echo_times(tes)
+    _check_unwrap_settings(automask_dilation, temporal_threshold)
+    if len(tes) != len(phase) or len(tes) != len(mag):
+        raise ValueError(
+            "Number of echo times must equal number of mag and phase images."
+        )
+    _check_images((*phase, *mag))
+    first = phase[0]
+    for img in (*phase, *mag):
+        if not (_same_affine(first, img) and first.shape == img.shape):
+            raise ValueError("Affines/Shapes of images do not all match.")
+    if first.ndim not in (3, 4):
+        raise ValueError("Data must be 3D or 4D.")
+    _check_frames(frames, first)
+    _check_mask(mask, first)
+
+
 def _unwrap_frames(
     phase: list[nib.Nifti1Image],
     mag: list[nib.Nifti1Image],
@@ -645,31 +678,19 @@ def _unwrap_frames(
     The first part of :func:`unwrap_phases`, which describes the parameters and
     the errors raised. Saves the masks if ``options`` asks for them.
     """
-    _check_echo_times(tes)
-    _check_unwrap_settings(automask_dilation, temporal_threshold)
-
+    _check_unwrap_inputs(
+        phase,
+        mag,
+        tes,
+        None if automask else mask,
+        automask_dilation,
+        frames,
+        temporal_threshold,
+    )
     _warn_small_echo_times(tes)
 
     # convert tes to np array
     tes = np.array(tes)
-
-    # make sure affines/shapes are all correct
-    _check_images((*phase, *mag))
-    for p1, m1 in zip(phase, mag, strict=True):
-        for p2, m2 in zip(phase, mag, strict=True):
-            if not (
-                _same_affine(p1, p2)
-                and p1.shape == p2.shape
-                and _same_affine(m1, m2)
-                and m1.shape == m2.shape
-                and _same_affine(p1, m1)
-                and p1.shape == m1.shape
-                and _same_affine(p2, m2)
-                and p2.shape == m2.shape
-            ):
-                raise ValueError("Affines/Shapes of images do not all match.")
-
-    _check_frames(frames, phase[0])
 
     # check if data is 4D or 3D
     if len(phase[0].shape) == 3:
@@ -688,18 +709,9 @@ def _unwrap_frames(
         ]
         if frames is None:
             frames = [0]
-    elif len(phase[0].shape) == 4:
+    elif frames is None:
         # if frames is None, set it to all frames
-        if frames is None:
-            frames = list(range(phase[0].shape[-1]))
-    else:
-        raise ValueError("Data must be 3D or 4D.")
-
-    # check echo times = number of mag and phase images
-    if len(tes) != len(phase) or len(tes) != len(mag):
-        raise ValueError(
-            "Number of echo times must equal number of mag and phase images."
-        )
+        frames = list(range(phase[0].shape[-1]))
 
     debug_writer = DebugWriter(options, phase[0])
 
@@ -729,7 +741,6 @@ def _unwrap_frames(
     if automask or mask is None:
         mask_series = np.broadcast_to(np.True_, phase[0].shape)
     else:
-        _check_mask(mask, phase[0])
         mask_series = _mask_series(mask, phase[0])
 
     # frames with NaN or infinite values, and without signal, to warn about once
@@ -767,7 +778,8 @@ def _unwrap_frames(
             _zero_non_finite(_read_slice(mask_series, (..., frame_idx))).astype(bool),
             automask,
             automask_dilation,
-            idx,
+            # as counted from the start: a negative index counts from the end
+            frame_idx % grid.shape[3],
             debug_writer,
         )
 
@@ -963,10 +975,11 @@ def unwrap_phases(
         nib.Nifti1Image(echo, grid.affine, grid.header) for echo in echoes
     ]
     for img in unwrapped_imgs:
-        _store_as_float(img)
+        _as_new_data(img)
     mag_grid = unwrapped.mag[unwrapped.given_order[0]]
     masks_img = nib.Nifti1Image(unwrapped.masks, mag_grid.affine, mag_grid.header)
     # not in the data type of the magnitude, which can take 8 bytes per voxel
+    _forget_old_data(masks_img.header)
     masks_img.set_data_dtype(np.uint8)
     return unwrapped_imgs, masks_img
 
@@ -995,9 +1008,9 @@ def compute_field_maps(
     Parameters
     ----------
     unwrapped : list[nibabel.Nifti1Image]
-        Unwrapped phase in radians, one 4D image of shape
-        ``(x, y, z, n_frames)`` per echo, in the same order as ``mag`` and
-        ``tes``. Typically the first output of :func:`unwrap_phases`.
+        Unwrapped phase in radians, one 4D image of shape ``(x, y, z, n_frames)`` per
+        echo, in the same order as ``mag`` and ``tes``. Where it is not finite, the
+        field map is 0. Typically the first output of :func:`unwrap_phases`.
     masks : nibabel.Nifti1Image
         Per-frame masks of shape ``(x, y, z, n_frames)``, either binary or
         with values 0 = outside, 1 = border, 2 = core as returned by
@@ -1037,8 +1050,8 @@ def compute_field_maps(
         is not 4D with the spatial shape and frame count of ``unwrapped``, if
         ``mag`` has another spatial shape or fewer frames, if the affines of the
         images differ, if an echo time is not finite and above 0, if
-        ``border_filt`` or ``svd_filt`` is less than 1, or if ``border_fwhm``
-        is negative.
+        ``border_filt`` or ``svd_filt`` is not a whole number or less than 1, or if
+        ``border_fwhm`` is negative.
     """
     _warn_small_echo_times(tes)
     return _fit_unwrapped(
@@ -1117,7 +1130,10 @@ def _fit_unwrapped(
     def fit_frame(t: int) -> npt.NDArray[np.floating[Any]]:
         frame = _stack_echoes([echo[..., t] for echo in echoes])
         mag_frame = t if mag_frames is None else mag_frames[t]
-        return compute_field_map(frame, mag, len(tes), tes_mat, mag_frame)
+        # the filters cannot use a NaN, even outside the masks
+        return _zero_non_finite(
+            compute_field_map(frame, mag, len(tes), tes_mat, mag_frame)
+        )
 
     _fill_field_maps(field_maps, fit_frame)
     # read from a file, they are not needed again: make room for the filters
@@ -1204,7 +1220,7 @@ def _finish_field_maps(
                 border_fwhm,
             )
     result = nib.Nifti1Image(field_maps, grid.affine, grid.header)
-    _store_as_float(result)
+    _as_new_data(result)
     return result
 
 
@@ -1349,6 +1365,15 @@ def unwrap_and_compute_field_maps(
     debug = DebugOptions.resolve(debug, skip=("temporal",))
     # before decompressing, which changes the files that the images are read from
     debug.check_inputs((*phase, *mag, mask))
+    _check_unwrap_inputs(
+        phase,
+        mag,
+        tes,
+        None if automask else mask,
+        automask_dilation,
+        frames,
+        temporal_threshold,
+    )
     n_phase = len(phase)
     with ExitStack() as files:
         if decompress:

@@ -1388,3 +1388,106 @@ def test_morphology_bindings_reject_bad_arguments():
         _core.binary_fill_holes(mask, connectivity=0)
     with pytest.raises(ValueError, match="connectivity must be 1, 2, or 3"):
         _core.largest_connected_component(mask, connectivity=5)
+
+
+# ---------------------------------------------------------------------------
+# arguments of the compiled functions
+# ---------------------------------------------------------------------------
+
+
+def test_any_byte_but_zero_is_true():
+    """A view can give a bool array bytes other than 0 and 1."""
+    mask = np.zeros((9, 9, 9), dtype=np.uint8, order="F")
+    mask[1:8, 1:8, 1:8] = 2
+    mask[4, 4, 4] = 0
+    odd = mask.view(bool)
+    even = mask != 0
+    for function in (
+        wk.binary_erosion,
+        wk.binary_dilation,
+        wk.binary_fill_holes,
+        wk.largest_connected_component,
+    ):
+        np.testing.assert_array_equal(function(odd), function(even))
+
+
+def test_connectivity_must_exist():
+    for connectivity in (-1, 0, 4):
+        with pytest.raises(ValueError, match="connectivity must be 1, 2, or 3"):
+            wk.binary_fill_holes(np.ones((3, 3, 3), bool), connectivity)
+
+
+def test_inversion_refuses_a_negative_number_of_iterations():
+    geometry = (np.zeros(3), np.eye(3), np.ones(3))
+    with pytest.raises(ValueError, match="must not be negative"):
+        wk.invert_displacement_map(np.ones((5, 5, 5)), *geometry, iterations=-1)
+    with pytest.raises(ValueError, match="must not be negative"):
+        wk.invert_displacement_field(np.ones((5, 5, 5, 3)), *geometry, iterations=-1)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("kind", ["map", "field"])
+def test_inversion_is_accurate_on_uneven_grids_with_swapped_axes(kind, axis):
+    """The residual is in voxels of the axis it is along."""
+    shape, spacing = (30, 32, 28), np.array([10.0, 1.0, 1.0])
+    # voxel axis 0 runs along physical axis 1, and the other way round
+    direction = np.array([[0.0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    offset = np.moveaxis(np.indices(shape), 0, -1) - np.array(shape) / 2
+    field = np.zeros((*shape, 3))
+    # up to two voxels
+    size = direction[axis] @ spacing
+    field[..., axis] = 2 * size * np.exp(-(offset**2).sum(-1) / 50)
+    geometry = (np.zeros(3), direction, spacing)
+    if kind == "map":
+        inverse = np.zeros_like(field)
+        inverse[..., axis] = wk.invert_displacement_map(
+            field[..., axis], *geometry, axis=axis
+        )
+    else:
+        inverse = wk.invert_displacement_field(field, *geometry)
+    there_and_back = wk.compose_transforms(
+        shape, *geometry, [(inverse, *geometry), (field, *geometry)]
+    )
+    error = np.abs(there_and_back @ direction / spacing)
+    assert error[2:-2, 2:-2, 2:-2].max() < 0.0101
+
+
+def test_verbose_inversion_prints_through_python(capsys, monkeypatch):
+    geometry = (np.zeros(3), np.eye(3), np.ones(3))
+    dmap = np.full((7, 7, 7), 0.3)
+    wk.invert_displacement_map(dmap, *geometry, verbose=True)
+    assert "Iteration 0: mean error norm" in capsys.readouterr().out
+
+    class Closed:
+        def write(self, _text):
+            raise BrokenPipeError("closed")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stdout", Closed())
+    with pytest.raises(BrokenPipeError):
+        wk.invert_displacement_map(dmap, *geometry, verbose=True)
+
+
+@pytest.mark.parametrize(
+    ("shape", "error", "match"),
+    [
+        ([2.9, 3, 3], ValueError, "whole numbers"),
+        ([np.nan, 3, 3], ValueError, "whole numbers"),
+        ([-1, 3, 3], ValueError, "non-negative"),
+        ([1e6, 1e6, 1e6], MemoryError, "does not fit"),
+        ([1e30, 1, 1], MemoryError, "does not fit"),
+    ],
+)
+def test_output_shapes_must_be_possible(shape, error, match):
+    geometry = (np.zeros(3), np.eye(3), np.ones(3))
+    with pytest.raises(error, match=match):
+        wk.compose_transforms(shape, *geometry, [])
+
+
+def test_a_batch_beyond_the_last_frame_is_an_error():
+    frames = np.zeros((2, 2, 2, 3), np.float32)
+    for first in (3, 2**64 - 1):
+        with pytest.raises(ValueError, match="past the last frame"):
+            wk.correlated_frames(frames, first, np.ones((2, 2, 2, 1), bool))

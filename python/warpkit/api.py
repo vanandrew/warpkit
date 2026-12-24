@@ -18,8 +18,14 @@ Mapping from CLI tool to Python function and result type:
 * ``wk-compute-jacobian``   -> :func:`compute_jacobian` -> :class:`ComputeJacobianResult`
 
 Keyword arguments are named after the CLI flags with dashes replaced by
-underscores (``--total-readout-time`` -> ``total_readout_time``). The one
-exception is ``--TEs``, whose keyword argument is ``tes``.
+underscores (``--total-readout-time`` -> ``total_readout_time``), except:
+
+* ``--TEs`` -> ``tes``
+* ``--from`` and ``--to`` -> ``from_type`` and ``to_type``
+* ``--step`` -> ``steps``
+* ``--noiseframes`` -> ``noise_frames``
+* ``--no-decompress`` -> ``decompress=False``
+* the ``--debug`` options -> ``debug``, which takes a :class:`DebugOptions`
 """
 
 from .debug import DebugOptions

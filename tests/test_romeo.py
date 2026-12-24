@@ -388,3 +388,18 @@ def test_every_piece_of_a_mask_is_unwrapped(echoes):
     np.testing.assert_allclose(result[large], truth[large], atol=1e-4)
     alone = (result[1, 1, 1] - truth[1, 1, 1]) / (2 * np.pi)
     assert abs(alone - round(float(alone))) < 1e-4
+
+
+def test_extra_seeds_stay_inside_the_mask():
+    """Phase outside the mask is returned as it was, however many seeds there are."""
+    from warpkit import romeo_unwrap4d
+
+    rng = np.random.default_rng(0)
+    mask = np.zeros((6, 6, 6), dtype=bool)
+    mask[1:3, 1:3, 1:3] = True
+    for _ in range(100):
+        phase = rng.uniform(-np.pi, np.pi, (*mask.shape, 2)).astype(np.float32)
+        unwrapped = romeo_unwrap4d(
+            phase, [14.0, 38.0], "romeo", None, mask, correct_global=False, maxseeds=5
+        )
+        np.testing.assert_array_equal(unwrapped[~mask][:, 0], phase[~mask][:, 0])

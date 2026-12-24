@@ -1,13 +1,13 @@
 //! Bindings for the warp kernels.
 
 use numpy::{PyArrayDyn, PyReadonlyArrayDyn, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use super::{as_farray, data, grid_from, mat3_from, to_farray, vec3_from};
+use super::{Printer, as_farray, data, grid_from, mat3_from, to_farray, vec3_from};
 use crate::geometry::{Grid, Mat3, Vec3};
-use crate::warps::{self, Interpolation, Transform, VectorField};
+use crate::warps::{self, Interpolation, Log, Transform, VectorField};
 
 fn require_vector_field(shape: &[usize], name: &str) -> PyResult<()> {
     if shape.len() != 4 || shape[3] != 3 {
@@ -16,6 +16,12 @@ fn require_vector_field(shape: &[usize], name: &str) -> PyResult<()> {
         )));
     }
     Ok(())
+}
+
+/// The most steps an inversion may take.
+fn step_count(iterations: i64) -> PyResult<usize> {
+    usize::try_from(iterations)
+        .map_err(|_| PyValueError::new_err("iterations must not be negative"))
 }
 
 /// A displacement field that is sampled between its voxels must have some.
@@ -38,9 +44,28 @@ fn output_grid_from(
     if shape.len() != 3 {
         return Err(PyValueError::new_err("output_shape must have 3 elements"));
     }
-    let size = data(&shape)?;
+    let mut size = [0isize; 3];
+    for (n, &value) in size.iter_mut().zip(data(&shape)?) {
+        // also true of NaN and infinity
+        if value.fract() != 0.0 {
+            return Err(PyValueError::new_err(
+                "output_shape must hold whole numbers",
+            ));
+        }
+        *n = value as isize;
+    }
+    // ask for the memory first: a kernel that does not get it ends the process
+    let values = size.iter().try_fold(3usize, |product, &n| {
+        product.checked_mul(usize::try_from(n).unwrap_or(0))
+    });
+    let fits = |n| Vec::<f64>::new().try_reserve_exact(n).is_ok();
+    if !values.is_some_and(fits) {
+        return Err(PyMemoryError::new_err(format!(
+            "an output of shape {size:?} does not fit in memory"
+        )));
+    }
     Ok(Grid::new(
-        [size[0] as isize, size[1] as isize, size[2] as isize],
+        size,
         vec3_from(origin, "output_origin")?,
         mat3_from(direction, "output_direction")?,
         vec3_from(spacing, "output_spacing")?,
@@ -85,7 +110,7 @@ fn output_grid_from(
 /// Raises
 /// ------
 /// ValueError
-///     If `axis` is not 0, 1 or 2.
+///     If `axis` is not 0, 1 or 2, or `iterations` is negative.
 ///
 /// See Also
 /// --------
@@ -107,6 +132,7 @@ pub fn invert_displacement_map<'py>(
     if !(0..=2).contains(&axis) {
         return Err(PyValueError::new_err("axis must be 0, 1, or 2"));
     }
+    let iterations = step_count(iterations)?;
     let map = as_farray::<f64>(displacement_map)?;
     if map.ndim() != 3 {
         return Err(PyValueError::new_err("displacement_map must be 3D"));
@@ -116,9 +142,13 @@ pub fn invert_displacement_map<'py>(
     let map_data = data(&map)?;
     // touches no Python object: let other Python threads run, e.g. to invert
     // several frames at once
+    let printer = Printer::default();
+    let print = |line: &str| printer.print(line);
     let inverted = py.detach(|| {
-        warps::invert_displacement_map(map_data, &grid, axis as usize, iterations, verbose)
+        let log: Log = if verbose { Some(&print) } else { None };
+        warps::invert_displacement_map(map_data, &grid, axis as usize, iterations, log)
     });
+    printer.finish()?;
     to_farray(py, inverted, &shape)
 }
 
@@ -152,6 +182,11 @@ pub fn invert_displacement_map<'py>(
 ///     Displacements on the outermost voxels are fixed to 0, so pad the input
 ///     if the edges matter.
 ///
+/// Raises
+/// ------
+/// ValueError
+///     If `iterations` is negative.
+///
 /// See Also
 /// --------
 /// invert_displacement_map : Invert a single-axis displacement map.
@@ -167,13 +202,19 @@ pub fn invert_displacement_field<'py>(
     iterations: i64,
     verbose: bool,
 ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    let iterations = step_count(iterations)?;
     let field = as_farray::<f64>(displacement_field)?;
     let shape = field.shape().to_vec();
     require_vector_field(&shape, "displacement_field")?;
     let grid = grid_from(&shape, origin, direction, spacing)?;
     let field_data = data(&field)?;
-    let inverted =
-        py.detach(|| warps::invert_displacement_field(field_data, &grid, iterations, verbose));
+    let printer = Printer::default();
+    let print = |line: &str| printer.print(line);
+    let inverted = py.detach(|| {
+        let log: Log = if verbose { Some(&print) } else { None };
+        warps::invert_displacement_field(field_data, &grid, iterations, log)
+    });
+    printer.finish()?;
     to_farray(py, inverted, &shape)
 }
 
@@ -264,6 +305,8 @@ pub fn compute_jacobian_determinant<'py>(
 /// ValueError
 ///     If a transform is not one of the two kinds of tuple, or an array has the
 ///     wrong shape.
+/// MemoryError
+///     If the output does not fit in memory.
 ///
 /// See Also
 /// --------
@@ -394,6 +437,8 @@ pub fn compose_transforms<'py>(
 /// ValueError
 ///     If `interpolation` is not one of the names above, or an array has the
 ///     wrong shape.
+/// MemoryError
+///     If the output does not fit in memory.
 ///
 /// See Also
 /// --------

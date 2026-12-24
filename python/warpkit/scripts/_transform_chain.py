@@ -428,9 +428,9 @@ def build_transform_getter(
     if len(transforms) > 1:
         if transform_type != "field":
             raise ValueError(
-                "transform_type='map' is incompatible with a multi-file "
-                "transform series (each file must be a 3-channel field). "
-                "Pass a single 4D map series or use transform_type='field'."
+                "displacement maps must be in a single file, 3D or 4D; only "
+                f"3-channel fields can have one file per frame (got {len(transforms)} "
+                "files)"
             )
         for t in transforms:
             # (X,Y,Z,1,3) is a single field in the ANTs and AFNI conventions

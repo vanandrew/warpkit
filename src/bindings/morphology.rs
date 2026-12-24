@@ -32,6 +32,11 @@ fn iteration_count(iterations: i64) -> PyResult<usize> {
         .ok_or_else(|| PyValueError::new_err("iterations must be at least 1"))
 }
 
+/// A connectivity for the kernels, which refuse 0.
+fn neighbourhood(connectivity: i64) -> u32 {
+    u32::try_from(connectivity).unwrap_or(0)
+}
+
 /// Erode a 3D binary mask.
 ///
 /// Same result as ``scipy.ndimage.binary_erosion(mask,
@@ -65,13 +70,19 @@ fn iteration_count(iterations: i64) -> PyResult<usize> {
 pub fn binary_erosion<'py>(
     py: Python<'py>,
     mask: &Bound<'py, PyAny>,
-    connectivity: u32,
+    connectivity: i64,
     iterations: i64,
     border_value: bool,
 ) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
     let iterations = iteration_count(iterations)?;
     run(py, mask, |m, dims| {
-        morphology::binary_erosion(m, dims, connectivity, iterations, border_value)
+        morphology::binary_erosion(
+            m,
+            dims,
+            neighbourhood(connectivity),
+            iterations,
+            border_value,
+        )
     })
 }
 
@@ -105,12 +116,12 @@ pub fn binary_erosion<'py>(
 pub fn binary_dilation<'py>(
     py: Python<'py>,
     mask: &Bound<'py, PyAny>,
-    connectivity: u32,
+    connectivity: i64,
     iterations: i64,
 ) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
     let iterations = iteration_count(iterations)?;
     run(py, mask, |m, dims| {
-        morphology::binary_dilation(m, dims, connectivity, iterations)
+        morphology::binary_dilation(m, dims, neighbourhood(connectivity), iterations)
     })
 }
 
@@ -143,10 +154,10 @@ pub fn binary_dilation<'py>(
 pub fn binary_fill_holes<'py>(
     py: Python<'py>,
     mask: &Bound<'py, PyAny>,
-    connectivity: u32,
+    connectivity: i64,
 ) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
     run(py, mask, |m, dims| {
-        morphology::fill_holes(m, dims, connectivity)
+        morphology::fill_holes(m, dims, neighbourhood(connectivity))
     })
 }
 
@@ -178,9 +189,9 @@ pub fn binary_fill_holes<'py>(
 pub fn largest_connected_component<'py>(
     py: Python<'py>,
     mask: &Bound<'py, PyAny>,
-    connectivity: u32,
+    connectivity: i64,
 ) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
     run(py, mask, |m, dims| {
-        morphology::largest_component(m, dims, connectivity)
+        morphology::largest_component(m, dims, neighbourhood(connectivity))
     })
 }

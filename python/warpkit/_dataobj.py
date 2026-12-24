@@ -142,6 +142,12 @@ def _require_grid(*images: nib.Nifti1Image) -> None:
             )
 
 
+def _frame_time(img: nib.Nifti1Image) -> float:
+    """Return the time between the frames of a series, or 0 if its header has none."""
+    # nibabel refuses to write a negative one; 0 also replaces NaN
+    return max(0.0, float(np.asarray(img.header.get_zooms())[3]))
+
+
 def _source_file(dataobj: object) -> Path | None:
     """Return the file that ``img.dataobj`` reads, or None for other data."""
     if type(dataobj) is not ArrayProxy:

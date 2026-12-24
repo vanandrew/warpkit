@@ -46,6 +46,7 @@ from ._cli import (
 )
 from ._metadata import ensure_image
 from ._warp_io import (
+    SOURCE_WARNING,
     FrameSeries,
     check_choice,
     check_outputs,
@@ -248,8 +249,8 @@ def convert_warp(
     output : Sequence[PathLike[str] or str]
         Output paths. Give one path per frame, or one path to bundle several
         frames into a single file (4D for maps, 5D for fields). A lone frame
-        is written in its per-frame shape (3D for a map, 4D ``(X, Y, Z, 3)``
-        for a field), not as a one-frame series.
+        is written in its per-frame shape: 3D for a map, and for a field
+        ``(X, Y, Z, 3)``, or ``(X, Y, Z, 1, 3)`` if it is ``"ants"`` or ``"afni"``.
     from_type : str
         Input type: ``"map"`` (1-channel along ``axis``) or ``"field"``
         (3-channel).
@@ -306,7 +307,9 @@ def convert_warp(
         check_choice("axis", axis, AXIS_MAP)
 
     out_type = to_type or from_type
-    frames = select_frame(read_input_frames(list(input), from_type), frame)
+    # several frames are inverted together
+    one_grid = frame is None and (len(output) == 1 or invert)
+    frames = select_frame(read_input_frames(list(input), from_type, one_grid), frame)
 
     multi_frame = len(frames) > 1
     needs_axis = (
@@ -336,11 +339,7 @@ def convert_warp(
         and "fsl" in (from_format, to_format if out_type == "field" else None)
         and (out_type == "map" or from_format != to_format or invert)
     ):
-        logger.warning(
-            "The image this warp is applied to is taken to be on the warp's grid. If "
-            "it is on another, as for a T1w-to-template warp, give that image as "
-            "--source"
-        )
+        logger.warning(SOURCE_WARNING)
 
     in_fmt_label = from_format if from_type == "field" else "n/a"
     out_fmt_label = to_format if out_type == "field" else "n/a"

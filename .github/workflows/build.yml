@@ -243,7 +243,8 @@ jobs:
       - name: Build bundle
         if: steps.filter.outputs.packaging == 'true'
         env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          # what the numpy and scipy wheels in the bundle need
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           uv python install 3.12
           # PyInstaller packs optional imports that it finds, so no dev group here
@@ -431,6 +432,26 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'release' && github.event.action == 'published' }}
+      # The tests run in the builder stage only. The pushed image is not in the local
+      # store, so this builds it again, from the cache.
+      - name: Load the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: warpkit:smoke-test
+      - name: Smoke test (wk-medic in the image)
+        run: |
+          mkdir -p smoke-out
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD/tests/data/test_data:/in:ro" -v "$PWD/smoke-out:/data" \
+            --entrypoint sh warpkit:smoke-test -c '
+              for command in /opt/venv/bin/wk-*; do "$command" --version || exit 1; done
+              wk-medic --magnitude /in/*part-mag_bold.nii.gz \
+                --phase /in/*part-phase_bold.nii.gz \
+                --metadata /in/*part-mag_bold.json --out-prefix medic'
+          ls smoke-out/medic_fieldmaps.nii
       - name: Export digest
         if: github.event_name == 'release' && github.event.action == 'published'
         run: |

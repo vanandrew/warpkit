@@ -2232,7 +2232,7 @@ def test_apply_warp_multi_file_with_transform_type_map_errors(argv, capsys, tmp_
         apply_warp_main()
     assert exc.value.code == 2
     err = capsys.readouterr().err
-    assert "incompatible" in err and "field" in err
+    assert "displacement maps must be in a single file" in err
 
 
 def test_apply_warp_invalid_map_shape_errors(argv, capsys, tmp_path):

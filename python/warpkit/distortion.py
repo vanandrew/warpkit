@@ -146,7 +146,8 @@ def medic(
         If ``phase_encoding_direction`` is not one of
         ``warpkit.utilities.PE_DIRECTIONS``, if ``total_readout_time`` is not
         positive, if any input image has no valid affine, if ``phase`` and ``mag``
-        have different lengths, if the affines or shapes differ between
+        have different lengths, or another number of images than there are echo
+        times, if the affines or shapes differ between
         echoes, if there are fewer than two echoes or two with the same echo
         time, if ``frames`` is empty or out of range, if ``border_filt`` or
         ``svd_filt`` is less than 1, if ``border_fwhm`` or

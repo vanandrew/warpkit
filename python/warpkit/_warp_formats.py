@@ -7,6 +7,7 @@ are described at :func:`_ras_to_format_matrix`.
 
 import functools
 import itertools
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -17,6 +18,8 @@ import numpy as np
 import numpy.typing as npt
 
 from ._dataobj import _read_slice, _require_real
+
+logger = logging.getLogger(__name__)
 
 # map axis names to axis codes
 AXIS_MAP = {
@@ -279,6 +282,7 @@ def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGr
     origin, directions, spacing = _split_affine(
         affine @ nib.orientations.inv_ornt_aff(to_ras, shape)
     )
+    _warn_if_sheared(affine, shape)
     ras_shape = [0, 0, 0]
     for size, axis in zip(shape, to_ras[:, 0], strict=True):
         ras_shape[int(axis)] = size
@@ -292,6 +296,44 @@ def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGr
         directions,
         spacing,
     )
+
+
+def _warn_if_sheared(
+    affine: npt.NDArray[np.floating[Any]], shape: tuple[int, int, int]
+) -> None:
+    """Log a warning if :func:`_split_affine` moves voxels of a grid noticeably."""
+    origin, directions, spacing = _split_affine(affine)
+    corners = (
+        np.indices((2, 2, 2)).reshape(3, -1)
+        * (np.maximum(np.array(shape) - 1, 0)[:, np.newaxis])
+    )
+    given = affine[:3, :3] @ corners + affine[:3, 3:]
+    used = (directions * spacing) @ corners + origin[:, np.newaxis]
+    moved = np.linalg.norm(given - used, axis=0).max()
+    if moved > 0.05 * np.abs(spacing).min():
+        logger.warning(
+            "The affine of an image of shape %s is sheared, which is not supported: "
+            "its voxels are taken to be up to %.2g mm from where the affine puts them. "
+            "Resample the image to a grid without shear first",
+            shape,
+            moved,
+        )
+
+
+def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
+    """Raise ValueError if an image's header is contradictory about left and right."""
+    header = img.header
+    # FSL's x axis depends on the handedness, so the two orientations must agree
+    right_handed = {
+        bool(np.linalg.det(np.asarray(form)[:3, :3]) > 0)
+        for form in (header.get_sform(coded=True)[0], header.get_qform(coded=True)[0])
+        if form is not None
+    }
+    if len(right_handed) > 1:
+        raise ValueError(
+            "cannot use FSL transforms with an image whose sform and qform disagree "
+            "about left and right; correct its header first"
+        )
 
 
 def _ras_to_format_matrix(
@@ -485,7 +527,8 @@ def displacement_map_to_field(
     Raises
     ------
     ValueError
-        If ``format`` is not recognized, or the map is not 3D or 4D.
+        If ``format`` is not recognized, or the map is not 3D or 4D, or ``format``
+        is ``"fsl"`` and the map's sform and qform disagree about left and right.
 
     See Also
     --------
@@ -507,6 +550,8 @@ def displacement_map_to_field(
         )
     if format not in WARP_ITK_FLIPS:
         raise ValueError(f"Output type {format} not recognized")
+    if format == "fsl":
+        _check_fsl_handedness(displacement_map)
 
     # Reoriented to RAS and back: the voxels stay as they are, but if they are not
     # in RAS order, nibabel now gives the affine as an aligned sform alone.
@@ -550,8 +595,9 @@ def displacement_field_to_map(
     Raises
     ------
     ValueError
-        If the field is not ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``, or
-        ``format`` is not recognized.
+        If the field is not ``(X, Y, Z, 3)`` or ``(X, Y, Z, 1, 3)``, if
+        ``format`` is not recognized, or if it is ``"fsl"`` and the field's sform
+        and qform disagree about left and right.
 
     See Also
     --------
@@ -580,7 +626,7 @@ def displacement_field_to_map(
     map_header = field_ras.header.copy()
     map_header.set_intent("none", (), "")
     map_ras = nib.Nifti1Image(map_data, field_ras.affine, map_header)
-    _store_as_float(map_ras)
+    _as_new_data(map_ras)
     return _reorient(map_ras, from_canonical)
 
 
@@ -599,7 +645,8 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
     Raises
     ------
     ValueError
-        If the shape, the data type or the format is not supported.
+        If the shape, the data type or the format is not supported, or the format
+        is ``"fsl"`` and the header is contradictory about left and right.
     """
     # 4D (X,Y,Z,3) or 5D (X,Y,Z,1,3) (ANTs/AFNI single warp)
     if warp.ndim == 4:
@@ -616,6 +663,8 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
     _require_real(warp)
     if format not in WARP_ITK_FLIPS:
         raise ValueError(f"{label} type {format} not recognized")
+    if format == "fsl":
+        _check_fsl_handedness(warp)
 
 
 def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.floating[Any]]:
@@ -634,13 +683,26 @@ def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.floating[Any]]:
     return sizes if same else from_affine
 
 
-def _store_as_float(img: nib.Nifti1Image) -> None:
-    """Make an image save as floating point, in place.
+def _forget_old_data(header: nib.Nifti1Header) -> None:
+    """Remove what a header says about the values of the image it came from, in place.
 
-    Results take their header from another image, often with an integer data
-    type. nibabel would then save them as scaled integers, which loses precision
-    and is not supported for displacement fields by every reader. A float64 header
-    would double the size of float32 results.
+    That is the display range, the description, and the extensions: AFNI's holds the
+    dataset's name, history, labels and range. The grid, units, intent and timing
+    stay.
+    """
+    header.extensions.clear()
+    header["cal_min"] = header["cal_max"] = 0
+    header["descrip"] = header["aux_file"] = b""
+
+
+def _as_new_data(img: nib.Nifti1Image) -> None:
+    """Fit the header of an image to its data, in place, and save it as floating point.
+
+    Results take their header from another image, whose values it may describe; see
+    :func:`_forget_old_data`. It often has an integer data type. nibabel would then
+    save them as scaled integers, which loses precision and is not supported for
+    displacement fields by every reader. A float64 header would double the size of
+    float32 results.
 
     Parameters
     ----------
@@ -648,6 +710,7 @@ def _store_as_float(img: nib.Nifti1Image) -> None:
         Image whose header is set to float32, or left at float64 if its data is
         float64 too. Its data is not touched.
     """
+    _forget_old_data(img.header)
     data_dtype = _read_slice(img.dataobj, (slice(1),) * img.ndim).dtype
     if not (img.get_data_dtype() == np.float64 and data_dtype == np.float64):
         img.set_data_dtype(np.float32)
@@ -676,7 +739,7 @@ def _finish_warp(warp: nib.Nifti1Image, format: str) -> nib.Nifti1Image:
     out = nib.Nifti1Image(data, warp.affine, warp.header)
     # part of the ANTs convention, and harmless in the others
     out.header.set_intent("vector", (), "")
-    _store_as_float(out)
+    _as_new_data(out)
     return out
 
 
@@ -721,8 +784,9 @@ def convert_warp(
     ------
     ValueError
         If ``in_warp`` is not 4D or 5D, its last axis does not have size 3, a
-        5D warp does not have a singleton fourth axis, or ``in_type`` or
-        ``out_type`` is not recognized.
+        5D warp does not have a singleton fourth axis, ``in_type`` or
+        ``out_type`` is not recognized, or one of them is ``"fsl"`` and the sform
+        and qform of ``in_warp`` disagree about left and right.
     """
     _check_warp(in_warp, in_type, "Input")
     _check_warp(in_warp, out_type, "Output")

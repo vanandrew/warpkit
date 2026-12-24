@@ -3,6 +3,8 @@
 This bundle contains the eight `wk-*` CLIs as standalone binaries. No Python
 install required — everything is in `_internal/`.
 
+The macOS binaries need macOS 14 or later, on Apple silicon.
+
 ## Install
 
 Extract anywhere and put the bundle directory on your `PATH`:
@@ -53,4 +55,5 @@ Run any of them with `--help` for usage.
 
 `LICENSES/warpkit.LICENSE` is the warpkit license. `LICENSES/ROMEO.LICENSE` is
 the upstream MIT notice for the ROMEO phase-unwrapping algorithms compiled
-into these binaries.
+into these binaries. The other folders hold the licenses of the Python packages in
+`_internal/`.

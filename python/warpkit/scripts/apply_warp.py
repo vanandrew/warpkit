@@ -19,9 +19,14 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from warpkit._dataobj import FrameReader, _read_slice, _require_real
+from warpkit._dataobj import FrameReader, _frame_time, _read_slice, _require_real
 from warpkit._progress import Stage
-from warpkit._warp_formats import _apply_orientation, _ras_grid, _RasGrid
+from warpkit._warp_formats import (
+    _apply_orientation,
+    _forget_old_data,
+    _ras_grid,
+    _RasGrid,
+)
 from warpkit._warp_kernels import _resample_frame
 from warpkit.concurrency import limits_cpus, run_executor, thread_count
 from warpkit.transforms import check_distinct_paths, same_grid
@@ -124,6 +129,51 @@ def _count_frames(img: nib.Nifti1Image) -> int:
     return img.shape[3] if img.ndim == 4 else 1
 
 
+# The header fields that say something about the values or the timing of an image,
+# rather than its grid.
+_DATA_FIELDS = (
+    *("cal_min", "cal_max", "descrip", "aux_file"),
+    *("intent_code", "intent_name", "intent_p1", "intent_p2", "intent_p3"),
+    "toffset",
+)
+_SLICE_FIELDS = ("slice_start", "slice_end", "slice_code", "slice_duration")
+_AFNI_EXTENSION = 4
+# The lowest three bits of ``xyzt_units`` are the unit of length, the next three that
+# of time.
+_LENGTH_UNITS = (0, 1, 2, 3)
+_TIME_UNITS = (0, 8, 16, 24, 32, 40, 48)
+
+
+def _output_header(
+    input_img: nib.Nifti1Image, reference: nib.Nifti1Image | None
+) -> nib.Nifti1Header:
+    """Return a header for a resampled image.
+
+    The grid is the reference's, and all else that the header says is the input's.
+    """
+    in_header = input_img.header
+    if reference is None:
+        header = in_header.copy()
+        # it holds the range of the values, which resampling changes
+        for i in reversed(range(len(header.extensions))):
+            if header.extensions[i].get_code() == _AFNI_EXTENSION:
+                del header.extensions[i]
+    else:
+        header = reference.header.copy()
+        _forget_old_data(header)
+        for field in _DATA_FIELDS:
+            header[field] = in_header[field]
+        for field in _SLICE_FIELDS:
+            header[field] = 0
+    # nibabel refuses codes that do not exist
+    length = int(header["xyzt_units"]) & 0b111
+    time = int((in_header if input_img.ndim == 4 else header)["xyzt_units"]) & 0b111000
+    header["xyzt_units"] = (length if length in _LENGTH_UNITS else 0) | (
+        time if time in _TIME_UNITS else 0
+    )
+    return header
+
+
 def _prepare(
     transform: int,
     input_img: nib.Nifti1Image,
@@ -145,12 +195,8 @@ def _prepare(
     ).dtype
     if interpolation != "nearest" or not np.issubdtype(dtype, np.integer):
         dtype = np.dtype(np.float32)
-    header = grid_img.header.copy()
-    zoom_t = None
-    if is_series:
-        in_header = input_img.header
-        zoom_t = float(np.asarray(in_header.get_zooms())[3])
-        header.set_xyzt_units(header.get_xyzt_units()[0], in_header.get_xyzt_units()[1])
+    header = _output_header(input_img, reference)
+    zoom_t = _frame_time(input_img) if is_series else None
     shape = grid_img.shape[:3]
     writer = FrameWriter(
         Path(str(output)).resolve(),

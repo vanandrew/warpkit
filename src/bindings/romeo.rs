@@ -239,6 +239,9 @@ pub fn romeo_voxelquality<'py>(
 ///     If `weights` is not ``"romeo"``, if `merge_regions` or `correct_regions`
 ///     is True, if `phase` is not 3D, or if a non-empty `mag` or `mask` does not
 ///     match `phase`.
+/// RuntimeError
+///     If there is nothing to unwrap: no two neighbouring voxels in the mask have
+///     signal.
 ///
 /// See Also
 /// --------
@@ -357,6 +360,9 @@ pub fn romeo_unwrap3d<'py>(
 ///     is True, if `phase` is not 4D or has fewer than 2 echoes, if `tes` does
 ///     not have one entry per echo, or if a non-empty `mag` or `mask` has the
 ///     wrong shape.
+/// RuntimeError
+///     If there is nothing to unwrap: no two neighbouring voxels in the mask have
+///     signal.
 ///
 /// See Also
 /// --------

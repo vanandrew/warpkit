@@ -8,6 +8,8 @@
 
 /// 2*pi in float64.
 const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
+/// pi in float32, which is a little more than pi.
+const PI: f32 = std::f32::consts::PI;
 
 /// `x` minus the multiple of 2*pi nearest to it, in [-pi, pi] (to float32
 /// rounding): what `np.angle(np.exp(1j * x))` computes up to the last bits.
@@ -23,7 +25,8 @@ pub fn wrap(x: f32) -> f32 {
     if turns == 0.0 {
         x as f32
     } else {
-        (x - TWO_PI * turns) as f32
+        // the turns of a huge phase are not known to the nearest one
+        ((x - TWO_PI * turns) as f32).clamp(-PI, PI)
     }
 }
 
@@ -37,7 +40,6 @@ pub fn wrap_phase(phase: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::PI;
 
     #[test]
     fn phase_in_range_is_unchanged() {
@@ -65,6 +67,9 @@ mod tests {
             let w = wrap(x);
             assert!(w.abs() <= PI, "{x} -> {w}");
             x += 0.37;
+        }
+        for x in [1e13f32, -3e20, f32::MAX] {
+            assert!(wrap(x).abs() <= PI, "{x} -> {}", wrap(x));
         }
     }
 

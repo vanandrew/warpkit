@@ -1070,3 +1070,88 @@ def test_voxel_size_is_that_of_the_affine():
         np.testing.assert_allclose(maps.get_fdata(), size, rtol=1e-6)
         back = displacement_maps_to_field_maps(maps, 0.05, direction)
         np.testing.assert_allclose(back.get_fdata(), 20.0, rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# thin volumes, NaN, and errors before any work
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_slices", [1, 3, 4])
+def test_thin_volumes_can_be_masked(test_data, n_slices):
+    def middle(images):
+        return [
+            nib.Nifti1Image(
+                np.asarray(i.dataobj[:, :, 18 : 18 + n_slices, :2]), i.affine
+            )
+            for i in images
+        ]
+
+    phase, mag = middle(test_data["phase"]), middle(test_data["mag"])
+    _, masks = unwrap_phases(phase, mag, test_data["tes"])
+    inside = np.asarray(masks.dataobj) > 0
+    assert 0.1 < inside.mean() < 0.9
+
+
+def test_nan_outside_the_masks_does_not_stop_the_filters():
+    rng = np.random.default_rng(0)
+    shape = (8, 8, 6, 12)
+    masks = np.zeros(shape, np.int8)
+    masks[2:6, 2:6, 1:5] = 2
+    masks[1, 2:6, 1:5] = 1
+    phase = [rng.normal(0, 1, shape).astype(np.float32) * (masks > 0) for _ in range(2)]
+    mag = [nib.Nifti1Image(np.ones(shape, np.float32), np.eye(4))] * 2
+
+    def fit(fill):
+        echoes = [np.where(masks > 0, p, fill).astype(np.float32) for p in phase]
+        return compute_field_maps(
+            [nib.Nifti1Image(p, np.eye(4)) for p in echoes],
+            nib.Nifti1Image(masks, np.eye(4)),
+            mag,
+            [10.0, 20.0],
+        ).get_fdata()
+
+    np.testing.assert_array_equal(fit(np.nan), fit(0.0))
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"tes": [10.0, 20.0, 30.0]}, "Number of echo times"),
+        ({"frames": [99]}, "out of range"),
+        ({"border_filt": (1,)}, "border_filt must have 2 numbers"),
+        ({"border_filt": (1, 2.5)}, "border_filt must be a whole number; got 2.5"),
+        ({"svd_filt": 3.0}, "svd_filt must be a whole number"),
+        ({"mask": np.ones((3, 3, 3), np.uint8)}, "mask has shape"),
+    ],
+)
+def test_wrong_inputs_are_found_before_decompressing(monkeypatch, change, match):
+    def fail(*_args):
+        raise AssertionError("the inputs were decompressed")
+
+    monkeypatch.setattr(unwrap_module, "_decompressed_inputs", fail)
+    img = nib.Nifti1Image(np.zeros((8, 8, 8, 2), np.float32), np.eye(4))
+    if "mask" in change:
+        mask = nib.Nifti1Image(change["mask"], np.eye(4))
+        change = {"mask": mask, "automask": False}
+    arguments: dict[str, Any] = {"tes": [10.0, 20.0], **change}
+    with pytest.raises(ValueError, match=match):
+        unwrap_and_compute_field_maps([img, img], [img, img], **arguments)
+
+
+def test_no_sidecars_are_an_error():
+    with pytest.raises(ValueError, match="no metadata sidecar"):
+        load_acquisition_from_metadata([])
+
+
+def test_debug_images_are_numbered_by_frame(test_data, tmp_path):
+    n_frames = test_data["phase"][0].shape[3]
+    unwrap_phases(
+        test_data["phase"],
+        test_data["mag"],
+        test_data["tes"],
+        frames=[3, -1],
+        debug=DebugOptions(directory=tmp_path, save=["difference"]),
+    )
+    names = {path.name for path in tmp_path.iterdir()}
+    assert names == {"ud3.nii", f"ud{n_frames - 1}.nii"}
