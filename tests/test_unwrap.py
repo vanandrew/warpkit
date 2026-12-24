@@ -1168,3 +1168,51 @@ def test_field_maps_do_not_depend_on_the_phase_units(test_data):
     np.testing.assert_array_equal(
         np.asarray(result.dataobj), np.asarray(expected.dataobj)
     )
+
+
+@pytest.mark.parametrize(
+    ("lows", "highs", "expected"),
+    [
+        ([-10, -10, -9], [9, 10, 10], (-10, 10)),
+        # in one echo nothing wraps, and the others just miss the ends
+        ([-9.9, -9.7, -9.8], [5.0, 9.7, 9.8], (-9.9, 9.8)),
+        # as many echoes at each of two values
+        ([-9, -9, -10, -10], [5, 5, 10, 10], (-10, 10)),
+        # one echo with an odd value
+        ([-99, -10, -10], [99, 10, 10], (-10, 10)),
+    ],
+)
+def test_phase_range_is_that_of_the_scanner(lows, highs, expected):
+    from warpkit.unwrap import _phase_range
+
+    ends = np.stack([lows, highs], axis=-1).astype(np.float64)
+    images = []
+    for number, (low, high) in enumerate(ends):
+        # first a frame without finite values, and one that is constant in each echo
+        frames = [np.full(27, np.nan), np.full(27, number), np.linspace(low, high, 27)]
+        data = np.stack(frames, axis=-1).reshape(3, 3, 3, 3)
+        images.append(nib.Nifti1Image(data, np.eye(4)))
+    assert _phase_range(images, [0, 1, 2], in_radians=False) == expected
+
+
+def test_an_echo_without_wraps_does_not_set_the_phase_range():
+    """Field maps are right although no two echoes have the same highest phase."""
+    shape, tes = (24, 24, 16), [10.0, 30.0, 50.0]
+    grid = np.stack(np.meshgrid(*[np.linspace(-1, 1, n) for n in shape], indexing="ij"))
+    inside = (grid**2).sum(0) < 0.8
+    field = 24.0 * np.exp(-((grid - 0.2) ** 2).sum(0))
+    mag, phase = [], []
+    for te in tes:
+        angle = 2 * np.pi * field * te / 1000
+        wrapped = (angle + np.pi) % (2 * np.pi) - np.pi
+        wrapped = np.where(inside, wrapped, 0) * 4096 / np.pi
+        strength = np.where(inside, 1000.0 * np.exp(-te / 40), 1.0)
+        for images, data in ((phase, wrapped), (mag, strength)):
+            data = data[..., np.newaxis].astype(np.float32)
+            images.append(nib.Nifti1Image(data, np.eye(4)))
+    assert len({float(np.asarray(p.dataobj).max()) for p in phase}) == 3
+    mask = nib.Nifti1Image(inside.astype(np.uint8), np.eye(4))
+    imgs, masks = unwrap_phases(phase, mag, tes, mask=mask, automask=False)
+    maps = compute_field_maps(imgs, masks, mag, tes, filtering=False)
+    error = np.abs(np.asarray(maps.dataobj)[..., 0] - field)[inside]
+    assert error.max() < 0.1

@@ -12,7 +12,8 @@ the handling of input files (``_inputs``) are in private modules.
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -22,7 +23,6 @@ import nibabel as nib
 import numpy as np
 import numpy.typing as npt
 from scipy.ndimage import generate_binary_structure
-from scipy.stats import mode
 
 from ._core import (
     average_frame_groups,
@@ -433,13 +433,27 @@ def compute_field_map(
     return b0
 
 
+def _shared_end(
+    ends: Sequence[float], extreme: Callable[[Iterable[float]], float]
+) -> float:
+    """Return the value that most echoes end at, the ``extreme`` one of several.
+
+    ``ends`` has the lowest or the highest phase of each echo. Wrapped phase reaches
+    both ends of its range, but an echo in which nothing wraps may not.
+    """
+    counts = Counter(ends)
+    most = max(counts.values())
+    return extreme(value for value, count in counts.items() if count == most)
+
+
 def _phase_range(
     phase: list[nib.Nifti1Image], frames: Sequence[int], in_radians: bool
 ) -> tuple[float, float] | None:
     """Return the values that stand for -pi and pi, or None for phase in radians.
 
     They are the most common minimum and maximum across echoes of the first of
-    ``frames`` in which they differ. NaN and infinite values are left out.
+    ``frames`` in which they differ; of several as common, the lowest minimum and
+    the highest maximum. NaN and infinite values are left out.
 
     Raises
     ------
@@ -449,15 +463,18 @@ def _phase_range(
     """
 
     # dropped volumes may have a constant phase, or none
-    ranges: tuple[list[Any], list[Any]] | None = None
+    ranges: tuple[list[float], list[float]] | None = None
     low = high = 0.0
     for frame in frames:
         echoes = [_read_slice(p.dataobj, (..., frame)) for p in phase]
         echoes = [e[np.isfinite(e)] for e in echoes]
         if any(e.size == 0 for e in echoes):
             continue
-        ranges = [e.min() for e in echoes], [e.max() for e in echoes]
-        low, high = (float(mode(ends, keepdims=False).mode) for ends in ranges)
+        ranges = [float(e.min()) for e in echoes], [float(e.max()) for e in echoes]
+        if ranges[0] == ranges[1]:
+            low = high = ranges[0][0]
+            continue
+        low, high = _shared_end(ranges[0], min), _shared_end(ranges[1], max)
         if low != high:
             break
     if ranges is None:
@@ -465,7 +482,7 @@ def _phase_range(
 
     if in_radians:
         for lowest, highest in zip(*ranges, strict=True):
-            if float(highest) - float(lowest) > 2 * np.pi * 1.01:
+            if highest - lowest > 2 * np.pi * 1.01:
                 raise ValueError(
                     f"the phase goes from {lowest:g} to {highest:g}, which is more "
                     "than 2*pi, so it is not wrapped phase in radians; leave out "
@@ -800,7 +817,8 @@ def unwrap_phases(
 
     Input phase may be in any linear units: it is rescaled to ``[-pi, pi]``
     using the most common minimum and maximum across echoes of the first
-    requested frame that is not constant, unless ``phase_in_radians`` is True. NaN and infinite
+    requested frame that is not constant (of several as common, the lowest minimum
+    and the highest maximum), unless ``phase_in_radians`` is True. NaN and infinite
     values in the phase or magnitude are taken as 0, with a warning. A frame
     without signal inside its mask comes out as 0, also with a warning.
 
