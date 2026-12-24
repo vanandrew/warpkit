@@ -78,7 +78,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
 - `python/warpkit/unwrap.py` — the MEDIC steps up to the native field maps.
   Its parts are `_phase_offset.py` (MCPC-3D-S and branch selection),
   `_svd_filter.py` and `_inputs.py` (affine checks, frame selection,
-  decompression). Frames run on threads (`concurrency.run_executor`).
+  decompression). Frames run on threads (`concurrency.run_executor`), which also
+  read them: with `decompress=False`, `FrameReader` shares the work of
+  decompressing among them. `_binary_dilation` with `iterations=0` floods the
+  volume, so a dilation of 0 must skip it.
   Memory: a run of 10,000 frames must fit, so MEDIC may hold about one float32
   series per echo and no more. `_correct_and_fit` therefore corrects and fits
   a frame in one go and puts its field map where its last echo was; brain masks
@@ -94,6 +97,10 @@ A mixed Python/Rust project built by maturin: `Cargo.toml` and
   run. Frames go in batches that share each read of the first echo. Rounding
   depends on the batch, so the batches for the comparison are fixed; those for the
   sums, which are exact, follow the number of CPUs.
+- `python/warpkit/scripts/_outputs.py` — `save_series` writes the images of
+  `wk-medic`, `wk-unwrap-phase` and `wk-compute-fieldmap`. With `--compress` it
+  goes through `FrameWriter`; the file must decompress to the same bytes as the
+  `.nii`.
 - `python/warpkit/debug.py` — `DebugOptions` (which intermediate images to
   save, where, and which stages to skip), passed down as an argument; there is
   no global debug state. `debug=True` and `--debug` are shorthands. Saving

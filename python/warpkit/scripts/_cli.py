@@ -3,7 +3,8 @@
 Provides builders for options that are defined identically in several
 ``wk-*`` scripts: ``--version``, ``-n/--n-cpus``, the EPI
 ``--total-readout-time`` / ``--phase-encoding-direction`` pair,
-``--phase-in-radians``, ``-v/--verbose``, and the ``--debug`` family. Also words errors about ``--frame`` for the command line.
+``--phase-in-radians``, ``-z/--compress``, the masking and SVD settings,
+``-v/--verbose``, and the ``--debug`` family. Also words errors for the command line.
 """
 
 # Args whose help text is worded per script (``--magnitude``, ``--metadata``,
@@ -105,6 +106,65 @@ def add_phase_in_radians_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_compress_arg(parser: argparse.ArgumentParser) -> None:
+    """Add the ``-z/--compress`` option to an argument parser.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the option to; modified in place.
+    """
+    parser.add_argument(
+        "-z",
+        "--compress",
+        action="store_true",
+        help="Write the outputs as .nii.gz instead of .nii.",
+    )
+
+
+def add_unwrap_args(parser: argparse.ArgumentParser) -> None:
+    """Add the settings of the phase unwrapping to an argument parser.
+
+    They are ``--mask``, ``--automask-dilation`` and ``--temporal-threshold``.
+
+    Parameters
+    ----------
+    parser : argparse.ArgumentParser
+        Parser to add the options to; modified in place.
+    """
+    parser.add_argument(
+        "--mask",
+        metavar="FILE",
+        help=(
+            "Mask of the voxels to process, on the grid of the phase: 3D, or 4D "
+            "with a mask for each frame. By default a mask is made from the data "
+            "of each frame."
+        ),
+    )
+    parser.add_argument(
+        "--automask-dilation",
+        type=int,
+        default=3,
+        metavar="N",
+        help=(
+            "Voxels by which the mask made for each frame is grown (default: 3). "
+            "Raise it if the edge of the brain is cut off; 0 turns it off. Not "
+            "used with --mask."
+        ),
+    )
+    parser.add_argument(
+        "--temporal-threshold",
+        type=float,
+        default=0.98,
+        metavar="R",
+        help=(
+            "How alike two frames must be, as a correlation, to be used to correct "
+            "each other's unwrapping errors (default: 0.98). Lower it if a run "
+            "with much motion leaves jumps between frames."
+        ),
+    )
+
+
 def add_trt_pe_args(parser: argparse.ArgumentParser) -> None:
     """Add the ``--total-readout-time`` and ``--phase-encoding-direction`` options.
 
@@ -180,8 +240,11 @@ def add_svd_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def name_svd_flags(message: str) -> str:
-    """Name the options of :func:`add_svd_args` in an error about them.
+def name_flags(message: str) -> str:
+    """Name command-line options in an error about the arguments they set.
+
+    Covers the options of :func:`add_svd_args`, :func:`add_unwrap_args` and
+    :func:`add_phase_in_radians_arg`.
 
     Parameters
     ----------
@@ -193,9 +256,16 @@ def name_svd_flags(message: str) -> str:
     str
         The message, worded for the command line.
     """
-    for name in ("border_filt", "border_fwhm", "svd_filt"):
+    for name in (
+        "border_filt",
+        "border_fwhm",
+        "svd_filt",
+        "automask_dilation",
+        "temporal_threshold",
+        "phase_in_radians",
+    ):
         message = message.replace(name, "--" + name.replace("_", "-"))
-    return message
+    return f"--{message}" if message.startswith("mask ") else message
 
 
 def add_debug_args(parser: argparse.ArgumentParser, stages: Sequence[str]) -> None:

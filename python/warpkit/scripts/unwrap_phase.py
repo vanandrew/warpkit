@@ -9,7 +9,6 @@ Python entry point; :func:`main` is the command-line interface.
 from __future__ import annotations
 
 import argparse
-import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -23,22 +22,25 @@ from warpkit.unwrap import unwrap_phases
 
 from . import epilog
 from ._cli import (
+    add_compress_arg,
     add_debug_args,
     add_n_cpus_arg,
     add_phase_in_radians_arg,
+    add_unwrap_args,
     add_verbose_arg,
     add_version_arg,
     debug_from_args,
+    name_flags,
     start_logging,
 )
 from ._metadata import (
+    ensure_image,
     ensure_images,
     frames_without_noise,
     log_inputs,
     resolve_acquisition,
 )
-
-logger = logging.getLogger(__name__)
+from ._outputs import save_series
 
 # the stages of warpkit.debug.DEBUG_STAGES that are part of phase unwrapping
 _STAGES = ("temporal",)
@@ -63,6 +65,10 @@ class UnwrapPhaseResult:
         ...).
     masks : Path
         Absolute path of the per-frame mask NIfTI (``<out_prefix>_masks.nii``).
+
+    Notes
+    -----
+    Compressed files end in ``.nii.gz``.
     """
 
     unwrapped: list[Path]
@@ -81,6 +87,10 @@ def unwrap_phase(
     n_cpus: int | None = None,
     debug: bool | DebugOptions = False,
     phase_in_radians: bool = False,
+    mask: PathLike[str] | str | nib.Nifti1Image | None = None,
+    automask_dilation: int = 3,
+    temporal_threshold: float = 0.98,
+    compress: bool = False,
 ) -> UnwrapPhaseResult:
     """Unwrap multi-echo phase with ROMEO and write the results.
 
@@ -118,6 +128,19 @@ def unwrap_phase(
     phase_in_radians : bool, default False
         Whether the phase is in radians already. It is then used as it is;
         otherwise it is rescaled to ``[-pi, pi]``.
+    mask : PathLike[str] or str or nib.Nifti1Image or None, optional
+        Mask of the voxels to unwrap, those that are not 0, on the grid of the
+        phase: 3D for all frames, or 4D with as many frames. By default a mask is
+        made from the data of each frame. A mask given here has no border region.
+    automask_dilation : int, default 3
+        Number of voxels by which the mask made for each frame is grown into its
+        border region; 0 for no border. Not used with ``mask``.
+    temporal_threshold : float, default 0.98
+        Minimum correlation, over the brain, between the first echo of a frame
+        and of another for the temporal consistency step to average them. At
+        least -1 and below 1.
+    compress : bool, default False
+        Whether to write ``.nii.gz`` files instead of ``.nii``.
 
     Returns
     -------
@@ -125,7 +148,7 @@ def unwrap_phase(
         Absolute paths of the written files. Each unwrapped-phase image is 4D
         ``(x, y, z, n_frames)`` in radians. The mask image has the same shape;
         0 marks voxels outside the mask, 1 the dilated border and 2 the brain
-        core.
+        core. With ``mask``, 1 marks all voxels inside it.
 
     Raises
     ------
@@ -133,7 +156,9 @@ def unwrap_phase(
         If the numbers of phase images, magnitude images, sidecars or echo
         times differ; if both or neither of ``metadata`` and ``tes`` are
         given; if a sidecar lacks ``EchoTime``; if ``noise_frames`` is
-        negative or incompatible with the image shapes; or if
+        negative or incompatible with the image shapes; if ``mask`` does not fit
+        the images or is 3D and empty; if ``automask_dilation`` is negative; if
+        ``temporal_threshold`` is out of range; or if
         ``phase_in_radians`` is True but the phase spans more than 2*pi.
 
     See Also
@@ -171,23 +196,23 @@ def unwrap_phase(
         phase_data,
         mag_data,
         list(tes_ms),
+        mask=None if mask is None else ensure_image(mask),
+        automask=mask is None,
+        automask_dilation=automask_dilation,
         frames=frames,
         n_cpus=n_cpus,
         debug=debug,
         phase_in_radians=phase_in_radians,
+        temporal_threshold=temporal_threshold,
     )
 
-    out_prefix_str = str(out_prefix)
-    unwrapped_paths: list[Path] = []
-    for i_echo, img in enumerate(unwrapped_imgs, start=1):
-        out_path = Path(f"{out_prefix_str}_unwrapped_echo-{i_echo:02d}.nii").resolve()
-        img.to_filename(str(out_path))
-        logger.info("Saved %s", out_path)
-        unwrapped_paths.append(out_path)
-    masks_path = Path(f"{out_prefix_str}_masks.nii").resolve()
-    masks_img.to_filename(str(masks_path))
-    logger.info("Saved %s", masks_path)
-    return UnwrapPhaseResult(unwrapped=unwrapped_paths, masks=masks_path)
+    return UnwrapPhaseResult(
+        unwrapped=[
+            save_series(img, f"{out_prefix}_unwrapped_echo-{i_echo:02d}", compress)
+            for i_echo, img in enumerate(unwrapped_imgs, start=1)
+        ],
+        masks=save_series(masks_img, f"{out_prefix}_masks", compress),
+    )
 
 
 def main() -> None:
@@ -235,6 +260,8 @@ def main() -> None:
     parser.add_argument(
         "-f", "--noiseframes", type=int, default=0, help="Number of noise frames"
     )
+    add_compress_arg(parser)
+    add_unwrap_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_phase_in_radians_arg(parser)
     add_verbose_arg(parser)
@@ -254,6 +281,10 @@ def main() -> None:
             n_cpus=args.n_cpus,
             debug=debug_from_args(args, _STAGES),
             phase_in_radians=args.phase_in_radians,
+            mask=args.mask,
+            automask_dilation=args.automask_dilation,
+            temporal_threshold=args.temporal_threshold,
+            compress=args.compress,
         )
     except ValueError as e:
-        parser.error(str(e).replace("phase_in_radians", "--phase-in-radians"))
+        parser.error(name_flags(str(e)))

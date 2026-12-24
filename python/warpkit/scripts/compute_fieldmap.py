@@ -22,12 +22,13 @@ from warpkit.utilities import reconstruct_displacement_and_field_maps
 
 from . import epilog
 from ._cli import (
+    add_compress_arg,
     add_n_cpus_arg,
     add_svd_args,
     add_trt_pe_args,
     add_verbose_arg,
     add_version_arg,
-    name_svd_flags,
+    name_flags,
     start_logging,
 )
 from ._metadata import ensure_image, ensure_images, log_inputs, resolve_acquisition
@@ -52,6 +53,7 @@ def compute_fieldmap(
     svd_filt: int = 10,
     n_cpus: int | None = None,
     border_fwhm: float = 4.0,
+    compress: bool = False,
 ) -> ComputeFieldmapResult:
     """Compute field maps and displacement maps from unwrapped multi-echo phase.
 
@@ -100,6 +102,8 @@ def compute_fieldmap(
         Width (FWHM) in mm of the Gaussian that smooths the field maps for the
         border filter. 0 turns the smoothing off. Converted to voxels with the
         voxel size along the first axis.
+    compress : bool, default False
+        Whether to write ``.nii.gz`` files instead of ``.nii``.
 
     Returns
     -------
@@ -108,6 +112,7 @@ def compute_fieldmap(
         field maps in Hz (``<out_prefix>_fieldmaps_native.nii``), the
         displacement maps in mm (``<out_prefix>_displacementmaps.nii``) and
         the undistorted-space field maps in Hz (``<out_prefix>_fieldmaps.nii``).
+        With ``compress`` they end in ``.nii.gz``.
         ``ComputeFieldmapResult`` is the same type that
         :func:`~warpkit.scripts.medic.medic` returns.
 
@@ -173,7 +178,7 @@ def compute_fieldmap(
         fmaps_native, trt, ped, n_cpus=n_cpus
     )
 
-    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps)
+    return write_medic_outputs(out_prefix, fmaps_native, dmaps, fmaps, compress)
 
 
 def main() -> None:
@@ -238,6 +243,7 @@ def main() -> None:
         required=True,
         help="Prefix for output field maps and displacement maps.",
     )
+    add_compress_arg(parser)
     add_svd_args(parser)
     add_n_cpus_arg(parser, default="4")
     add_verbose_arg(parser)
@@ -259,6 +265,7 @@ def main() -> None:
             svd_filt=args.svd_filt,
             border_fwhm=args.border_fwhm,
             n_cpus=args.n_cpus,
+            compress=args.compress,
         )
     except ValueError as e:
-        parser.error(name_svd_flags(str(e)))
+        parser.error(name_flags(str(e)))

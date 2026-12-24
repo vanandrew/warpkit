@@ -1,5 +1,6 @@
 """What MEDIC accepts, what it says about the rest, and what it saves."""
 
+import gzip
 import logging
 import tracemalloc
 from typing import Any
@@ -9,17 +10,24 @@ import numpy as np
 import pytest
 
 import warpkit.distortion as distortion
+import warpkit.unwrap as unwrap_module
 from warpkit._svd_filter import svd_filtering
 from warpkit.debug import DebugOptions, DebugWriter
 from warpkit.distortion import medic
 from warpkit.scripts._metadata import frames_without_noise
 from warpkit.scripts._warp_io import write_output
+from warpkit.scripts.compute_fieldmap import compute_fieldmap
 from warpkit.scripts.compute_fieldmap import main as compute_fieldmap_main
 from warpkit.scripts.convert_fieldmap import convert_fieldmap
 from warpkit.scripts.medic import main as medic_main
 from warpkit.scripts.medic import medic as medic_to_files
+from warpkit.scripts.unwrap_phase import main as unwrap_main
 from warpkit.scripts.unwrap_phase import unwrap_phase as unwrap_to_files
-from warpkit.unwrap import compute_field_maps, unwrap_phases
+from warpkit.unwrap import (
+    compute_field_maps,
+    unwrap_and_compute_field_maps,
+    unwrap_phases,
+)
 from warpkit.utilities import (
     compute_jacobian_determinant,
     displacement_field_to_map,
@@ -440,3 +448,206 @@ def test_border_fwhm_sets_the_smoothing():
     np.testing.assert_allclose(run(data, 2.0, border_fwhm=0), data, atol=1e-4)
     border = [run(data, 2.0, border_fwhm=w)[:2].std() for w in (0, 2, 4, 8)]
     assert border == sorted(border, reverse=True)
+
+
+# ---------------------------------------------------------------------------
+# masks, thresholds, compression
+# ---------------------------------------------------------------------------
+
+FRAMES = [0, 1, 2]
+OUTPUTS = ("fieldmaps_native", "displacementmaps", "fieldmaps")
+
+
+def _box_mask(img) -> np.ndarray:
+    mask = np.zeros(img.shape[:3], dtype=np.uint8)
+    mask[tuple(slice(n // 4, -(n // 4)) for n in mask.shape)] = 1
+    return mask
+
+
+def _data(path) -> np.ndarray:
+    return np.asarray(nib.Nifti1Image.from_filename(path).dataobj)
+
+
+def test_medic_command_passes_on_the_unwrapping_settings(
+    monkeypatch, test_data_paths, tmp_path
+):
+    given = {}
+
+    def record(*args, **kwargs):
+        given.update(kwargs)
+        raise ValueError("mask is wrong; so are automask_dilation, svd_filt")
+
+    monkeypatch.setattr("warpkit.scripts.medic._medic_distortion", record)
+    path = test_data_paths["mag"][0]
+    changed = ["--automask-dilation", "0", "--temporal-threshold", "0.9"]
+    changed += ["--no-decompress", "--mask", path]
+    for options, expected in (
+        ([], (None, 3, 0.98, True)),
+        (changed, (path, 0, 0.9, False)),
+    ):
+        command = _medic_command(test_data_paths, tmp_path / "out", *options)
+        monkeypatch.setattr("sys.argv", command)
+        with pytest.raises(SystemExit):
+            medic_main()
+        mask = given["mask"] and given["mask"].get_filename()
+        names = ("automask_dilation", "temporal_threshold", "decompress")
+        assert (mask, *(given[name] for name in names)) == expected
+
+
+@pytest.mark.parametrize("command", ["wk-medic", "wk-unwrap-phase"])
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--automask-dilation", "-1"], "--automask-dilation must be 0 voxels or more"),
+        (["--temporal-threshold", "1"], "--temporal-threshold must be at least -1"),
+        (["--temporal-threshold", "nan"], "--temporal-threshold must be at least -1"),
+        (["--mask", "empty.nii"], "--mask is empty"),
+        (["--mask", "small.nii"], "--mask has shape (2, 2, 2), which does not fit"),
+        (["--mask", "moved.nii"], "--mask has another affine"),
+    ],
+)
+def test_invalid_unwrapping_settings_are_errors(
+    monkeypatch, capsys, test_data, test_data_paths, tmp_path, command, options, message
+):
+    grid = test_data["phase"][0]
+    empty = np.zeros(grid.shape[:3], dtype=np.uint8)
+    moved = grid.affine + np.eye(4)[:, [3, 0, 1, 2]]
+    for name, data, affine in (
+        ("empty", empty, grid.affine),
+        ("small", empty[:2, :2, :2], grid.affine),
+        ("moved", empty + 1, moved),
+    ):
+        nib.Nifti1Image(data, affine).to_filename(tmp_path / f"{name}.nii")
+    monkeypatch.chdir(tmp_path)
+    argv = _medic_command(test_data_paths, tmp_path / "out", *options)
+    monkeypatch.setattr("sys.argv", [command, *argv[1:]])
+    with pytest.raises(SystemExit):
+        (medic_main if command == "wk-medic" else unwrap_main)()
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("frame_axis", [None, 1, "all"])
+def test_a_mask_replaces_the_automask(test_data, acquisition, frame_axis):
+    phase, mag = test_data["phase"], test_data["mag"]
+    box = _box_mask(phase[0])
+    data = box
+    if frame_axis is not None:
+        n = 1 if frame_axis == 1 else phase[0].shape[3]
+        data = np.repeat(box[..., np.newaxis], n, axis=3)
+    mask = nib.Nifti1Image(data, phase[0].affine)
+    _, masks = unwrap_phases(
+        phase, mag, test_data["tes"], mask=mask, automask=False, frames=FRAMES
+    )
+    for t in range(len(FRAMES)):
+        np.testing.assert_array_equal(np.asarray(masks.dataobj)[..., t], box)
+    native = medic(phase, mag, frames=FRAMES, mask=mask, **acquisition)[0]
+    values = np.asarray(native.dataobj)
+    assert np.any(values[box > 0]) and not np.any(values[box == 0])
+
+
+def test_each_frame_can_have_its_own_mask(test_data):
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    data = np.zeros(phase[0].shape, dtype=np.uint8)
+    for t in range(data.shape[-1]):
+        data[t + 2 : t + 12, ..., t] = 1
+    mask = nib.Nifti1Image(data, phase[0].affine)
+    frames = [4, 1]
+    _, masks = unwrap_phases(phase, mag, tes, mask=mask, automask=False, frames=frames)
+    np.testing.assert_array_equal(np.asarray(masks.dataobj), data[..., frames])
+
+
+def test_automask_dilation_grows_the_mask(test_data):
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    masks = [
+        np.asarray(
+            unwrap_phases(phase, mag, tes, frames=[0], automask_dilation=n)[1].dataobj
+        )
+        for n in (0, 1, 3)
+    ]
+    # the core is the same, and without dilation there is nothing else
+    for mask in masks:
+        np.testing.assert_array_equal(mask == 2, masks[0] == 2)
+    sizes = [np.count_nonzero(mask) for mask in masks]
+    assert np.count_nonzero(masks[0] == 1) == 0
+    assert 0 < sizes[0] < sizes[1] < sizes[2]
+
+
+def test_temporal_threshold_sets_which_frames_are_averaged(test_data, monkeypatch):
+    phase, mag, tes = (test_data[k] for k in ("phase", "mag", "tes"))
+    thresholds = []
+    original = unwrap_module.FrameGroups
+
+    def record(echo_1, masks, threshold):
+        thresholds.append(threshold)
+        return original(echo_1, masks, threshold)
+
+    monkeypatch.setattr(unwrap_module, "FrameGroups", record)
+    unwrap_phases(phase, mag, tes, frames=FRAMES)
+    unwrap_phases(phase, mag, tes, frames=FRAMES, temporal_threshold=0.5)
+    unwrap_and_compute_field_maps(
+        phase, mag, tes, frames=FRAMES, temporal_threshold=0.6
+    )
+    options = DebugOptions(save=())
+    medic(phase, mag, tes, 0.05, "j", FRAMES, temporal_threshold=0.7, debug=options)
+    assert thresholds == [0.98, 0.5, 0.6, 0.7]
+
+
+@pytest.mark.parametrize("frames", [None, [0, 1, 2], [3, 1]])
+def test_reading_compressed_inputs_changes_nothing(
+    test_data, tmp_path, monkeypatch, frames
+):
+    phase, mag = [], []
+    for name, images in (("phase", phase), ("mag", mag)):
+        for i, img in enumerate(test_data[name]):
+            img.slicer[..., :5].to_filename(tmp_path / f"{name}{i}.nii.gz")
+            images.append(nib.Nifti1Image.from_filename(tmp_path / f"{name}{i}.nii.gz"))
+    tes = test_data["tes"]
+    expected = medic(phase, mag, tes, 0.05, "j", frames)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("an input was decompressed")
+
+    monkeypatch.setattr(unwrap_module, "_decompressed_inputs", fail)
+    result = medic(phase, mag, tes, 0.05, "j", frames, decompress=False)
+    for a, b in zip(result, expected, strict=True):
+        np.testing.assert_array_equal(np.asarray(a.dataobj), np.asarray(b.dataobj))
+
+
+def test_compressed_outputs_hold_the_same_files(
+    monkeypatch, test_data, test_data_paths, acquisition, tmp_path
+):
+    phase, mag = test_data["phase"], test_data["mag"]
+    n_noise = str(phase[0].shape[3] - len(FRAMES))
+    options = ["-f", n_noise]
+
+    def run(main, name, prefix, *extra):
+        command = _medic_command(test_data_paths, tmp_path / prefix, *options, *extra)
+        monkeypatch.setattr("sys.argv", [name, *command[1:]])
+        main()
+
+    run(medic_main, "wk-medic", "plain")
+    run(medic_main, "wk-medic", "small", "-z")
+    run(unwrap_main, "wk-unwrap-phase", "plain")
+    run(unwrap_main, "wk-unwrap-phase", "small", "--compress")
+    echoes = [f"unwrapped_echo-{i:02d}" for i in range(1, len(phase) + 1)]
+    names = [*OUTPUTS, *echoes, "masks"]
+    for name in names:
+        with gzip.open(tmp_path / f"small_{name}.nii.gz") as file:
+            assert file.read() == (tmp_path / f"plain_{name}.nii").read_bytes()
+        assert not (tmp_path / f"small_{name}.nii").exists()
+
+    first = [m.slicer[..., : len(FRAMES)] for m in mag]
+    result = compute_fieldmap(
+        unwrapped=[tmp_path / f"small_{name}.nii.gz" for name in echoes],
+        magnitude=first,
+        masks=tmp_path / "small_masks.nii.gz",
+        out_prefix=tmp_path / "stages",
+        compress=True,
+        **acquisition,
+    )
+    paths = (result.fieldmap_native, result.displacement_map, result.fieldmap)
+    assert [p.name for p in paths] == [f"stages_{name}.nii.gz" for name in OUTPUTS]
+    for path, name in zip(paths, OUTPUTS, strict=True):
+        np.testing.assert_array_equal(
+            _data(path), _data(tmp_path / f"plain_{name}.nii")
+        )
