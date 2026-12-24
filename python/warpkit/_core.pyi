@@ -752,7 +752,8 @@ def romeo_unwrap3d(
     maxseeds : int, default 1
         Maximum number of seed voxels (capped at 255). Extra seeds are placed
         when the region growth reaches low-quality edges, which helps with
-        regions that are poorly connected to the rest of the volume.
+        regions that are poorly connected to the rest of the volume. The regions
+        grown from different seeds can end up whole turns apart.
     merge_regions : bool, default False
         Not supported; must be False.
     correct_regions : bool, default False
