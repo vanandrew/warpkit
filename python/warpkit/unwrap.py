@@ -762,6 +762,8 @@ def _unwrap_frames(
     ) -> Callable[[int], npt.NDArray[Any]]:
         """Return a function that reads a frame of every echo."""
         if not in_order:
+            for img in imgs:
+                _check_gzip(img.dataobj)
             return lambda frame: _read_echoes(imgs, frame)
         readers = [files.enter_context(FrameReader(img.dataobj)) for img in imgs]
         return lambda frame: _stack_echoes([r.read(frame) for r in readers])

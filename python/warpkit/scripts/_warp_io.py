@@ -429,7 +429,7 @@ def check_outputs(
             f"got {n_out} --output path(s) for {n} frame(s); must be 1 "
             f"(bundle into a single file) or {n} (one per frame)"
         )
-    completed = [complete_path(Path(path).resolve()) for path in out_paths]
+    completed = [complete_path(path) for path in out_paths]
     check_distinct_paths(completed)
     return completed
 

@@ -42,11 +42,12 @@ _GZIP_LAST_BLOCK = b"\x03\x00"
 
 
 def complete_path(path: PathLike[str] | str) -> Path:
-    """Return the path that nibabel saves an image to when given ``path``.
+    """Return the absolute path that nibabel saves an image to when given ``path``.
 
-    ``.nii`` is added if there is no extension, and a link is followed. An existing file
-    is replaced by a new one, not written to, so the user must be able to write in its
-    folder.
+    ``.nii`` is added if there is no extension. If the path is a link, it is returned
+    as such, because its name decides the format and not that of the file it leads to.
+    An existing file is replaced by a new one, not written to, so the user must be able
+    to write in its folder.
 
     Raises
     ------
@@ -59,8 +60,7 @@ def complete_path(path: PathLike[str] | str) -> Path:
         filename = file_map["image"].filename
         assert filename is not None  # made from a path
         completed = Path(filename)
-        if completed.is_symlink():
-            completed = completed.resolve()
+        completed = completed.parent.resolve() / completed.name
         if completed.suffix.lower() == ".zst":
             raise ImageFileError("needs a package that may not be installed")
     except ImageFileError:
@@ -69,28 +69,36 @@ def complete_path(path: PathLike[str] | str) -> Path:
         ) from None
     if completed.is_dir():
         raise ValueError(f"cannot write output {completed}: it is a folder")
-    if not completed.parent.is_dir():
-        raise ValueError(f"the output folder does not exist: {completed.parent}")
+    target = _follow_link(completed)
+    if not target.parent.is_dir():
+        raise ValueError(f"the output folder does not exist: {target.parent}")
     # replacing a file takes no permission for the file itself, but one that is
     # write-protected is not to be lost
-    if (completed.exists() and not os.access(completed, os.W_OK)) or not os.access(
-        completed.parent, os.W_OK
+    if (target.exists() and not os.access(target, os.W_OK)) or not os.access(
+        target.parent, os.W_OK
     ):
         raise ValueError(f"no permission to write output {completed}")
     return completed
 
 
-def _create_temporary(path: Path) -> Path:
-    """Create an empty file next to ``path``, to replace it when complete.
+def _follow_link(path: Path) -> Path:
+    """Return the file that is replaced when an image is saved to ``path``."""
+    return path.resolve() if path.is_symlink() else path
 
-    It gets the permissions and, if possible, the group of an existing ``path``.
+
+def _create_temporary(path: Path) -> tuple[Path, Path]:
+    """Create an empty file, to replace the one at ``path`` when complete.
+
+    Returns its path and that of the file to replace, which is in the same folder. It
+    gets the permissions and, if possible, the group of an existing file.
     """
+    target = _follow_link(path)
     # The extension selects the compression. The rest of the name is left out, or a
     # long one would exceed what the file system allows.
     extension = "".join(path.suffixes[-2:]) if path.suffix.lower() != ".nii" else ".nii"
-    temporary = path.with_name(f".tmp-{secrets.token_hex(8)}{extension}")
+    temporary = target.with_name(f".tmp-{secrets.token_hex(8)}{extension}")
     try:
-        old = path.stat()
+        old = target.stat()
     except FileNotFoundError:
         old = None
     # O_EXCL makes this a new file: never another writer's, nor a link to
@@ -102,7 +110,7 @@ def _create_temporary(path: Path) -> Path:
             _copy_permissions(old, file)
     finally:
         os.close(file)
-    return temporary
+    return temporary, target
 
 
 def _copy_permissions(old: os.stat_result, file: int) -> None:
@@ -132,10 +140,10 @@ def save_image(img: nib.Nifti1Image, path: Path) -> None:
     path : pathlib.Path
         Output path, from :func:`complete_path`.
     """
-    temporary = _create_temporary(path)
+    temporary, target = _create_temporary(path)
     try:
         img.to_filename(str(temporary))
-        os.replace(temporary, path)
+        os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -231,7 +239,7 @@ class FrameWriter:
     Attributes
     ----------
     path : pathlib.Path
-        Path of the finished file.
+        Absolute path of the finished file, or of the link to it.
     """
 
     def __init__(
@@ -267,7 +275,7 @@ class FrameWriter:
         self._header.write_to(start)
         start.write(bytes(self._header.get_data_offset() - start.tell()))
         self._file: _GzipFile | ImageOpener | None = None
-        self._temporary = _create_temporary(self.path)
+        self._temporary, self._target = _create_temporary(self.path)
         try:
             if self._is_gzip:
                 self._file = _GzipFile(open(self._temporary, "wb"))
@@ -359,7 +367,7 @@ class FrameWriter:
 
     def _publish(self) -> None:
         """Put the finished file in place."""
-        os.replace(self._temporary, self.path)
+        os.replace(self._temporary, self._target)
 
     def _discard(self) -> None:
         """Close and remove the temporary file, if it is still there."""

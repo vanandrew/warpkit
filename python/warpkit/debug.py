@@ -19,6 +19,7 @@ import numpy.typing as npt
 
 from ._dataobj import _first_among, _source_file
 from ._warp_formats import _as_new_data, _forget_old_data
+from .scripts._frame_writer import complete_path, save_image
 
 # Intermediate images that can be saved, with the names of their files.
 _FILE_NAMES = {
@@ -173,4 +174,4 @@ class DebugWriter:
             img.set_data_dtype(np.uint8)  # masks, with values up to 2
         else:
             _as_new_data(img)
-        img.to_filename(path)
+        save_image(img, complete_path(path))

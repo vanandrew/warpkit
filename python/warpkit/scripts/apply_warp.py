@@ -199,7 +199,7 @@ def _prepare(
     zoom_t = _frame_time(input_img) if is_series else None
     shape = grid_img.shape[:3]
     writer = FrameWriter(
-        Path(str(output)).resolve(),
+        output,
         (*shape, input_img.shape[3]) if is_series else shape,
         np.asarray(grid_img.affine),
         header,

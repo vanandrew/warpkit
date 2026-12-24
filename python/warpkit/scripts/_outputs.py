@@ -73,7 +73,7 @@ def medic_stems(out_prefix: PathLike[str] | str) -> tuple[str, str, str]:
 
 def _series_path(stem: str, compress: bool) -> Path:
     """Return the path that :func:`save_series` saves to."""
-    return Path(f"{stem}.nii.gz" if compress else f"{stem}.nii").resolve()
+    return Path(f"{stem}.nii.gz" if compress else f"{stem}.nii")
 
 
 def check_series_outputs(

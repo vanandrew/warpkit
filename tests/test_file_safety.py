@@ -11,6 +11,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+from warpkit.debug import DebugOptions, DebugWriter
 from warpkit.scripts._frame_writer import _create_temporary
 from warpkit.scripts._outputs import save_series
 from warpkit.scripts._warp_io import write_output
@@ -23,6 +24,7 @@ from warpkit.scripts.convert_warp import convert_warp
 from warpkit.scripts.convert_warp import main as convert_warp_main
 from warpkit.scripts.medic import medic
 from warpkit.scripts.unwrap_phase import unwrap_phase
+from warpkit.unwrap import unwrap_phases
 
 AFFINE = np.diag([2.0, 2.0, 2.0, 1.0])
 # opening a gzipped file reads up to 4 MiB of it
@@ -160,6 +162,26 @@ def test_a_wrong_checksum_is_an_error_if_not_all_is_used(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize("damaged_input", ["magnitude", "phase"])
+def test_a_wrong_checksum_is_an_error_if_frames_are_chosen(damaged, damaged_input):
+    signal = np.zeros((*GRID, 2), np.float32)
+    signal[40:50, 40:50, 40:50] = 1
+    good = nib.Nifti1Image(signal, AFFINE)
+    images = {"phase": [good, good], "magnitude": [good, good]}
+    images[damaged_input] = [
+        good,
+        nib.Nifti1Image.from_filename(damaged["maps"]),
+    ]
+    with pytest.raises(gzip.BadGzipFile, match="is damaged"):
+        unwrap_phases(
+            images["phase"],
+            images["magnitude"],
+            [10.0, 20.0],
+            frames=[1],
+            phase_in_radians=True,
+        )
+
+
 def _fails_after_some_bytes(self, filename, **_options):
     with open(filename, "wb") as file:
         file.write(b"part")
@@ -282,7 +304,7 @@ def test_a_group_that_cannot_be_kept_gives_no_access_to_another(tmp_path, monkey
 
     monkeypatch.setattr(os, "fchown", refuse)
     monkeypatch.setattr(os, "fstat", in_another_group)
-    temporary = _create_temporary(path)
+    temporary, _ = _create_temporary(path)
     assert stat.S_IMODE(temporary.stat().st_mode) == 0o644
 
 
@@ -301,6 +323,45 @@ def test_a_link_is_followed(tmp_path, name):
     write_output([_still((5, 5, 5))], [tmp_path / name], "map")
     assert (tmp_path / "link.nii").is_symlink()
     assert target.stat().st_size > 352
+
+
+@pytest.mark.parametrize("command", ["image", "frames", "apply"])
+@pytest.mark.parametrize("name", ["out.nii", "out.nii.gz"])
+@pytest.mark.parametrize("target", ["data", "data.nii", "data.nii.gz", "data.v1"])
+def test_the_name_of_a_link_decides_the_format(tmp_path, command, name, target):
+    """Tools that store data under keys link to files with any name, or none."""
+    old, link = tmp_path / "store" / target, tmp_path / name
+    old.parent.mkdir()
+    old.write_bytes(b"old")
+    link.symlink_to(old)
+    img = nib.Nifti1Image(np.ones((5, 5, 5, 2), np.float32), AFFINE)
+    if command == "image":
+        write_output([img.slicer[..., 0]], [link], "map")
+    elif command == "frames":
+        save_series([(img, str(tmp_path / "out"))], name.endswith(".gz"))
+    else:
+        apply_warp(
+            input=img,
+            transform=[_still((5, 5, 5, 3))],
+            transform_type="field",
+            output=link,
+        )
+    assert link.is_symlink() and list(old.parent.iterdir()) == [old]
+    assert (old.read_bytes()[:2] == b"\x1f\x8b") == name.endswith(".gz")
+    np.testing.assert_array_equal(nib.Nifti1Image.from_filename(link).get_fdata(), 1)
+
+
+def test_a_debug_image_is_replaced_only_when_complete(tmp_path, monkeypatch):
+    path = tmp_path / "masks.nii"
+    path.write_bytes(b"old")
+    writer = DebugWriter(DebugOptions(tmp_path), _still((5, 5, 5)))
+    with monkeypatch.context() as patch:
+        patch.setattr(nib.Nifti1Image, "to_filename", _fails_after_some_bytes)
+        with pytest.raises(OSError):
+            writer.save("masks", np.ones((5, 5, 5), np.int8))
+    assert path.read_bytes() == b"old" and list(tmp_path.iterdir()) == [path]
+    writer.save("masks", np.ones((5, 5, 5), np.int8))
+    np.testing.assert_array_equal(nib.Nifti1Image.from_filename(path).get_fdata(), 1)
 
 
 def _run(monkeypatch, main, *arguments):
