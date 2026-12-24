@@ -179,6 +179,8 @@ class FrameWriter:
         zoom_t: float | None = None,
     ) -> None:
         self.path = complete_path(path, replace=True)
+        # nibabel gives the shapes of some formats as int32, which sizes overflow
+        shape = tuple(int(n) for n in shape)
         self._frame_shape = shape[:3]
         self._frames_left = shape[3] if len(shape) == 4 else 1
 
