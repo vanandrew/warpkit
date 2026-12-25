@@ -409,12 +409,15 @@ def test_map_inversion_treats_non_finite_values_as_field_inversion(spacing, axis
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("kind", ["map", "field"])
-def test_a_voxel_that_is_not_finite_does_not_spoil_an_inversion(kind, bad):
+@pytest.mark.parametrize("angle", [0.0, 0.3])
+def test_a_voxel_that_is_not_finite_does_not_spoil_an_inversion(angle, kind, bad):
     from warpkit import invert_displacement_field, invert_displacement_map
 
-    geometry = (np.zeros(3), np.eye(3), np.full(3, 2.5))
+    c, s = np.cos(angle), np.sin(angle)
+    direction = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    geometry = (np.zeros(3), direction, np.full(3, 2.5))
     grid = np.indices((20, 24, 20), dtype=np.float64) - 11
-    dmap = 6 * np.exp(-(grid**2).sum(axis=0) / 40)
+    dmap = 12 * np.exp(-(grid**2).sum(axis=0) / 40)
 
     def invert(dmap):
         if kind == "map":
@@ -427,8 +430,8 @@ def test_a_voxel_that_is_not_finite_does_not_spoil_an_inversion(kind, bad):
     dmap[2, 2, 2] = bad
     inverse = invert(dmap)
     finite = np.isfinite(inverse)
-    assert np.count_nonzero(~finite) <= 3
-    assert_allclose(inverse[finite], clean[finite], atol=1e-6)
+    assert np.count_nonzero(~finite) <= 8
+    assert_allclose(inverse[finite], clean[finite], rtol=0, atol=1e-10)
 
 
 @pytest.mark.parametrize("kind", ["map", "field"])
