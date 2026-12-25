@@ -349,6 +349,21 @@ def test_field_maps_need_valid_echo_times(caplog):
     assert "unusually small" in caplog.text
 
 
+@pytest.mark.parametrize(("in_seconds", "warns"), [(False, True), (True, False)])
+def test_a_sidecar_with_echo_times_in_ms_gives_a_warning(
+    tmp_path, caplog, in_seconds, warns
+):
+    tes = np.array([14.2, 38.9])
+    if in_seconds:
+        tes /= 1000
+    for i, te in enumerate(tes):
+        (tmp_path / f"{i}.json").write_text(json.dumps({"EchoTime": te}))
+    paths = [tmp_path / f"{i}.json" for i in range(2)]
+    read, _, _ = load_acquisition_from_metadata(paths, require_trt_pe=False)
+    compute_field_maps(*_unwrapped_echoes([3, 3]), read, filtering=False)
+    assert ("which is unusually long" in caplog.text) == warns
+
+
 @pytest.mark.parametrize(
     ("change", "match"),
     [
