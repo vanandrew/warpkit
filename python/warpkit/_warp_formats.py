@@ -339,9 +339,18 @@ def _cached_ras_grid(affine_bytes: bytes, shape: tuple[int, int, int]) -> _RasGr
     )
 
 
-def _check_fsl_handedness(img: nib.Nifti1Image) -> None:
-    """Raise ValueError if an image's header is contradictory about left and right."""
+def _check_fsl_header(img: nib.Nifti1Image) -> None:
+    """Raise ValueError if an image's header contradicts itself where FSL reads it.
+
+    That is about left and right, and about the voxel sizes: FSL takes those in the
+    header, and the affine may have others.
+    """
     header = img.header
+    if not _has_voxel_sizes_of_affine(img):
+        raise ValueError(
+            "cannot use FSL transforms with an image whose voxel sizes (pixdim) are not "
+            "those of its sform; correct its header first"
+        )
     sform = header.get_sform(coded=True)[0]
     if sform is None or int(header["qform_code"]) == 0:
         return
@@ -570,7 +579,7 @@ def displacement_map_to_field(
     if format not in WARP_ITK_FLIPS:
         raise ValueError(f"Output type {format} not recognized")
     if format == "fsl":
-        _check_fsl_handedness(displacement_map)
+        _check_fsl_header(displacement_map)
 
     # Reoriented to RAS and back: the voxels stay as they are, but if they are not
     # in RAS order, nibabel now gives the affine as an aligned sform alone.
@@ -683,7 +692,7 @@ def _check_warp(warp: nib.Nifti1Image, format: str, label: str) -> None:
     if format not in WARP_ITK_FLIPS:
         raise ValueError(f"{label} type {format} not recognized")
     if format == "fsl":
-        _check_fsl_handedness(warp)
+        _check_fsl_header(warp)
 
 
 def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.floating[Any]]:
@@ -693,13 +702,20 @@ def _voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.floating[Any]]:
     kernels work on is the affine's. The header's keep their type, float32, which the
     rounding of the field maps depends on.
     """
-    sizes = np.asarray(img.header.get_zooms()[:3])
-    if img.affine is None:
-        return sizes
+    if img.affine is None or _has_voxel_sizes_of_affine(img):
+        return np.asarray(img.header.get_zooms()[:3])
+    return _affine_voxel_sizes(img)
+
+
+def _affine_voxel_sizes(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     columns = np.asarray(img.affine, dtype=np.float64)[:3, :3]
-    from_affine = np.sqrt((columns**2).sum(axis=0))
-    same = np.allclose(sizes, from_affine, rtol=1e-3, atol=0)
-    return sizes if same else from_affine
+    return np.sqrt((columns**2).sum(axis=0))
+
+
+def _has_voxel_sizes_of_affine(img: nib.Nifti1Image) -> bool:
+    """Whether the voxel sizes in an image's header are those of its affine."""
+    sizes = np.asarray(img.header.get_zooms()[:3])
+    return np.allclose(sizes, _affine_voxel_sizes(img), rtol=1e-3, atol=0)
 
 
 def _forget_old_data(header: nib.Nifti1Header) -> None:
@@ -804,8 +820,8 @@ def convert_warp(
     ValueError
         If ``in_warp`` is not 4D or 5D, its last axis does not have size 3, a
         5D warp does not have a singleton fourth axis, ``in_type`` or
-        ``out_type`` is not recognized, or one of them is ``"fsl"`` and the sform
-        and qform of ``in_warp`` disagree about left and right.
+        ``out_type`` is not recognized, or one of them is ``"fsl"`` and the header
+        of ``in_warp`` contradicts itself about left and right or the voxel sizes.
     """
     _check_warp(in_warp, in_type, "Input")
     _check_warp(in_warp, out_type, "Output")

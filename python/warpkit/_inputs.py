@@ -69,13 +69,20 @@ def _check_echo_time_values(
         )
 
 
-def _warn_small_echo_times(
+def _warn_unlikely_echo_times(
     tes: Sequence[float] | npt.NDArray[np.floating[Any]],
 ) -> None:
-    """Log a warning if the echo times look like seconds rather than ms."""
+    """Log a warning if the echo times, in ms, look like they had another unit."""
     if any(0 < te < 0.1 for te in tes):
         logger.warning(
             "tes are unusually small. Your inputs may be incorrect. Did you forget to convert to ms?"
+        )
+    elif any(te >= 1000 for te in tes):
+        logger.warning(
+            "the echo times are %s, which is unusually long. Your inputs may be "
+            "incorrect. EchoTime in a metadata sidecar must be in seconds, and echo "
+            "times given directly in ms",
+            _list_times(tes),
         )
 
 

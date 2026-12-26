@@ -30,6 +30,9 @@ Behavior choices worth knowing, including where results differ from ROMEO.jl:
 - `correct_global` always shifts by whole turns: it rounds the median number of
   turns down when that falls between two integers. ROMEO.jl shifts by half a turn
   there.
+- The median number of turns is taken over the voxels that were unwrapped.
+  ROMEO.jl takes it over the whole mask, where voxels without signal, which stay
+  wrapped, can outnumber the others and leave the volume a turn off.
 - Voxels that no path of edges connects to the first region, as with a mask of
   several pieces, are unwrapped too, each piece from a seed of its own, and
   `correct_global` shifts each by its own whole turns. ROMEO.jl leaves them

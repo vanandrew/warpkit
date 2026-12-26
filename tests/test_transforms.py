@@ -26,8 +26,13 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.io import savemat
 
-from warpkit.transforms import _expand_folder, read_affines
-from warpkit.utilities import afni_orientation
+from warpkit.transforms import (
+    _expand_folder,
+    field_from_itk,
+    field_to_itk,
+    read_affines,
+)
+from warpkit.utilities import afni_orientation, convert_warp
 
 DATA = Path(__file__).parent / "data" / "affines"
 RAS_TO_LPS = np.diag([-1.0, -1.0, 1.0, 1.0])
@@ -562,6 +567,29 @@ def test_fsl_refuses_an_image_with_contradictory_handedness(contradictory, tmp_p
     img.set_qform(np.asarray(img.affine) @ np.diag([-1, 1, 1, 1]), 1)
     with pytest.raises(ValueError, match="disagree about left and right"):
         read_affines(path, "fsl", grids[0], grids[1])
+
+
+def test_fsl_refuses_voxel_sizes_that_are_not_those_of_the_sform(tmp_path):
+    """FSL measures millimetres with the voxel sizes in the header."""
+    img = _grid("RAS", (0, 0, 0), MOVING_SHAPE, MOVING_ZOOMS)
+    field = nib.Nifti1Image(np.ones((*img.shape[:3], 3), np.float32), img.affine)
+    path = _write("fsl", tmp_path)
+    for image in (img, field):
+        image.set_qform(None, 0)
+    convert_warp(field, "fsl", "itk")
+    for image in (img, field):
+        sizes = np.multiply(image.header.get_zooms(), 1.2)
+        image.header["pixdim"][1 : len(sizes) + 1] = sizes
+    for convert in (
+        lambda: read_affines(path, "fsl", img, img),
+        lambda: convert_warp(field, "fsl", "itk"),
+        lambda: convert_warp(field, "itk", "fsl"),
+        lambda: field_to_itk(field, "fsl", img),
+        lambda: field_from_itk(field, "fsl", img),
+    ):
+        with pytest.raises(ValueError, match="voxel sizes"):
+            convert()
+    convert_warp(field, "ants", "itk")
 
 
 # ---------------------------------------------------------------------------

@@ -261,11 +261,10 @@ impl<'a> Convergence<'a> {
         }
     }
 
-    /// Whether to take another step. A NaN mean ends the inversion.
+    /// Whether to take another step.
     fn begin_step(&mut self) -> bool {
-        let continuing = self.iteration < self.iterations
-            && self.max_error > Self::MAX_ERROR_TOLERANCE
-            && !self.mean_error.is_nan();
+        let continuing =
+            self.iteration < self.iterations && self.max_error > Self::MAX_ERROR_TOLERANCE;
         if continuing {
             if let Some(log) = self.log {
                 log(&format!(
@@ -367,15 +366,22 @@ pub fn invert_field(field: &[f64], grid: &Grid, iterations: usize, log: Log, inv
                             norm += squared;
                         }
                         let norm = f64::sqrt(norm);
-                        local_sum += norm;
-                        if local_max < norm {
-                            local_max = norm;
+                        // More steps do not reduce an error that is not finite, and
+                        // an infinite one would lift the cap on every other voxel.
+                        if norm.is_finite() {
+                            local_sum += norm;
+                            if local_max < norm {
+                                local_max = norm;
+                            }
                         }
                         if let Some(matrix) = to_voxels {
                             // SAFETY: as above.
                             let residual = [0, 1, 2].map(|d| unsafe { composed.get(v + d * n) });
                             let [i, j, k] = mul(matrix, &residual);
-                            local_error = f64::max(local_error, (i * i + j * j + k * k).sqrt());
+                            let error = (i * i + j * j + k * k).sqrt();
+                            if error.is_finite() {
+                                local_error = f64::max(local_error, error);
+                            }
                         }
                         unsafe { scaled_norm.set(v, norm) };
                         for d in 0..3 {

@@ -215,7 +215,9 @@ pub fn romeo_voxelquality<'py>(
 ///     array to unwrap every voxel.
 /// correct_global : bool, default True
 ///     Remove the global 2π offset after unwrapping, by subtracting the median
-///     multiple of 2π over the (masked) volume so the result is centered near 0.
+///     multiple of 2π over the voxels that were unwrapped, so the result is
+///     centered near 0. Voxels that no edge leads to, such as those in a
+///     background with a magnitude of 0, do not count.
 ///     Pieces of the volume that no path of voxels connects, as in a mask with
 ///     gaps, are shifted each on its own.
 /// maxseeds : int, default 1
@@ -516,9 +518,9 @@ pub fn romeo_unwrap_echoes<'py>(
 
 /// Remove the global 2π offset from unwrapped phase.
 ///
-/// This is the last step of :func:`romeo_unwrap3d` with `correct_global` on its
-/// own: the median multiple of 2π over the (masked) volume is subtracted from
-/// every voxel, so the result is centered near 0.
+/// The median multiple of 2π over the (masked) volume is subtracted from every
+/// voxel, so the result is centered near 0. :func:`romeo_unwrap3d` does this with
+/// `correct_global`, over the voxels that it unwrapped.
 ///
 /// Parameters
 /// ----------
@@ -539,7 +541,7 @@ pub fn romeo_unwrap_echoes<'py>(
 ///
 /// See Also
 /// --------
-/// romeo_unwrap3d : Unwraps a volume, then runs this step.
+/// romeo_unwrap3d : Unwraps a volume, then shifts it like this.
 #[pyfunction]
 #[pyo3(signature = (phase, mask=None))]
 pub fn romeo_correct_global<'py>(

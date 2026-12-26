@@ -55,6 +55,9 @@ def complete_path(path: PathLike[str] | str) -> Path:
         If the name has another extension than a NIfTI file, if it is a folder's, if
         the folder it is in does not exist, or if the user may not write there.
     """
+    # before the extension is added, which would make another name of a folder's
+    if str(path).endswith(("/", os.sep)) or Path(path).is_dir():
+        raise ValueError(f"cannot write output {str(path)!r}: it is a folder")
     try:
         file_map = nib.Nifti1Image.filespec_to_file_map(str(path))
         filename = file_map["image"].filename

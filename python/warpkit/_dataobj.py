@@ -150,9 +150,9 @@ def _frame_time(img: nib.Nifti1Image) -> float:
 
 def _source_file(dataobj: object) -> Path | None:
     """Return the file that ``img.dataobj`` reads, or None for other data."""
-    if type(dataobj) is not ArrayProxy:
+    if not isinstance(dataobj, ArrayProxy):
         return None
-    file_like = dataobj.file_like
+    file_like: object = getattr(dataobj, "file_like", None)
     return Path(file_like) if isinstance(file_like, str | Path) else None
 
 
@@ -177,16 +177,22 @@ def _first_among(
     return next((Path(path) for path in paths if _file_identity(path) in known), None)
 
 
-def _gzipped_source(dataobj: object) -> tuple[str | Path, _FileData] | None:
-    """Return the gzipped file that ``img.dataobj`` reads and its proxy, or None."""
-    if type(dataobj) is not ArrayProxy:
+def _gzipped_source(dataobj: object) -> tuple[Path, _FileData] | None:
+    """Return the gzipped file that ``img.dataobj`` reads and its proxy, or None.
+
+    None also for the proxies of other formats, such as AFNI's, which has a scale
+    factor for each frame: :func:`_read_from` cannot make another like them.
+    """
+    path = _gzipped_file(dataobj)
+    if path is None or type(dataobj) is not ArrayProxy:
         return None
-    file_like = dataobj.file_like
-    if not isinstance(file_like, str | Path):
-        return None
-    if not str(file_like).lower().endswith(".gz"):
-        return None
-    return file_like, dataobj
+    return path, dataobj
+
+
+def _gzipped_file(dataobj: object) -> Path | None:
+    """Return the gzipped file that ``img.dataobj`` reads, or None for other data."""
+    path = _source_file(dataobj)
+    return path if path is not None and path.suffix.lower() == ".gz" else None
 
 
 def _check_gzip(dataobj: object) -> None:
@@ -200,9 +206,9 @@ def _check_gzip(dataobj: object) -> None:
     gzip.BadGzipFile
         If the file is damaged or cut short.
     """
-    if (source := _gzipped_source(dataobj)) is None:
+    if (path := _gzipped_file(dataobj)) is None:
         return
-    with _naming_damaged_gzip(source[0]), gzip.GzipFile(source[0], "rb") as file:
+    with _naming_damaged_gzip(path), gzip.GzipFile(path, "rb") as file:
         while file.read(1 << 20):
             pass
 
@@ -230,12 +236,20 @@ class FrameReader:
     ----------
     dataobj : numpy.ndarray or nibabel.arrayproxy.ArrayProxy
         Data of a 3D or 4D image, ``img.dataobj``. A 3D image is one frame. Only
-        gzipped files are treated as described; other data is read directly.
+        gzipped files are treated as described; other data is read directly. Gzipped
+        files of AFNI are too, after their checksum was compared.
+
+    Raises
+    ------
+    gzip.BadGzipFile
+        If a gzipped file of AFNI is damaged or cut short.
     """
 
     def __init__(self, dataobj: _Sliceable) -> None:
         self._dataobj = dataobj
         self._source = _gzipped_source(dataobj)
+        if self._source is None:
+            _check_gzip(dataobj)
         self._is_series = len(dataobj.shape) > 3
         self._n_frames = dataobj.shape[3] if self._is_series else 1
         self._lock = Lock()

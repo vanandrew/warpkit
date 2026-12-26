@@ -349,7 +349,8 @@ def _with_header(img, change) -> nib.Nifti1Image:
     """A copy of an image with another qform, voxel size or affine."""
     copy = nib.Nifti1Image(np.asarray(img.dataobj), img.affine, img.header)
     if change == "zooms":
-        copy.header.set_zooms((2.2, 2.0, 3.0, 1.8))
+        # nearer to the affine's than what FSL transforms are refused for
+        copy.header.set_zooms((2.0018, 2.0, 3.0, 1.8))
     elif change == "nearly the same grid":
         shifted = AFFINE.copy()
         shifted[:3, 3] += 1e-3
@@ -383,6 +384,9 @@ def test_images_with_different_headers_do_not_share_a_transform(fmt, change, tmp
         assert output.read_bytes() == alone.read_bytes()
     if fmt == "fsl" and change == "zooms":
         assert outputs[0].read_bytes() != outputs[1].read_bytes()
+        second.header.set_zooms((2.2, 2.0, 3.0, 1.8))
+        with pytest.raises(ValueError, match="voxel sizes"):
+            apply_warp(input=[first, second], output=outputs, **options)
 
 
 @pytest.mark.parametrize("transform_type", ["map", "field"])

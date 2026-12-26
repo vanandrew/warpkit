@@ -10,7 +10,6 @@ from typing import Any
 import nibabel as nib
 import numpy as np
 import numpy.typing as npt
-from nibabel.arrayproxy import ArrayLike
 
 from ._dataobj import _read_slice, _require_real
 from ._warp_formats import AXIS_MAP, PE_DIRECTIONS, _as_new_data, _voxel_sizes
@@ -188,93 +187,6 @@ def displacement_maps_to_field_maps(
     return result
 
 
-# count, means, centered sums of squares and cross-products of two field maps
-type _FrameStats = tuple[float, float, float, float, float, float]
-
-
-def _same_sign(
-    undistorted: ArrayLike | npt.NDArray[Any], native: ArrayLike | npt.NDArray[Any]
-) -> bool:
-    """Return whether undistorted and native field maps have the same sign.
-
-    Uses the correlation of the first frames. If that is undefined (a frame
-    is constant or has fewer than two finite voxels), the correlation over
-    all frames is used, and if that is undefined too, the sign of the sum of
-    their voxelwise product. Non-finite voxels are ignored.
-
-    Statistics are accumulated one frame at a time in float64 (with the
-    pairwise update of Chan et al.), so no full-series copy is made.
-
-    Parameters
-    ----------
-    undistorted, native : numpy.ndarray or nibabel.arrayproxy.ArrayProxy
-        4D field maps ``(X, Y, Z, frames)`` of the same shape; anything that
-        supports ``[..., t]`` indexing and ``.shape``, such as an image's
-        ``dataobj``.
-
-    Returns
-    -------
-    bool
-        False if the maps are anti-correlated, True otherwise.
-    """
-
-    def frame_stats(t: int) -> _FrameStats:
-        # count, means, centered sums of squares and cross-products of frame t
-        x = np.asarray(_read_slice(undistorted, (..., t)), dtype=np.float64)
-        y = np.asarray(_read_slice(native, (..., t)), dtype=np.float64)
-        finite = np.isfinite(x) & np.isfinite(y)
-        x, y = x[finite], y[finite]
-        if x.size == 0:
-            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-        mx, my = x.mean(), y.mean()
-        dx, dy = x - mx, y - my
-        return (
-            float(x.size),
-            mx,
-            my,
-            float(dx @ dx),
-            float(dy @ dy),
-            float(dx @ dy),
-        )
-
-    def merge(s1: _FrameStats, s2: _FrameStats) -> _FrameStats:
-        n1, mx1, my1, sxx1, syy1, sxy1 = s1
-        n2, mx2, my2, sxx2, syy2, sxy2 = s2
-        n = n1 + n2
-        if n2 == 0:
-            return s1
-        if n1 == 0:
-            return s2
-        dx, dy, w = mx2 - mx1, my2 - my1, n1 * n2 / n
-        return (
-            n,
-            mx1 + dx * n2 / n,
-            my1 + dy * n2 / n,
-            sxx1 + sxx2 + dx * dx * w,
-            syy1 + syy2 + dy * dy * w,
-            sxy1 + sxy2 + dx * dy * w,
-        )
-
-    def correlation_sign(s: _FrameStats) -> bool | None:
-        n, _, _, sxx, syy, sxy = s
-        if n < 2 or sxx <= 0 or syy <= 0:
-            return None  # correlation undefined
-        return sxy >= 0
-
-    stats = frame_stats(0)
-    sign = correlation_sign(stats)
-    if sign is not None:
-        return sign
-    for t in range(1, undistorted.shape[-1]):
-        stats = merge(stats, frame_stats(t))
-    sign = correlation_sign(stats)
-    if sign is not None:
-        return sign
-    # constant maps: sign of sum(x * y) = sxy + n * mean_x * mean_y
-    n, mx, my, _, _, sxy = stats
-    return sxy + n * mx * my >= 0
-
-
 @limits_cpus()
 def reconstruct_displacement_and_field_maps(
     field_maps_native: nib.Nifti1Image,
@@ -287,11 +199,7 @@ def reconstruct_displacement_and_field_maps(
     The native-space field maps are converted to displacement maps, which are
     inverted frame by frame in the voxel grid to give the correction maps.
     The correction maps are then converted back to field maps in undistorted
-    space. The sign of these field maps is set so that their first frame
-    correlates positively with the first frame of ``field_maps_native``.
-    When that correlation is undefined (for example a constant or empty first
-    frame), all frames are compared instead, and for constant maps the sign
-    of their product is used.
+    space, which have the sign of the native ones.
 
     Parameters
     ----------
@@ -362,19 +270,13 @@ def reconstruct_displacement_and_field_maps(
 
     # convert correction maps back to undistorted-space field maps, as
     # displacement_maps_to_field_maps does but in float32: the displacement maps
-    # have no more precision than that.
+    # have no more precision than that. Inverting a map turns its sign around, so
+    # it is divided by the negative of the factor that to_mm multiplies with.
     dmaps = displacement_maps.dataobj
     field_maps = np.empty(dmaps.shape, dtype=np.float32, order="F")
     for t in range(dmaps.shape[-1]):
         frame = _read_slice(dmaps, (..., t)).astype(np.float64)
-        field_maps[..., t] = frame / (total_readout_time * voxel_size)
-
-    # flip sign of the field maps if needed, determined by the sign of the
-    # correlation between the native and undistorted field maps.
-    # pass the data objects: _same_sign reads one frame at a time, so a
-    # file-backed series is never loaded whole just for this check
-    if not _same_sign(field_maps, field_maps_native.dataobj):
-        np.negative(field_maps, out=field_maps)
+        field_maps[..., t] = frame / -(total_readout_time * voxel_size)
 
     return displacement_maps, nib.Nifti1Image(
         field_maps, displacement_maps.affine, displacement_maps.header

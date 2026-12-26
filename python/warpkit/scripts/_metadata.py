@@ -27,6 +27,7 @@ from os import PathLike
 from typing import Any
 
 import nibabel as nib
+from nibabel.brikhead import AFNIImage
 from nibabel.spatialimages import HeaderDataError
 from nibabel.tripwire import TripWireError
 
@@ -37,6 +38,17 @@ from warpkit._fieldmaps import _validate_acquisition
 from warpkit._progress import count_of
 
 logger = logging.getLogger(__name__)
+
+
+def _units(img: object) -> tuple[str, str] | None:
+    """Return the units of space and time of a format that nibabel copies none from."""
+    if isinstance(img, nib.MGHImage):
+        return "mm", "msec"
+    if isinstance(img, AFNIImage):
+        header: Any = img.header
+        codes = {77001: "msec", 77002: "sec"}
+        return "mm", codes.get(header.info.get("TAXIS_NUMS", (0, 0, 0))[2], "unknown")
+    return None
 
 
 def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
@@ -63,7 +75,10 @@ def ensure_image(x: PathLike[str] | str | nib.Nifti1Image) -> nib.Nifti1Image:
         img = x if isinstance(x, nib.Nifti1Image) else nib.load(str(x))
         if not isinstance(img, nib.Nifti1Image):
             # another format (a .hdr/.img pair, MGH) becomes NIfTI-1 with the same data
+            units = _units(img)
             img = nib.Nifti1Image.from_image(img)
+            if units is not None:
+                img.header.set_xyzt_units(*units)
     except (HeaderDataError, TripWireError) as error:
         name = "an image" if isinstance(x, nib.Nifti1Image) else x
         raise ValueError(f"cannot read {name}: {error}") from error

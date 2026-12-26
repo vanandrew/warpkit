@@ -48,6 +48,7 @@ Stdlib only, so it adds nothing to the build requirements beyond maturin.
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import re
 import subprocess
@@ -63,7 +64,9 @@ PYPROJECT = Path("pyproject.toml")
 
 # PEP 440 public version, as tags carry it (after the prefix).
 _PUBLIC_VERSION = re.compile(
-    r"^\d+(\.\d+)*((a|b|rc)\d+)?(\.post\d+)?(\.dev\d+)?$", re.IGNORECASE
+    r"^(?P<release>\d+(\.\d+)*)((?P<pre>a|b|rc)(?P<pre_number>\d+))?"
+    r"(\.post(?P<post>\d+))?(\.dev(?P<dev>\d+))?$",
+    re.IGNORECASE,
 )
 # How many non-version tags read_git_state looks past before giving up on
 # finding a version tag.
@@ -138,6 +141,35 @@ def _git(root: Path, *args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _version_key(version: str) -> tuple[tuple[int, ...], str, int, int, float]:
+    """Sort key that puts versions matching `_PUBLIC_VERSION` in PEP 440's order."""
+    match = _PUBLIC_VERSION.match(version)
+    assert match is not None
+    release = [int(n) for n in match["release"].split(".")]
+    while release and release[-1] == 0:  # 2.1 is 2.1.0
+        release.pop()
+    post = int(match["post"]) if match["post"] else -1
+    dev = int(match["dev"]) if match["dev"] else math.inf
+    if match["pre"]:
+        pre, number = match["pre"].lower(), int(match["pre_number"])
+    else:
+        # 2.1.dev1 comes before 2.1a1, and 2.1 after 2.1rc1
+        pre, number = ("" if match["dev"] and post < 0 else "z"), 0
+    return tuple(release), pre, number, post, dev
+
+
+def _highest_version_at(root: Path, tag: str, tag_prefix: str) -> str:
+    """The highest version among the tags of the commit that `tag` is on.
+
+    `git describe` names an annotated tag rather than a lightweight one, so it can
+    give the release candidate for a commit that is also the release.
+    """
+    tags = _git(root, "tag", "--points-at", f"refs/tags/{tag}^{{commit}}") or tag
+    names = [t for t in tags.splitlines() if t.startswith(tag_prefix)]
+    versions = [name.removeprefix(tag_prefix) for name in names]
+    return max(filter(_PUBLIC_VERSION.match, versions), key=_version_key)
+
+
 def read_git_state(root: Path, tag_prefix: str) -> GitState:
     """Describe the repository whose top folder is `root`."""
     # the project may lie inside the repository of another one
@@ -169,10 +201,9 @@ def read_git_state(root: Path, tag_prefix: str) -> GitState:
         match = _DESCRIBE.match(described) if described is not None else None
         if match is None:
             break
-        tag = match["tag"].removeprefix(tag_prefix)
-        if _PUBLIC_VERSION.match(tag):
+        if _PUBLIC_VERSION.match(match["tag"].removeprefix(tag_prefix)):
             return GitState(
-                tag=tag,
+                tag=_highest_version_at(root, match["tag"], tag_prefix),
                 distance=int(match["distance"]),
                 node=match["node"],
                 dirty=dirty,

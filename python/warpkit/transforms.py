@@ -29,7 +29,7 @@ import numpy as np
 import numpy.typing as npt
 
 from ._dataobj import _file_identity
-from ._warp_formats import _check_fsl_handedness, _check_warp, _finish_warp
+from ._warp_formats import _check_fsl_header, _check_warp, _finish_warp
 from .utilities import afni_orientation, convert_warp
 
 # the names WARP_ITK_FLIPS uses for displacement fields; "itk" and "ants" are the
@@ -309,7 +309,7 @@ def field_to_itk(
     """
     if format == "fsl":
         for img in (warp, moving):
-            _check_fsl_handedness(img)
+            _check_fsl_header(img)
     to_lps = {"afni": _afni_to_lps, "fsl": _fsl_to_lps}.get(format)
     if to_lps is None or same_grid(warp, moving):
         return convert_warp(warp, in_type=format, out_type="itk")
@@ -361,7 +361,7 @@ def field_from_itk(
     """
     if format == "fsl":
         for img in (warp, moving):
-            _check_fsl_handedness(img)
+            _check_fsl_header(img)
     to_lps = {"afni": _afni_to_lps, "fsl": _fsl_to_lps}.get(format)
     if to_lps is None or same_grid(warp, moving):
         return convert_warp(warp, in_type="itk", out_type=format)
@@ -561,7 +561,7 @@ def _fsl_to_lps(img: nib.Nifti1Image) -> npt.NDArray[np.float64]:
     last one along x when the affine has a positive determinant.
     """
     affine = np.asarray(img.affine, dtype=np.float64)
-    _check_fsl_handedness(img)
+    _check_fsl_header(img)
     spacing = np.asarray(img.header.get_zooms()[:3], dtype=np.float64)
     voxel_to_fsl = np.diag([*spacing, 1.0])
     if np.linalg.det(affine[:3, :3]) > 0:
