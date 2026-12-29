@@ -336,4 +336,4 @@ If you use warpkit, please cite:
 
 ## Authors
 
-Vahdeta Suljic &lt;suljic@wustl.edu&gt;, Andrew Van &lt;vanandrew77@gmail.com&gt;
+Andrew Van &lt;vanandrew77@gmail.com&gt;
