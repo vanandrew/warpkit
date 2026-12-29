@@ -55,7 +55,7 @@ pub fn as_farray<'py, T: Element>(obj: &Bound<'py, PyAny>) -> PyResult<PyReadonl
     kwargs.set_item("order", "F")?;
     let array = numpy.call_method("asarray", (obj,), Some(&kwargs))?;
     let kwargs = PyDict::new(py);
-    kwargs.set_item("requirements", "FA")?;
+    kwargs.set_item("requirements", ["F", "A"])?;
     let mut array = numpy.call_method("require", (array,), Some(&kwargs))?;
     let bool_type = numpy::dtype::<bool>(py);
     if numpy::dtype::<T>(py).is_equiv_to(&bool_type) {
